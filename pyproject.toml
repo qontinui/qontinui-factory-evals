@@ -1,0 +1,17 @@
+[project]
+name = "qontinui-factory-evals"
+version = "0.1.0"
+description = "Pre-registered definitions, thresholds, seal and scripts that measure whether the qontinui factory improves its own ability to improve"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[tool.poetry]
+package-mode = false
+
+[tool.poetry.group.dev.dependencies]
+pytest = "9.0.3"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+xfail_strict = true

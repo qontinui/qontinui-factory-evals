@@ -1,0 +1,35 @@
+# .qontinui/config.yml — qontinui PR-merge policy for this repository.
+# The python preset coord renders for a newly enrolled repository, committed
+# here so that enrollment has nothing to bootstrap.
+version: 1
+framework: python
+merge:
+  confidence_threshold: 0.75
+  escalate_paths:
+    - pyproject.toml
+    - requirements.txt
+    - setup.py
+    - "**/alembic/versions/**"
+    - "**/migrations/**"
+    # The registered files, the seal's vectors, the tests that guard them, the
+    # design simulation whose output THRESHOLDS.toml cites, the CI and
+    # dependency pins, and this policy file. A change to any of them is a new
+    # registration or weakens a check on one, so the merge train escalates it
+    # rather than landing it on confidence alone.
+    - DEFINITIONS.md
+    - THRESHOLDS.toml
+    - SEAL.md
+    - "seal/**"
+    - tests/test_definitions.py
+    - tests/test_thresholds.py
+    - tests/test_seal.py
+    - "design/**"
+    - poetry.lock
+    - "ci/**"
+    - ".github/**"
+    - ".qontinui/**"
+    - .gitattributes
+  auto_merge_categories:
+    - docs
+    - test
+    - chore

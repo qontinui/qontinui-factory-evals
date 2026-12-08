@@ -1,0 +1,79 @@
+name: ci
+
+# Runs on pull requests, on main, and on coord's merge-candidate refs, which
+# coord's merge train pushes to test a candidate before it lands.
+on:
+  push:
+    branches:
+      - main
+      - "merge-candidate/**"
+      - "merge-candidate-batch/**"
+      - "merge-candidate-spec/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels its older run. Every other run gets a
+# group of its own, keyed by its commit, because GitHub cancels a pending run
+# whenever a newer one queues in the same group, whatever cancel-in-progress
+# says. So runs on main and on coord's candidate refs are never cancelled.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: tests
+    # A public repository: standard GitHub-hosted runners cost nothing here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        # Poetry and every package it installs are pinned, with the sha256 of
+        # every file allowed, in ci/poetry-requirements.txt. They go into a
+        # virtualenv apart from the project's, from wheels only, so no
+        # package's build script runs.
+        run: |
+          python -m venv "$RUNNER_TEMP/poetry"
+          "$RUNNER_TEMP/poetry/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r ci/poetry-requirements.txt
+
+      - name: Install the locked dependencies
+        run: |
+          "$RUNNER_TEMP/poetry/bin/poetry" check --lock
+          "$RUNNER_TEMP/poetry/bin/poetry" install --no-interaction
+
+      - name: Run the tests
+        # Fails unless each test file that guards a registered file ran tests,
+        # and at least MIN_TESTS ran in all, so a file that silently stops
+        # being collected fails here instead of passing green.
+        env:
+          MIN_TESTS: "60"
+        run: |
+          "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml
+          python3 -I - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          REQUIRED = ("tests.test_definitions", "tests.test_thresholds", "tests.test_seal")
+          ran, failed = {}, 0
+          for case in ET.parse("pytest.xml").getroot().iter("testcase"):
+              module = case.get("classname", "")
+              if case.find("failure") is not None or case.find("error") is not None:
+                  failed += 1
+              elif case.find("skipped") is None:
+                  ran[module] = ran.get(module, 0) + 1
+          total = sum(ran.values())
+          print(f"ran={total} failed={failed} by_module={ran}")
+          missing = [m for m in REQUIRED if not ran.get(m)]
+          if failed or missing or total < int(os.environ["MIN_TESTS"]):
+              raise SystemExit(f"a test failed, or too few ran (files with none: {missing})")
+          PY

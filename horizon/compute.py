@@ -213,7 +213,11 @@ def lands_of(citation_row) -> tuple[list[datetime], int]:
 
 
 def first_rows(snaps: list[Snapshot]) -> dict[str, tuple[Snapshot, dict]]:
-    """For each unit id, the first snapshot whose row carries an authored_at."""
+    """For each unit id, the first snapshot whose row carries an authored_at.
+
+    A chain member whose work-units cannot be read freezes nothing; `build`
+    names every such member in the provenance and the drift.
+    """
     first: dict[str, tuple[Snapshot, dict]] = {}
     for s in snaps:
         for row in s.rows("work-units"):
@@ -392,7 +396,10 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         missing = []
         # Doors of (c) and (d) (section 6.3): an unreadable one leaves the unit
         # judged and that condition not applied to it, never out reason 5.
-        c_door_ok = cit is not None and cit.get("state") == "ok" and unreadable_lands == 0
+        # The judging snapshot's citations decide which lands were "recorded
+        # when judged"; unreadable there, (c) cannot be read for the unit.
+        c_door_ok = (cit is not None and cit.get("state") == "ok" and unreadable_lands == 0
+                     and jat.readable("citations"))
         vrow = verdict_rows.get(uid)
         d_door_ok = vrow is not None and vrow.get("state") == "ok"
         sshot = status_snapshot(snaps, authored)
@@ -436,18 +443,26 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         if ended:
             succ = [e for e in s_edges.get(uid, []) if e.get("successor_work_unit_id")]
             cur_edges = edges_of(cur)
-            if cur_edges is not None and sorted(map(json.dumps, cur_edges.get(uid, []))) != \
-                    sorted(map(json.dumps, s_edges.get(uid, []))):
+            def canon(es):
+                return sorted(json.dumps(e, sort_keys=True) for e in es)
+            if cur_edges is not None and canon(cur_edges.get(uid, [])) != canon(s_edges.get(uid, [])):
                 later_edges_not_applied += 1
-            ok_succ = False
+            ok_succ, succ_unreadable = False, False
             for e in succ:
-                srow2 = units.get(e["successor_work_unit_id"])
-                if not srow2 or not srow2.get("authored_at"):
+                sid = e["successor_work_unit_id"]
+                srow2 = units.get(sid)
+                if sid not in first or srow2 is None or "first_shipped_at" not in srow2:
+                    succ_unreadable = True  # never defaulted to "did not ship" (section 6.3)
                     continue
-                s_auth = ts(srow2["authored_at"])
+                s_auth = ts(first[sid][1]["authored_at"])  # frozen, as membership is
                 s_ship = ts(srow2.get("first_shipped_at"))
                 if s_auth.strftime("%Y-%m") == cohort and s_ship and s_ship <= s_auth + 28 * DAY:
                     ok_succ = True
+            if not ok_succ and succ_unreadable:
+                out["unknown"].append(slug)
+                unknown_rows.append({"slug": slug, "cohort": cohort,
+                                     "inputs": ["successor (its unit record cannot be read)"]})
+                continue
             if ok_succ:
                 out["counted_under_successor"].append(slug)
                 continue
@@ -490,6 +505,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         "judged": judged, "unknown_rows": unknown_rows, "c_applied": c_applied, "c_reason": c_reason,
         "edges_in_reading_snapshot": edges_of(cur) is not None, "drift": dict(sorted(drift.items())),
         "e2": e2, "e2_verdicts_unreadable": e2_verdicts_unreadable,
+        "members_without_work_units": [x.date for x in snaps if not x.readable("work-units")],
         "later_edges_not_applied": later_edges_not_applied,
     }
 
@@ -565,11 +581,14 @@ def cell(units, c_applied, apply_d, conf):
     return res
 
 
-def horizon(units, cells_d, c_applied, thresholds, rng):
-    """H50/H80 for one cohort with a percentile bootstrap (section 7)."""
-    conf = thresholds["intervals"]["confidence"]
-    B = thresholds["intervals"]["bootstrap_resamples"]
-    qs = thresholds["level"]["horizon_quantiles"]
+def horizon_rows(units, cells_d, c_applied):
+    """Section 7's fit rows (log2 size, y, weight).
+
+    Outside a (d)-applied cell every unit has weight 1. Inside one, a success
+    that was sampled carries (1/pi) * A / sum(1/pi) with y read from (d), and
+    an unsampled success weighs 0, so the cell's weighted success equals its
+    headline rate times N.
+    """
     weighted = []
     for u in units:
         y = 1 if base_success(u, c_applied) else 0
@@ -582,6 +601,15 @@ def horizon(units, cells_d, c_applied, thresholds, rng):
             else:
                 w = 0.0
         weighted.append((math.log2(u["size"]), y, w))
+    return weighted
+
+
+def horizon(units, cells_d, c_applied, thresholds, rng):
+    """H50/H80 for one cohort with a percentile bootstrap (section 7)."""
+    conf = thresholds["intervals"]["confidence"]
+    B = thresholds["intervals"]["bootstrap_resamples"]
+    qs = thresholds["level"]["horizon_quantiles"]
+    weighted = horizon_rows(units, cells_d, c_applied)
     max_size = max(u["size"] for u in units)
 
     def read(rows):
@@ -786,7 +814,8 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
         }
 
     comparison = comparison_readings(by_cohort, j["T"], c_applied, thresholds)
-    applied = ["a", "b"] + (["c"] if c_applied else []) + ["status"]
+    c_dropped = sorted(k for k, (c_ok, _d) in cohort_apply.items() if not c_ok) if c_applied else []
+    applied = ["a", "b"] + (["c"] if c_applied and not c_dropped else []) + ["status"]
     out = j["out"]
     in_pop = len(j["judged"]) + sum(len(v) for v in out.values())
 
@@ -876,6 +905,9 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
             "snapshot": cur.date, "manifest_sha256": cur.manifest_sha256,
             "chain": [{"date": s.date, "manifest_sha256": s.manifest_sha256} for s in snaps],
             "snapshot_state": cur.manifest.get("state"),
+            "chain_members_without_work_units": j["members_without_work_units"],
+            "membership_note": None if not j["members_without_work_units"] else
+            "membership, size and cohort froze from a later snapshot for units first seen in these members",
             "thresholds_sha256": hashlib.sha256((ROOT / "THRESHOLDS.toml").read_bytes()).hexdigest(),
             "definitions_sha256": hashlib.sha256((ROOT / "DEFINITIONS.md").read_bytes()).hexdigest(),
             "pins": pins,
@@ -885,7 +917,9 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
         "headline_conditions": applied,
         "conditions": {
             "a": "applied", "b": "applied",
-            "c": "applied" if c_applied else f"not applied: {j['c_reason']}",
+            "c": (f"not applied: {j['c_reason']}" if not c_applied else
+                  "applied" if not c_dropped else
+                  f"per cohort: dropped where a unit's (c) door cannot be read ({', '.join(c_dropped)})"),
             "d": "per cohort (see each cohort's label)",
             "successor": "read from each unit's status snapshot's edges"
             if j["edges_in_reading_snapshot"]

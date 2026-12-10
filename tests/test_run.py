@@ -1,0 +1,426 @@
+"""weekly/run.py: the weekly runner's stops, its publish plan, and where its bearer may and may not appear.
+
+Every test builds a throwaway evaluator checkout (E) holding the real weekly/run.py beside FAKE procedure,
+suites, pin check and compute; a throwaway qontinui-claude-config (C) whose coord-tenant-credential.sh and
+pinned-read.sh are stubs; and a qontinui-dev-notes clone (D) of a local bare origin. coord's /mcp door is a
+loopback HTTP server. Nothing reaches the network.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN_PY = ROOT / "weekly" / "run.py"
+TENANT = "c231d9da-1111-4222-8333-444455556666"
+POST_TENANT = "abcdef01-1111-4222-8333-444455556666"
+FINDING_ID = "0f1e2d3c-4b5a-4968-8776-655443322110"
+SIG = "SIGNATUREwithheldXYZ987"
+PREV_MANIFEST = b'{"date":"2026-12-09","files":{},"prev":null}\n'
+
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None,
+                                reason="needs bash and git")
+
+
+def b64(obj) -> str:
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+
+TOKEN = f"{b64({'alg': 'none'})}.{b64({'tenant_id': TENANT, 'device_id': 'dev'})}.{SIG}"
+
+
+def git(*args, cwd: Path) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c",
+                           "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args], cwd=cwd, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def write(path: Path, text: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+    if mode is not None:
+        path.chmod(mode)
+
+
+# --- the fakes ------------------------------------------------------------------------------------------------
+
+CTC_LIB = r'''
+ctc_owner_tenant() {
+  echo "$CTC_TMP $(stat -c %a "$CTC_TMP")" >> "$FAKE_LOG/ctc_called"
+  CTC_STATE="$FAKE_CTC_STATE"; CTC_TENANT=""; CTC_NOTE="fake note: state $FAKE_CTC_STATE"; CTC_BEARER_SRC=""
+  if [ "$CTC_STATE" = proven ]; then
+    CTC_TENANT="$FAKE_TENANT"; CTC_BEARER_SRC=env
+    printf 'Authorization: Bearer %s\n' "$FAKE_TOKEN" > "$CTC_TMP/bearer.hdr"
+  fi
+}
+ctc_expected_tenant() {
+  if [ -n "${FAKE_POST_TENANT:-}" ]; then CTC_EXPECTED_STATE=resolved; CTC_EXPECTED_TENANT="$FAKE_POST_TENANT"
+  else CTC_EXPECTED_STATE=unknown; CTC_EXPECTED_TENANT=""; CTC_EXPECTED_NOTE="no binding to act for"; fi
+}
+ctc_stage_for_tenant() { printf 'Authorization: Bearer %s\n' "$FAKE_TOKEN" > "$CTC_TMP/bearer.hdr"; printf env; }
+'''
+
+PINNED_READ = r'''
+#!/usr/bin/env bash
+root=.
+if [ "$1" = --root ]; then root=$2; shift 2; fi
+case "$1" in
+  sha) git -C "$root" rev-parse --verify "$2^{commit}" || exit 2 ;;
+  cat)
+    t=$(git -C "$root" cat-file -t "$2:$3" 2>/dev/null) || exit 1
+    [ "$t" = blob ] || exit 1
+    if [ "${4:-}" = --save ]; then git -C "$root" cat-file blob "$2:$3" > "$5"; else git -C "$root" cat-file blob "$2:$3"; fi ;;
+  *) exit 2 ;;
+esac
+'''
+
+SNAPSHOT = r'''
+import hashlib, json, os, sys
+from pathlib import Path
+log = Path(os.environ["FAKE_LOG"])
+args = sys.argv[1:]
+cmd = args[0]
+opt = {args[i]: args[i + 1] for i in range(1, len(args) - 1) if args[i].startswith("--")}
+if cmd == "take":
+    (log / "took").write_text(json.dumps({
+        "jwt_is_run_bearer": os.environ.get("COORD_DEVICE_JWT") == os.environ["FAKE_TOKEN"],
+        "tenant": os.environ.get("QONTINUI_TENANT_ID"), "prev_ref": opt["--prev-ref"],
+        "procedure_commit": opt["--procedure-commit"], "phase": opt["--phase"]}))
+    code = int(os.environ.get("FAKE_TAKE_EXIT", "0"))
+    out = Path(opt["--out"]); out.mkdir(parents=True)
+    (out / "work-units.jsonl.gz").write_bytes(b"rows")
+    prev = hashlib.sha256(Path(os.environ["FAKE_PREV_MANIFEST"]).read_bytes()).hexdigest()
+    (out / "manifest.json").write_text(json.dumps({"date": opt["--date"], "prev": prev, "files": {
+        "work-units": {"path": "work-units.jsonl.gz"}, "reverts": {"path": None}}}) + "\n")
+    sys.exit(code)
+if cmd == "status":
+    snap = Path(opt["--snapshot-dir"])
+    sha = hashlib.sha256((snap / "manifest.json").read_bytes()).hexdigest()
+    text = Path(opt["--status-in"]).read_text()
+    Path(opt["--status-out"]).write_text(text + f"snapshot: {snap.name} manifest={sha} prev=x rows=1\n")
+    sys.exit(int(os.environ.get("FAKE_STATUS_EXIT", "0")))
+sys.exit(2)
+'''
+
+SUITE = r'''
+import os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+log = Path(os.environ["FAKE_LOG"])
+(log / f"suite-{name}").write_text("jwt" if os.environ.get("COORD_DEVICE_JWT") else "no-jwt")
+if os.environ.get("SNAPTEST_KEEP"):
+    (Path(os.environ["SNAPTEST_KEEP"]) / "2026-12-07").mkdir(parents=True, exist_ok=True)
+if os.environ.get("FAKE_SUITE_FAIL") == name:
+    print("check R9/x FAILED"); sys.exit(1)
+'''
+
+RATIFIED = r'''
+import argparse, json, os
+ap = argparse.ArgumentParser()
+for a in ("--status", "--ctc-state", "--owner-tenant", "--ctc-note", "--bearer-file", "--coord", "--out",
+          "--coord-revive"):
+    ap.add_argument(a)
+ap.add_argument("--live", action="store_true")
+a = ap.parse_args()
+assert os.environ["FAKE_TOKEN"] in open(a.bearer_file).read()
+dead = os.environ.get("FAKE_DOOR") == "dead"
+door = {"answered": not dead, "reason": "https://x/mcp answered HTTP 503" if dead else None,
+        "reads_sent": 6, "reads_answered": 0 if dead else 6, "url": a.coord + "/mcp"}
+state = "pin UNKNOWN" if dead else "ratified in session, not recorded in coord"
+json.dump({"state": state, "drift": None if dead else 3, "door": door, "owner_tenant": a.owner_tenant},
+          open(a.out, "w"))
+print("pins:", state)
+'''
+
+COMPUTE = r'''
+import argparse, json, os
+from pathlib import Path
+ap = argparse.ArgumentParser()
+ap.add_argument("snapshots_dir"); ap.add_argument("date")
+ap.add_argument("--out"); ap.add_argument("--script-commit"); ap.add_argument("--pins")
+a = ap.parse_args()
+root = Path(a.snapshots_dir)
+assert (root / "2026-12-09" / "manifest.json").is_file(), "published snapshot missing"
+assert (root / a.date / "manifest.json").is_file(), "new snapshot missing"
+out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+(out / "table.json").write_text(json.dumps({"script": a.script_commit}) + "\n")
+(out / "table.md").write_text("# table\n")
+'''
+
+
+class McpStub:
+    """coord's POST /mcp, answering coord_post_finding."""
+
+    def __init__(self, status: int = 200):
+        self.calls: list[dict] = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                stub.calls.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+                reply = {"jsonrpc": "2.0", "id": body.get("id"), "result": {
+                    "content": [], "isError": False,
+                    "structuredContent": {"finding": {"finding_id": FINDING_ID}}}}
+                data = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self):
+        self.server.shutdown()
+
+
+@pytest.fixture
+def world(tmp_path):
+    e = tmp_path / "evals"
+    write(e / ".gitignore", "__pycache__/\n")
+    (e / "weekly").mkdir(parents=True)
+    shutil.copyfile(RUN_PY, e / "weekly" / "run.py")
+    write(e / "weekly" / "snapshot.py", SNAPSHOT)
+    write(e / "tests" / "snapshot_fixes.py", SUITE)
+    write(e / "tests" / "snapshot_ledger.py", SUITE)
+    write(e / "pins" / "__init__.py", "")
+    write(e / "pins" / "ratified.py", RATIFIED)
+    write(e / "horizon" / "__init__.py", "")
+    write(e / "horizon" / "compute.py", COMPUTE)
+    git("init", "-q", cwd=e)
+    git("add", "-A", cwd=e)
+    git("commit", "-qm", "fake evals", cwd=e)
+
+    c = tmp_path / "ccfg"
+    write(c / "scripts" / "lib" / "coord-tenant-credential.sh", CTC_LIB)
+    write(c / "scripts" / "lib" / "pinned-read.sh", PINNED_READ, 0o755)
+
+    seed = tmp_path / "seed"
+    write(seed / "ledgers" / "horizon" / "STATUS.md", f"""
+        # Horizon programme status
+        snapshot: 2026-12-09 manifest={__import__('hashlib').sha256(PREV_MANIFEST).hexdigest()} prev=none rows=1
+        chain: 1 snapshots, verified 2026-12-09T12:43:26Z
+        table: 2026-12-09 script={'1' * 40} manifest={'2' * 64} pins="ratified in session, not recorded in coord" drift=3
+        """)
+    (seed / "ledgers" / "horizon" / "snapshots" / "2026-12-09").mkdir(parents=True)
+    (seed / "ledgers" / "horizon" / "snapshots" / "2026-12-09" / "manifest.json").write_bytes(PREV_MANIFEST)
+    git("init", "-q", cwd=seed)
+    git("add", "-A", cwd=seed)
+    git("commit", "-qm", "seed", cwd=seed)
+    origin = tmp_path / "origin.git"
+    git("clone", "-q", "--bare", str(seed), str(origin), cwd=tmp_path)
+    d = tmp_path / "dev-notes"
+    git("clone", "-q", str(origin), str(d), cwd=tmp_path)
+    prev_manifest = tmp_path / "prev-manifest.json"
+    prev_manifest.write_bytes(PREV_MANIFEST)
+
+    log = tmp_path / "log"
+    log.mkdir()
+    stub = McpStub()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FAKE_", "QONTINUI_", "COORD_", "CTC_"))}
+    env.update(FAKE_LOG=str(log), FAKE_TOKEN=TOKEN, FAKE_TENANT=TENANT, FAKE_CTC_STATE="proven",
+               FAKE_PREV_MANIFEST=str(prev_manifest))
+    w = {"e": e, "c": c, "d": d, "origin": origin, "log": log, "stub": stub, "env": env,
+         "scratch": tmp_path / "scratch", "tmp": tmp_path}
+    yield w
+    stub.close()
+
+
+def run(w, *extra, date="2027-01-04", **env):
+    argv = [sys.executable, "-I", str(w["e"] / "weekly" / "run.py"), "--dev-notes", str(w["d"]), "--ccfg",
+            str(w["c"]), "--scratch", str(w["scratch"]), "--date", date, "--coord", w["stub"].url, *extra]
+    p = subprocess.run(argv, env={**w["env"], **env}, capture_output=True, text=True, timeout=120)
+    return p
+
+
+def last_line(p) -> str:
+    return p.stdout.strip().splitlines()[-1]
+
+
+def assert_bearer_nowhere(w, p):
+    assert TOKEN not in p.stdout and TOKEN not in p.stderr
+    assert SIG not in p.stdout and SIG not in p.stderr
+    if w["scratch"].exists():
+        for f in w["scratch"].rglob("*"):
+            if f.is_file():
+                assert SIG.encode() not in f.read_bytes(), f"bearer written to {f}"
+
+
+def ctc_tmp_gone(w):
+    lines = (w["log"] / "ctc_called").read_text().splitlines()
+    tmp, mode = lines[-1].split()
+    assert mode == "700"
+    assert not Path(tmp).exists(), "CTC_TMP survived the run"
+
+
+# --- the tests ------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("state", ["refuted", "unknown"])
+def test_owner_not_proven_takes_no_snapshot_and_posts_the_reason(world, state):
+    p = run(world, FAKE_CTC_STATE=state, FAKE_POST_TENANT=POST_TENANT)
+    assert p.returncode == 3, p.stdout + p.stderr
+    assert last_line(p).startswith(f"RUN: STOPPED owner-tenant {state}")
+    assert FINDING_ID in last_line(p)
+    assert not (world["log"] / "took").exists()
+    assert not list(world["log"].glob("suite-*"))
+    [call] = world["stub"].calls
+    assert call["path"] == "/mcp" and call["auth"] == f"Bearer {TOKEN}"
+    args = call["body"]["params"]["arguments"]
+    assert call["body"]["params"]["name"] == "coord_post_finding"
+    assert args["topic"] == "factory-horizon" and args["repo"] == "qontinui/qontinui-dev-notes"
+    assert f"CTC_STATE={state}" in args["body"] and f"fake note: state {state}" in args["body"]
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["owner"]["state"] == state and report["findings"][0]["finding_id"] == FINDING_ID
+    assert report["outcome"]["exit"] == 3
+    assert_bearer_nowhere(world, p)
+    ctc_tmp_gone(world)
+
+
+def test_owner_unknown_with_no_bearer_to_post_prints_the_finding(world):
+    p = run(world, FAKE_CTC_STATE="unknown")
+    assert p.returncode == 4, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: STOPPED owner-tenant unknown") and "NOT" in last_line(p)
+    assert "FINDING (not posted" in p.stdout and "CTC_STATE=unknown" in p.stdout
+    assert world["stub"].calls == []
+    assert not (world["log"] / "took").exists()
+    assert_bearer_nowhere(world, p)
+
+
+def test_owner_refuted_and_a_failing_door_prints_the_finding(world):
+    world["stub"].close()
+    world["stub"] = McpStub(status=500)
+    p = run(world, FAKE_CTC_STATE="refuted", FAKE_POST_TENANT=POST_TENANT)
+    assert p.returncode == 4, p.stdout + p.stderr
+    assert "answered HTTP 500" in p.stdout and "FINDING (not posted" in p.stdout
+    assert not (world["log"] / "took").exists()
+    assert_bearer_nowhere(world, p)
+
+
+def test_dirty_evaluator_tree_is_refused_before_any_read(world):
+    (world["e"] / "horizon" / "compute.py").write_text("# edited\n")
+    p = run(world)
+    assert p.returncode == 2, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: REFUSED the evaluator tree is not clean")
+    assert not (world["log"] / "ctc_called").exists()
+
+
+def test_untracked_file_in_evaluator_tree_is_refused(world):
+    (world["e"] / "weekly" / "extra.py").write_text("x = 1\n")
+    p = run(world)
+    assert p.returncode == 2 and "not clean" in last_line(p)
+
+
+def test_non_empty_scratch_is_refused(world):
+    world["scratch"].mkdir()
+    (world["scratch"] / "old").write_text("x")
+    p = run(world)
+    assert p.returncode == 2 and "--scratch" in last_line(p)
+
+
+@pytest.mark.parametrize("suite", ["snapshot_fixes.py", "snapshot_ledger.py"])
+def test_suite_failure_stops_before_take(world, suite):
+    p = run(world, FAKE_SUITE_FAIL=suite)
+    assert p.returncode == 6, p.stdout + p.stderr
+    assert last_line(p).startswith(f"RUN: STOPPED suite failed tests/{suite}")
+    assert not (world["log"] / "took").exists()
+    assert_bearer_nowhere(world, p)
+    ctc_tmp_gone(world)
+
+
+def test_take_unknown_stops_with_nothing_to_publish(world):
+    p = run(world, FAKE_TAKE_EXIT="3")
+    assert p.returncode == 7 and last_line(p).startswith("RUN: UNKNOWN take exited 3")
+    assert "PUBLISH" not in p.stdout
+
+
+def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
+    p = run(world, "--work-unit-id", "01234567-89ab-4def-8123-456789abcdef")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: ok 2027-01-04 snapshot manifest=")
+    evals_head = git("rev-parse", "HEAD", cwd=world["e"])
+    r = git("rev-parse", "refs/remotes/origin/main", cwd=world["d"])
+    took = json.loads((world["log"] / "took").read_text())
+    assert took == {"jwt_is_run_bearer": True, "tenant": TENANT, "prev_ref": r, "procedure_commit": evals_head,
+                    "phase": "4"}
+    # the suites ran without the credential
+    assert {f.read_text() for f in world["log"].glob("suite-*")} == {"no-jwt"}
+
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    blob = git("rev-parse", f"{r}:ledgers/horizon/STATUS.md", cwd=world["d"])
+    files = {f["path"]: f for f in report["publish"]["files"]}
+    assert files["ledgers/horizon/STATUS.md"]["based_on"] == blob
+    assert f"--based-on ledgers/horizon/STATUS.md={blob}" in p.stdout
+    for rel in ("snapshots/2027-01-04/manifest.json", "snapshots/2027-01-04/work-units.jsonl.gz",
+                "tables/2027-01-04/table.md", "tables/2027-01-04/table.json", "tables/2027-01-04/pins.json"):
+        assert files[f"ledgers/horizon/{rel}"]["based_on"] == "new"
+    assert len(files) == 6
+    manifest_sha = report["publish"]["table_line"].split("manifest=")[1].split()[0]
+    line = report["publish"]["table_line"]
+    assert re.fullmatch(rf'table: 2027-01-04 script={evals_head} manifest=[0-9a-f]{{64}} '
+                        r'pins="ratified in session, not recorded in coord" drift=3', line)
+    status = (world["scratch"] / "publish" / "STATUS.md").read_text()
+    assert status.endswith(line + "\n") and f"snapshot: 2027-01-04 manifest={manifest_sha}" in status
+    assert "plumbing-push.sh" in p.stdout
+
+    gates = report["gates"]["register"]
+    assert [g["phase_name"] for g in gates] == ["Phase 4 weekly work 2", "Phase 4 weekly check 2"]
+    assert [g["predicate"]["duration_secs"] for g in gates] == [7 * 86400, 9 * 86400]
+    assert all(g["predicate"]["kind"] == "time_elapsed" for g in gates)
+    assert gates[0]["continuation"] == {"action": "run_skill", "skill": "implement-phase", "args": [
+        "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve", "Phase 4"]}
+    assert gates[1]["continuation"]["args"][-1] == "check 2"
+    assert all(g["work_unit_id"] == "01234567-89ab-4def-8123-456789abcdef" for g in gates)
+    assert "Phase 4 weekly work 2" in p.stdout and "Phase 4 weekly check 2" in p.stdout
+    # the first table of 2027-01: the month's page is part of the plan
+    assert report["monthly_page"]["first_run_of_month"] is True and "MONTHLY PAGE" in p.stdout
+    assert report["pins"]["door_answered"] is True
+    assert world["stub"].calls == []  # nothing written to coord
+    assert_bearer_nowhere(world, p)
+    ctc_tmp_gone(world)
+
+
+def test_a_later_run_in_the_month_publishes_no_page_and_week_overrides(world):
+    p = run(world, "--week", "5", date="2026-12-16")
+    assert p.returncode == 0, p.stdout + p.stderr
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["monthly_page"]["first_run_of_month"] is False and "MONTHLY PAGE" not in p.stdout
+    assert [g["phase_name"] for g in report["gates"]["register"]] == ["Phase 4 weekly work 6",
+                                                                      "Phase 4 weekly check 6"]
+
+
+def test_no_door_answered_is_reported_distinctly_and_withholds_the_table(world):
+    p = run(world, FAKE_DOOR="dead")
+    assert p.returncode == 9, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: PARTIAL pins no door answered -- https://x/mcp answered HTTP 503")
+    assert "NO DOOR ANSWERED" in p.stdout
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["publish"]["table_withheld"] is True and report["publish"]["table_line"] is None
+    assert not any("tables/" in f["path"] for f in report["publish"]["files"])
+    [call] = world["stub"].calls
+    assert "no door answered" in call["body"]["params"]["arguments"]["title"]
+    assert_bearer_nowhere(world, p)
+
+
+def test_until_owner_is_a_probe(world):
+    p = run(world, "--until", "owner")
+    assert p.returncode == 11 and last_line(p).startswith(f"RUN: ok until=owner -- tenant {TENANT}")
+    assert not (world["log"] / "took").exists()
+    assert_bearer_nowhere(world, p)

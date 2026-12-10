@@ -1,10 +1,21 @@
-"""pins/ratified.py: each of the four states of DEFINITIONS.md section 2."""
+"""pins/ratified.py: each of the four states of DEFINITIONS.md section 2, and the live door."""
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
 
 from pins import ratified
+
+ROOT = Path(__file__).resolve().parents[1]
 
 Q1 = ratified.FIRST_QUESTION
 Q2 = "11111111-2222-4333-8444-555555555555"
@@ -117,26 +128,186 @@ def test_cli_offline(tmp_path):
     assert json.loads(out.read_text())["state"] == ratified.IN_SESSION
 
 
-def test_publish_payload_keeps_its_identity():
-    from horizon import publish
-    p = publish.payload("body\n", "2026-12")
-    assert p["source_repo"] == "qontinui-dev-notes/ledgers/horizon"
-    assert p["slug"] == "factory-horizon-2026-12" and p["kind"] == "investigation_report"
-    assert set(p) >= {"title", "status", "body", "content_sha256", "work_unit_slug", "intent_refs"}
-    import pytest
-    with pytest.raises(ValueError):
-        publish.payload("x", "2026-1")
+
+# --- the live door: POST <coord>/mcp under a bearer passed in --------------------
+
+TENANT = "0b7e6a2c-1d2e-4f30-8a4b-5c6d7e8f9a0b"
 
 
-def test_publish_refuses_a_mismatching_read_back(tmp_path, monkeypatch, capsys):
-    from horizon import publish
-    md = tmp_path / "table.md"
-    md.write_text("body\n")
-    monkeypatch.setattr(publish, "post", lambda door, body: "id-1")
-    monkeypatch.setattr(publish, "read_back", lambda door, i: "0" * 64)
-    assert publish.main([str(md), "--month", "2026-12"]) == 1
-    sent = {}
-    monkeypatch.setattr(publish, "read_back", lambda door, i: sent["sha"])
-    monkeypatch.setattr(publish, "post", lambda door, body: sent.update(sha=body["content_sha256"]) or "id-2")
-    assert publish.main([str(md), "--month", "2026-12"]) == 0
-    assert "PUBLISHED id-2" in capsys.readouterr().out
+def jwt(**claims):
+    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    return f"{enc({'alg': 'none'})}.{enc(claims)}.sig"
+
+
+BEARER = jwt(tenant_id=TENANT, sub="device")
+
+
+class StubCoord:
+    """A local `/mcp` door: answers coord_get_prompt_document and coord_get_answer as coord does."""
+
+    def __init__(self, mode="ok"):
+        self.mode, self.requests = mode, []
+        stub = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                stub.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "msg": msg})
+                status, body = stub.answer(self.path, msg)
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def answer(self, path, msg):
+        if self.mode == "down":
+            return 503, {"error": "unavailable"}
+        if path != "/mcp" or self.requests[-1]["auth"] != f"Bearer {BEARER}":
+            return 401, {"error": "unauthorized"}
+        name, args = msg["params"]["name"], msg["params"]["arguments"]
+        if self.mode == "masked" and name == "coord_get_answer":
+            result = {"content": [{"type": "text", "text": "masked"}], "isError": True,
+                      "structuredContent": {"error": ratified.NOT_SERVED, "tool": name}}
+        elif name == "coord_get_prompt_document":
+            key = f"{args['kind']}/{args['name']}"
+            version = ratified.SET_2026_12_07[key][0]
+            result = {"isError": False, "content": [],
+                      "structuredContent": {"document": {"current_version": version, "body": key}}}
+        else:
+            result = {"isError": False, "content": [], "structuredContent": {"status": "pending"}}
+        return 200, {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def coord():
+    stubs = []
+
+    def make(mode="ok"):
+        stubs.append(StubCoord(mode))
+        return stubs[-1]
+    yield make
+    for s in stubs:
+        s.close()
+
+
+def run_live(tmp_path, *extra, bearer=BEARER):
+    """`python -m pins.ratified --live` from a directory with no .mcp.json at or above it."""
+    cwd = tmp_path / "nowhere"
+    cwd.mkdir()
+    status = tmp_path / "STATUS.md"
+    status.write_text("registration: x\n")
+    hdr = tmp_path / "bearer.hdr"
+    hdr.write_text(f"Authorization: Bearer {bearer}\n")
+    hdr.chmod(0o600)
+    out = tmp_path / "pins.json"
+    argv = [sys.executable, "-m", "pins.ratified", "--live", "--status", str(status), "--out", str(out), *extra]
+    argv = [a.replace("{hdr}", str(hdr)) for a in argv]
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+    assert not any(Path(d, ".mcp.json").exists() for d in [cwd, *cwd.parents])
+    return p, (json.loads(out.read_text()) if out.exists() else None), out
+
+
+def test_live_reads_go_to_the_door_passed_in_whatever_the_cwd(tmp_path, coord):
+    c = coord()
+    p, pins, out = run_live(tmp_path, "--coord", c.url, "--ctc-state", "proven", "--owner-tenant", TENANT,
+                            "--bearer-file", "{hdr}")
+    assert p.returncode == 0, p.stderr
+    assert pins["state"] == ratified.IN_SESSION and pins["drift"] == 0
+    assert pins["owner_tenant"] == TENANT
+    assert pins["door"]["answered"] is True and pins["door"]["reads_answered"] == 5
+    assert {r["path"] for r in c.requests} == {"/mcp"}
+    assert all(r["msg"]["method"] == "tools/call" for r in c.requests)
+    assert "NO DOOR ANSWERED" not in p.stdout
+    for text in (p.stdout, p.stderr, out.read_text()):
+        assert BEARER not in text
+
+
+def test_a_run_no_door_answered_says_so_distinctly(tmp_path, coord):
+    c = coord("down")
+    p, pins, out = run_live(tmp_path, "--coord", c.url, "--ctc-state", "proven", "--owner-tenant", TENANT,
+                            "--bearer-file", "{hdr}")
+    assert p.returncode == 0
+    assert "NO DOOR ANSWERED" in p.stdout and "HTTP 503" in p.stdout
+    assert pins["state"] == ratified.UNKNOWN and pins["drift"] is None
+    assert pins["door"]["answered"] is False and "HTTP 503" in pins["door"]["reason"]
+    assert pins["reasons"][0].startswith("no door answered")
+    assert BEARER not in out.read_text()
+
+
+def test_an_unproven_owner_sends_nothing(tmp_path, coord):
+    c = coord()
+    p, pins, _ = run_live(tmp_path, "--coord", c.url, "--ctc-state", "refuted", "--ctc-note", "404 for every binding")
+    assert p.returncode == 0 and c.requests == []
+    assert "NO DOOR ANSWERED" in p.stdout
+    assert pins["door"]["answered"] is False and "CTC_STATE=refuted: 404 for every binding" in pins["door"]["reason"]
+    assert pins["state"] == ratified.UNKNOWN and pins["owner_tenant"] is None
+
+
+def test_a_bearer_for_another_tenant_sends_nothing(tmp_path, coord):
+    c = coord()
+    other = jwt(tenant_id="11111111-1111-4111-8111-111111111111")
+    p, pins, _ = run_live(tmp_path, "--coord", c.url, "--ctc-state", "proven", "--owner-tenant", TENANT,
+                          "--bearer-file", "{hdr}", bearer=other)
+    assert c.requests == [] and pins["door"]["answered"] is False
+    assert "not the owner tenant" in pins["door"]["reason"]
+
+
+def test_a_coord_base_that_is_neither_https_nor_loopback_is_refused(tmp_path):
+    p, pins, _ = run_live(tmp_path, "--coord", "http://coord.example.com", "--ctc-state", "proven",
+                          "--owner-tenant", TENANT, "--bearer-file", "{hdr}")
+    assert p.returncode == 2 and pins is None and "neither https nor loopback" in p.stderr
+
+
+def test_standalone_resolves_the_owner_from_the_ctc_lib_passed_in(tmp_path, coord):
+    c = coord()
+    lib = tmp_path / "ctc.sh"
+    # A stand-in for coord-tenant-credential.sh: the same contract (CTC_TMP, CTC_COORD_URL in;
+    # CTC_STATE/CTC_TENANT/CTC_NOTE out, the bearer at $CTC_TMP/bearer.hdr on proven).
+    lib.write_text(
+        'ctc_owner_tenant() {\n'
+        f'  [ "$1" = qontinui/qontinui-dev-notes ] && [ "$CTC_COORD_URL" = "{c.url}" ] || return 0\n'
+        f'  ( umask 077; printf "Authorization: Bearer %s\\n" "{BEARER}" > "$CTC_TMP/bearer.hdr" )\n'
+        f'  CTC_STATE=proven; CTC_TENANT={TENANT}; CTC_NOTE="proven: stub"\n'
+        '}\n')
+    p, pins, _ = run_live(tmp_path, "--coord", c.url, "--ctc-lib", str(lib))
+    assert p.returncode == 0, p.stderr
+    assert pins["state"] == ratified.IN_SESSION and pins["owner_tenant"] == TENANT
+    assert pins["door"]["answered"] is True and BEARER not in p.stdout
+
+
+def test_a_read_mcp_does_not_serve_falls_back_and_exit_8_is_unknown(tmp_path, coord):
+    c = coord("masked")
+    revive = tmp_path / "coord-revive.sh"
+    revive.write_text('echo "coord-revive: call -> TENANT_MISMATCH (acting x)" >&2\nexit 8\n')
+    p, pins, _ = run_live(tmp_path, "--coord", c.url, "--ctc-state", "proven", "--owner-tenant", TENANT,
+                          "--bearer-file", "{hdr}", "--coord-revive", str(revive))
+    assert pins["state"] == ratified.UNKNOWN
+    assert pins["door"]["fallback_reads"] == 1 and pins["door"]["answered"] is True
+    assert any("exit 8" in f and "TENANT_MISMATCH" in f for f in pins["door"]["failures"])
+    revive.write_text('printf \'{"isError":false,"structuredContent":{"status":"pending"}}\'\n')
+    second = tmp_path / "second"
+    second.mkdir()
+    p, pins, _ = run_live(second, "--coord", c.url, "--ctc-state", "proven", "--owner-tenant", TENANT,
+                          "--bearer-file", "{hdr}", "--coord-revive", str(revive))
+    assert pins["state"] == ratified.IN_SESSION and pins["door"]["fallback_reads"] == 1
+
+
+def test_live_flags_are_checked():
+    with pytest.raises(SystemExit):
+        ratified.main(["--live", "--status", "s", "--out", "o"])  # neither --ctc-state nor --ctc-lib
+    with pytest.raises(SystemExit):
+        ratified.main(["--live", "--status", "s", "--out", "o", "--ctc-state", "proven"])  # no bearer, no tenant

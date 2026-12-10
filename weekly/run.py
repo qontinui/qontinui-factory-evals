@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+"""The weekly horizon run: owner tenant, snapshot, pin check and table, then the publish plan.
+
+Plan 2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve,
+Phase 3b ("The runner"), run by Phase 4 each week. It lives in
+qontinui/qontinui-factory-evals (E) beside the procedure it drives
+(weekly/snapshot.py), and runs at E's HEAD, which it records as the pinned
+commit P. It READS and COMPUTES; it publishes nothing, registers no gate and
+writes to coord only to post a finding when it stops for an unproven owner or a
+pin check no door answered. What to publish and register is printed, and
+written to <scratch>/run.json, for the Phase 4 session to carry out.
+
+RECIPE (a Phase 4 session)
+==========================
+
+    cd E   # a clean qontinui-factory-evals checkout at the commit to run (origin's main, fetched)
+    python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
+        [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--week <n>] \\
+        [--work-unit-id <this plan's coord work unit>] [--finding-tenant <uuid>] [--until owner|pins]
+
+D is a qontinui-dev-notes checkout and C a qontinui-claude-config checkout
+(its scripts/lib/coord-tenant-credential.sh and scripts/lib/pinned-read.sh
+are used where they are, never vendored). The run:
+
+ 1. refuses unless E has no tracked change and no untracked file (`git status
+    --porcelain`), and records HEAD as P. take checks the same thing again.
+ 2. resolves the tenant owning qontinui/qontinui-dev-notes: one bash sources
+    C's coord-tenant-credential.sh with CTC_TMP a private 0700 directory, calls
+    `ctc_owner_tenant qontinui/qontinui-dev-notes` directly (never in `$(...)`)
+    and prints CTC_STATE, CTC_TENANT, CTC_NOTE and CTC_BEARER_SRC NUL-delimited.
+    Only `proven` goes on. `refuted` or `unknown` stops with no snapshot and
+    posts the reason as a coord finding (topic `factory-horizon`, repo
+    qontinui/qontinui-dev-notes, so coord files it in the owning tenant)
+    through `POST <coord>/mcp` `coord_post_finding`, under a bearer staged for
+    the tenant `ctc_expected_tenant` resolves (--finding-tenant, else
+    $QONTINUI_TENANT_ID, else the device's sole binding). When no bearer can be
+    staged or the post is not confirmed by a finding id, it prints the
+    finding's title and body and exits 4: the caller posts it. On `proven`
+    the bearer at $CTC_TMP/bearer.hdr is the run's credential: its token is
+    read in this process and handed to take only as $COORD_DEVICE_JWT, in that
+    child's environment; CTC_TENANT is exported to every child as
+    QONTINUI_TENANT_ID. The token is never printed, never on argv and never
+    written outside CTC_TMP, which is deleted at exit; every child log is
+    scrubbed of it before it is kept.
+ 3. fetches D (`git fetch origin main`, never pull or rebase), resolves R =
+    refs/remotes/origin/main ONCE through pinned-read.sh, and reads
+    ledgers/horizon/STATUS.md at R into the scratch directory. Every git it
+    runs on D or E runs under the environment snapshot.py's `git_read_env`
+    defines (the recipe's gitr): no variable pointing git at another
+    repository, no GIT_CONFIG_* but the credential.* pairs, replace refs off,
+    no graft file.
+ 4. runs the procedure's two offline suites (tests/snapshot_fixes.py, then
+    tests/snapshot_ledger.py on the snapshot the first keeps) exactly as
+    weekly/snapshot.py's docstring recipe does, with no credential in their
+    environment; a nonzero exit stops the run before take. Then `take
+    --phase 4 --prev-root D --prev-ref R --procedure-commit P --evals-root E`,
+    `status` (STATUS.new.md, chain read at R), the pin check (`python -m
+    pins.ratified --live --ctc-state proven --owner-tenant T --ctc-note ...
+    --bearer-file $CTC_TMP/bearer.hdr --coord <coord> [--coord-revive
+    C/.claude/skills/coord-revive/coord-revive.sh]`, writing pins.json; its
+    `door` block is read, and `answered: false` is reported as NO DOOR
+    ANSWERED with its reason, never as an ordinary pin UNKNOWN), and
+    `python -m horizon.compute <scratch>/ledger/snapshots <date> --script-commit
+    P --pins pins.json` over a ledger-shaped directory holding every snapshot
+    published at R plus the new one.
+ 5. prints, without running them, the plumbing-push.sh command that publishes
+    STATUS.md (based on the blob read at R, with the `table:` line appended as
+    `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`), the
+    snapshot's files and tables/<date>/{table.md,table.json,pins.json}, all
+    `new`; the horizon.publish command for the month's page when no `table:`
+    line at R is dated in this month; and the next week's gate pair (plan
+    Phase 4 step 7). Then the Phase 4 session pushes (trusting only the
+    PUSHED line), runs `weekly/snapshot.py verify --root D --date <date>
+    --evals-root E` after a fresh fetch, publishes the page, registers the two
+    gates and reads them back with `will_dispatch: true`.
+
+The week number n is the count of `snapshot:` lines in STATUS.md at R (the
+Phase 1 baseline is one, so the first weekly run is week 1 and registers the
+`... 2` pair); --week overrides it. --until owner stops after step 2, --until
+pins after the pin check (no suite, no take): both are probes and exit 11.
+
+EXIT CODES (every exit path ends with one `RUN: ...` line)
+    0  RUN: ok             snapshot, table and publish plan ready
+    1  RUN: UNKNOWN        an internal fault (an exception); nothing to publish
+    2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty
+    3  RUN: STOPPED owner-tenant <refuted|unknown>   finding posted (its id printed)
+    4  RUN: STOPPED owner-tenant <refuted|unknown>   finding NOT posted: its body is printed for the caller
+    5  RUN: STOPPED dev-notes   the fetch or the read at R failed (a stale R would read an old tip)
+    6  RUN: STOPPED suite failed   an offline suite failed; no take
+    7  RUN: UNKNOWN take    take exited nonzero (3: an UNKNOWN or SMOKE snapshot; 2: refused)
+    8  RUN: STOPPED status refused   status refused the snapshot or the STATUS chain
+    9  RUN: PARTIAL pins no door answered   snapshot publishable, table withheld, reason posted or printed
+   10  RUN: PARTIAL table   the pin check or compute.py failed; snapshot publishable, table withheld
+   11  RUN: ok until=<stage>   a probe run stopped where --until asked
+
+EACH CALL WHOSE COORD DOOR WRITES WHEN READ
+===========================================
+
+Read against qontinui-coord origin/main 1d14ebd2d646b216f253d8b933929394360579ac and qontinui-web origin/main
+264253e75dfe5543fd874b8b555c6a1af29068a8 (2026-12-10), each handler to one level below its helpers. "None found"
+means no INSERT/UPDATE/upsert, persisted refresh, stamp, ledger row or durable publish on that path. A later coord
+can change any of these: re-read before relying on one.
+
+Shared by many calls:
+  * require_jwt (auth.rs), which guards POST /mcp and the HTTP reads marked (+obs), calls
+    agent_door_observer::observe after every success. That function is a detached INSERT INTO
+    coord.session_events (event_kind coord-transport-rung, BRIDGE_INSERT_SQL, agent_door_observer.rs:653). It
+    lands only when the request carries an X-Coord-Caller-Session uuid header and the token's device owns that
+    session. Neither this run nor the procedure sends that header, so here it writes nothing.
+  * The db_scope census counts every request that takes a database connection. The census_flush worker
+    upserts the counts into coord.db_scope_census and coord.db_scope_census_flushes every 60 s
+    (census_flush.rs). That write is aggregate and delayed, but every read below feeds it.
+
+Per call (who makes it) -- handler -- write on read:
+  * GET /health (take) -- routes.rs health -- none found.
+  * GET /coord/agent-work-units/overview (take, +obs) -- work_unit_registry get_overview_agent -- none found.
+  * GET /coord/agent-work-units, the walk (take, +obs) -- work_unit_registry get_list_agent -- none found.
+  * GET /coord/agent-work-units/:slug (take, verify, +obs) -- work_unit_registry get_by_slug_agent -- none found.
+  * GET /coord/agent-work-units/:slug/citations (take, +obs) -- work_unit_registry get_citations_agent -- none
+    found. There is no re-enrich, and retire_superseded_landed edits only the answer.
+  * POST /mcp coord_pr_status (take) -- mcp/tools.rs pr_status_handler -- no DB write found. A live PR with a
+    verdict code makes GitHub API reads, and a worker folds their rate-limit accounting into
+    coord.outbound_budget_windows (indirect).
+  * GET /coord/verification/verdicts (take, +obs) -- work_unit_verification get_verdicts_agent -- none found.
+  * GET /coord/verification/metrics (take) -- work_unit_verification get_metrics_agent -- none found. It uses
+    read_salt only, and the route's require_jwt_or_operator calls no observer.
+  * GET /coord/agent-findings by finding_id, topic or resource_keys (take, verify, +obs) -- findings
+    recent_findings_agent -- none found. There is no read or triage stamp; triage is written only by
+    mark_triaged.
+  * GET /coord/overlord/interventions (take, +obs) -- overlord_interventions get_interventions -- none found
+    (a READ ONLY transaction).
+  * GET /coord/alerts?kind=red_main (take) -- fleet_health get_alerts -- none found.
+  * GET /coord/launch-budget?repo= (take, +obs) -- launch_budget_store get_launch_budget -- none found. Its
+    samples and ledger are written by other doors.
+  * GET /coord/session-runs/stats (take, +obs) -- session_runs::routes get_session_run_stats -- none found.
+  * POST /mcp coord_check_gate_predicate, sql_count (take) -- mcp/tools.rs check_gate_predicate_handler -- none
+    found. The named query runs in a transaction that is rolled back.
+  * GET /coord/verification/queue (take, +obs) -- work_unit_verification get_queue_agent -> queue_response ->
+    resolve_rate -- WRITES, ONCE PER TENANT. It records no selection or draw row. But a tenant with no salt
+    gets ensure_salt (work_unit_verification.rs:676, called at :875): INSERT ... ON CONFLICT into
+    coord.tenant_merge_settings.verification_salt.
+  * POST /mcp coord_get_prompt_document (pin check) -- mcp/tools.rs get_prompt_document_handler -- WRITES, ONCE
+    PER TENANT PER coord PROCESS. prompt_documents::ensure_prompt_document_seeds inserts any missing seed rows
+    (ON CONFLICT DO NOTHING) into prompt_documents and prompt_document_versions.
+  * POST /mcp coord_get_answer (pin check) -- mcp/tools.rs get_answer_handler -- WRITES WHEN THE QUESTION IS
+    ANSWERED. agent_questions::resume_asker_after_answer (agent_questions.rs:3005) runs UPDATE coord.sessions
+    SET session_status 'working' for an asker still in waiting_human. So once 5610f541 is answered, this read
+    can resume its asker.
+  * The POST /mcp door itself (take, pin check) -- mcp/mod.rs mcp_authed / tools_call -- only the observer row,
+    under its conditions above.
+  * GET /pr-merge/<repo>/0/author-session (ctc_owner_tenant, +obs) -- pr_merge get_author_session -- none found.
+  * POST /coord/devices/<id>/tenant-token and POST /agents/credential (ctc staging, when it mints) --
+    tenant_token_seed post_device_tenant_token and agent_worktrees post_credential -- none found. There is no
+    jti or issuance row; tokens are signed in memory.
+  * POST /mcp coord_query_identity with no token argument (ctc_bindings) -- mcp/tools.rs query_identity_handler
+    -- none found. Only the admin token-introspection path stamps last_login.
+  * qontinui-web GET /api/v1/plan-library?kind=plan&work_unit_slug= (and &slug=), and
+    /api/v1/plan-library/{id}?include_coord=false (take, edges) -- endpoints/plan_library.py
+    list_work_artifacts and get_work_artifact -- none found. Device-JWT auth is a verify and a SELECT of the
+    User, with no JIT provisioning and no last_login.
+  * POST /mcp coord_post_finding (this run, only on an unproven owner or a pin check no door answered) -- a
+    write by design: one coord.findings row.
+
+This audit was delegated to a fresh-context reader, given the call list and not this file. Its three conditional
+writes were then checked against the lines cited.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
+PLAN_WORK_UNIT_ID = "1313f4f9-1b53-4292-9065-9205dfc5ed41"  # coord work unit of PLAN in tenant c231d9da (read 2026-12-10)
+OWNER_REPO = "qontinui/qontinui-dev-notes"
+DEFAULT_COORD = "https://coord.qontinui.io"
+STATUS_REL = "ledgers/horizon/STATUS.md"
+SNAP_REL = "ledgers/horizon/snapshots"
+TABLE_REL = "ledgers/horizon/tables"
+FINDING_TOPIC = "factory-horizon"
+LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SNAPSHOT_LINE = re.compile(r"^snapshot:\s+(\d{4}-\d{2}-\d{2})\s+manifest=([0-9a-f]{64})\b")
+TABLE_LINE = re.compile(r"^table:\s+(\d{4}-\d{2}-\d{2})\b")
+WEEK_SECS = 7 * 86400
+CHECK_SECS = 9 * 86400
+
+EXIT_OK, EXIT_UNKNOWN, EXIT_REFUSED = 0, 1, 2
+EXIT_OWNER_POSTED, EXIT_OWNER_UNPOSTED, EXIT_DEV_NOTES = 3, 4, 5
+EXIT_SUITE, EXIT_TAKE, EXIT_STATUS, EXIT_NO_DOOR, EXIT_TABLE, EXIT_UNTIL = 6, 7, 8, 9, 10, 11
+
+# The owner resolution. ctc_owner_tenant is called directly (never inside $(...), whose subshell would lose
+# CTC_STATE). Fields are NUL-delimited: a note may hold any character but NUL. When the owner is not proven and
+# a post is wanted, a second record names the tenant a bearer was staged for, for the finding.
+OWNER_SH = r'''
+lib=$1; repo=$2; post=$3; ptenant=$4
+if ! . "$lib" >/dev/null 2>&1; then printf 'unknown\0\0sourcing the credential library failed\0\0'; exit 0; fi
+ctc_owner_tenant "$repo" >/dev/null 2>&1
+printf '%s\0%s\0%s\0%s\0' "${CTC_STATE:-unknown}" "${CTC_TENANT:-}" "${CTC_NOTE:-}" "${CTC_BEARER_SRC:-}"
+[ "${CTC_STATE:-}" = proven ] && exit 0
+[ "$post" = post ] || exit 0
+if [ -n "$ptenant" ]; then ctc_expected_tenant --tenant "$ptenant" --no-slug >/dev/null 2>&1
+else ctc_expected_tenant --no-slug >/dev/null 2>&1; fi
+src=""
+if [ "${CTC_EXPECTED_STATE:-}" = resolved ]; then src=$(ctc_stage_for_tenant "$CTC_EXPECTED_TENANT" 2>/dev/null); fi
+printf '%s\0%s\0%s\0%s\0' "${CTC_EXPECTED_STATE:-unknown}" "${CTC_EXPECTED_TENANT:-}" "${CTC_EXPECTED_NOTE:-}" "$src"
+'''
+
+# git configuration given through the environment, and every variable that points git at another repository:
+# the same rule as weekly/snapshot.py git_read_env (the recipe's gitr).
+GIT_SCOPE_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY",
+                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+                  "GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_SHALLOW_FILE")
+GIT_CONFIG_VARS = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG")
+
+
+class Stop(Exception):
+    """A planned stop: the exit code and the final line's text."""
+
+    def __init__(self, code: int, line: str, detail: str = ""):
+        super().__init__(line)
+        self.code, self.line, self.detail = code, line, detail
+
+
+def git_env(base: dict[str, str]) -> dict[str, str]:
+    """`base` with git confined to the repository it is run on (snapshot.py git_read_env's rule)."""
+    env = {k: v for k, v in base.items() if k not in GIT_SCOPE_VARS + GIT_CONFIG_VARS
+           and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    count = base.get("GIT_CONFIG_COUNT", "")
+    n = min(int(count), 1000) if re.fullmatch(r"[0123456789]+", count) else 0
+    kept = [(base[f"GIT_CONFIG_KEY_{i}"], base[f"GIT_CONFIG_VALUE_{i}"]) for i in range(n)
+            if f"GIT_CONFIG_KEY_{i}" in base and f"GIT_CONFIG_VALUE_{i}" in base
+            and base[f"GIT_CONFIG_KEY_{i}"].lower().startswith("credential.")]
+    for j, (k, v) in enumerate(kept):
+        env[f"GIT_CONFIG_KEY_{j}"], env[f"GIT_CONFIG_VALUE_{j}"] = k, v
+    if kept:
+        env["GIT_CONFIG_COUNT"] = str(len(kept))
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE="/dev/null/grafts")
+    return env
+
+
+def coord_base(url: str) -> str:
+    """The coord base, refused unless https or loopback http (a bearer is sent to it)."""
+    parts = urllib.parse.urlsplit(url)
+    ok = (parts.scheme == "https" and bool(parts.hostname)) or (parts.scheme == "http" and parts.hostname in LOOPBACK)
+    if not ok or parts.username or parts.password or parts.query or parts.fragment or parts.path not in ("", "/"):
+        raise ValueError(f"coord base {url!r} is not https://host[:port] or loopback http")
+    return url.rstrip("/")
+
+
+def read_bearer(path: Path) -> str | None:
+    """The token of the `Authorization: Bearer <token>` line of a header file, or None."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in text.splitlines():
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "authorization":
+            scheme, _, token = value.strip().partition(" ")
+            token = token.strip()
+            if scheme.lower() == "bearer" and token and not any(c.isspace() for c in token):
+                return token
+    return None
+
+
+def jwt_claim(token: str, name: str):
+    """One claim of a JWT payload (base64, not encrypted), or None. Only the claim is returned."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError:
+        return None
+    return claims.get(name) if isinstance(claims, dict) else None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Run:
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.evals = Path(__file__).resolve().parent.parent
+        self.dev_notes = Path(args.dev_notes).resolve()
+        self.ccfg = Path(args.ccfg).resolve()
+        self.scratch = Path(args.scratch).resolve()
+        self.ctc_lib = self.ccfg / "scripts/lib/coord-tenant-credential.sh"
+        self.pinned_read = self.ccfg / "scripts/lib/pinned-read.sh"
+        revive = self.ccfg / ".claude/skills/coord-revive/coord-revive.sh"
+        self.coord_revive = revive if revive.is_file() else None
+        self.py = sys.executable
+        self.started = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        self.date = args.date or self.started.date().isoformat()
+        self.ctc_tmp: Path | None = None
+        self._token: str | None = None
+        self.tenant: str | None = None
+        self.report: dict = {
+            "schema": "horizon-weekly-run/1", "plan": PLAN, "date": self.date, "phase": args.phase,
+            "started_at": self.started.isoformat().replace("+00:00", "Z"), "python": platform.python_version(),
+            "evals_root": str(self.evals), "dev_notes": str(self.dev_notes), "ccfg": str(self.ccfg),
+            "coord": None, "procedure_commit": None, "dev_notes_ref": None, "owner": None, "steps": [],
+            "findings": [], "publish": None, "gates": None, "monthly_page": None, "outcome": None}
+
+    # --- plumbing ---------------------------------------------------------------------------------------------
+
+    def log(self, msg: str) -> None:
+        print(msg, flush=True)
+
+    def scrub(self, text: str) -> str:
+        return text.replace(self._token, "[bearer withheld]") if self._token else text
+
+    def child_env(self, *, credential: bool = False, extra: dict[str, str] | None = None) -> dict[str, str]:
+        """Every child's environment: no inherited device JWT unless this run hands it its own."""
+        env = git_env(dict(os.environ))
+        env.update(extra or {})
+        env.pop("COORD_DEVICE_JWT", None)
+        if self.tenant:
+            env["QONTINUI_TENANT_ID"] = self.tenant
+        if credential and self._token:
+            env["COORD_DEVICE_JWT"] = self._token
+        if self.args.coord:
+            env["COORD_HTTP_URL"] = self.report["coord"]
+        return env
+
+    def run(self, name: str, argv: list[str], *, cwd: Path | None = None, credential: bool = False,
+            capture: bool = False, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        """Run one child, its output kept (scrubbed of the bearer) at <scratch>/logs/<name>.log."""
+        logs = self.scratch / "logs"
+        logs.mkdir(exist_ok=True)
+        log = logs / f"{name}.log"
+        with tempfile.TemporaryFile() as out:
+            p = subprocess.run(argv, cwd=cwd or self.scratch, env=self.child_env(credential=credential, extra=extra_env),
+                               stdout=subprocess.PIPE if capture else out, stderr=out, check=False)
+            out.seek(0)
+            text = self.scrub(out.read().decode("utf-8", "replace"))
+        stdout = self.scrub(p.stdout.decode("utf-8", "replace")) if capture else ""
+        log.write_text((stdout + "\n" if capture else "") + text, encoding="utf-8")
+        self.report["steps"].append({"step": name, "exit": p.returncode, "log": str(log)})
+        p.stdout = stdout  # type: ignore[assignment]
+        p.stderr = text  # type: ignore[assignment]
+        return p
+
+    def tail(self, p: subprocess.CompletedProcess, n: int = 15) -> str:
+        lines = (str(p.stdout or "") + "\n" + str(p.stderr or "")).strip().splitlines()
+        return "\n".join("    " + ln for ln in lines[-n:])
+
+    # --- steps ------------------------------------------------------------------------------------------------
+
+    def check_evals(self) -> None:
+        g = ["git", "-C", str(self.evals)]
+        st = subprocess.run(g + ["status", "--porcelain", "--untracked-files=normal"], capture_output=True,
+                            text=True, env=git_env(dict(os.environ)), check=False)
+        if st.returncode != 0:
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED the evaluator repo {self.evals} is not a readable git checkout")
+        if st.stdout.strip():
+            changed = ", ".join(ln[3:] for ln in st.stdout.splitlines()[:8])
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED the evaluator tree is not clean ({changed}); "
+                                     "run only at a pushed commit with no change")
+        head = subprocess.run(g + ["rev-parse", "--verify", "HEAD^{commit}"], capture_output=True, text=True,
+                              env=git_env(dict(os.environ)), check=False).stdout.strip()
+        if not HEX40.match(head):
+            raise Stop(EXIT_REFUSED, "RUN: REFUSED the evaluator repo's HEAD does not resolve to a commit")
+        self.commit = head
+        self.report["procedure_commit"] = head
+        self.log(f"run: evaluator {self.evals} clean at {head}")
+
+    def resolve_owner(self) -> None:
+        self.ctc_tmp = Path(tempfile.mkdtemp(prefix="horizon-run-ctc-"))
+        os.chmod(self.ctc_tmp, 0o700)
+        env = dict(os.environ, CTC_TMP=str(self.ctc_tmp), CTC_COORD_URL=self.report["coord"])
+        try:
+            p = subprocess.run(["bash", "-c", OWNER_SH, "horizon-run", str(self.ctc_lib), OWNER_REPO, "post",
+                                self.args.finding_tenant or ""], env=env, capture_output=True, timeout=600,
+                               check=False)
+            fields = p.stdout.decode("utf-8", "replace").split("\0")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            fields = ["unknown", "", f"ctc_owner_tenant did not finish ({type(exc).__name__})", ""]
+        fields += [""] * 8
+        state, tenant, note, src = (f.strip() for f in fields[:4])
+        state = state if state in ("proven", "refuted", "unknown") else "unknown"
+        note = " ".join(note.split())
+        owner = {"state": state, "tenant": tenant or None, "note": note, "bearer_source": src or None}
+        self.report["owner"] = owner
+        self.log(f"run: owner of {OWNER_REPO}: {state}{' ' + tenant if tenant else ''} -- {note}")
+        if state == "proven" and UUID.match(tenant or ""):
+            token = read_bearer(self.ctc_tmp / "bearer.hdr")
+            if token is None:
+                owner.update(state="unknown", note=note + "; the proven bearer file holds no usable bearer")
+            elif jwt_claim(token, "tenant_id") not in (None, tenant):
+                owner.update(state="unknown", note=note + "; the staged bearer claims another tenant")
+            else:
+                self._token, self.tenant = token, tenant
+                return
+        post = {"state": fields[4].strip() or "unknown", "tenant": fields[5].strip() or None,
+                "note": " ".join(fields[6].split()), "bearer_source": fields[7].strip() or None}
+        state = owner["state"]
+        title = (f"Horizon weekly run {self.date} stopped before its snapshot: the tenant owning {OWNER_REPO} "
+                 f"is {state}, not proven, so no snapshot was taken")
+        body = (f"EVIDENCE: weekly/run.py at qontinui/qontinui-factory-evals {self.commit} resolved the owner of "
+                f"{OWNER_REPO} with ctc_owner_tenant (C={self.ccfg}): CTC_STATE={state}, CTC_TENANT="
+                f"{owner['tenant'] or '-'}, CTC_NOTE: {owner['note']}\n"
+                f"METHOD: python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <dir> --until owner re-runs "
+                f"the same resolution and nothing else.\n"
+                f"WHAT TO DO: make the owning tenant provable on this device (a credential for it: "
+                f"$COORD_DEVICE_JWT, ~/.qontinui/coord-device-jwt, the local runner, or the per-binding door), then "
+                f"re-run Phase 4 of plan {PLAN}. Until then this week has no snapshot; the check gate's catch-up "
+                f"take covers it.")
+        posted = self.post_finding(title, body, post, extra_keys=[f"plan:{PLAN}", "weekly-run:owner-tenant"])
+        if posted:
+            raise Stop(EXIT_OWNER_POSTED, f"RUN: STOPPED owner-tenant {state} -- no snapshot; finding {posted} posted")
+        raise Stop(EXIT_OWNER_UNPOSTED, f"RUN: STOPPED owner-tenant {state} -- no snapshot; the finding was NOT "
+                                        "posted: post the FINDING above (topic factory-horizon)")
+
+    def post_finding(self, title: str, body: str, door: dict, extra_keys: list[str]) -> str | None:
+        """POST <coord>/mcp coord_post_finding under the bearer staged for `door`; the finding id, or None.
+
+        `door` is {"state","tenant","note","bearer_source"} for the bearer in $CTC_TMP/bearer.hdr (or the run's
+        proven bearer when this run has one). A post that fails or returns no finding id prints the finding."""
+        finding = {"title": title, "body": body, "topic": FINDING_TOPIC, "kind": "status", "repo": OWNER_REPO,
+                   "resource_keys": [f"date:{self.date}", *extra_keys]}
+        record = {"title": title, "topic": FINDING_TOPIC, "posted": False, "finding_id": None, "why": None}
+        self.report["findings"].append(record)
+        token = self._token
+        if token is None:
+            src = door.get("bearer_source") or ""
+            if door.get("state") == "resolved" and src and not src.startswith("rejected") and self.ctc_tmp:
+                token = read_bearer(self.ctc_tmp / "bearer.hdr")
+            if token is None:
+                record["why"] = (f"no bearer could be staged to post it (tenant to act for: "
+                                 f"{door.get('state')} {door.get('tenant') or ''} {src} {door.get('note') or ''})")
+        if token is not None:
+            msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "coord_post_finding", "arguments": finding}}
+            req = urllib.request.Request(self.report["coord"] + "/mcp", data=json.dumps(msg).encode("utf-8"),
+                                         method="POST", headers={
+                                             "Content-Type": "application/json", "Accept": "application/json",
+                                             "Authorization": f"Bearer {token}", "x-qontinui-transport": "remote_mcp",
+                                             "x-qontinui-reporter": "factory-evals-weekly-run"})
+            try:
+                with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as resp:
+                    reply = json.loads(resp.read())
+                result = reply.get("result") if isinstance(reply, dict) else None
+                sc = (result or {}).get("structuredContent") or {}
+                fid = (sc.get("finding") or {}).get("finding_id") if isinstance(sc.get("finding"), dict) else None
+                fid = fid or sc.get("finding_id")
+                if result and not result.get("isError") and isinstance(fid, str) and UUID.match(fid):
+                    record.update(posted=True, finding_id=fid)
+                    self.log(f"run: finding {fid} posted (topic {FINDING_TOPIC})")
+                    return fid
+                err = reply.get("error") if isinstance(reply, dict) else None
+                record["why"] = (f"JSON-RPC error {err.get('code')}: {err.get('message')}" if isinstance(err, dict)
+                                 else "the reply carried no finding id")
+            except urllib.error.HTTPError as exc:
+                record["why"] = f"{self.report['coord']}/mcp answered HTTP {exc.code}"
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                record["why"] = f"{self.report['coord']}/mcp gave no readable answer ({type(exc).__name__})"
+        record["body"] = body
+        self.log(f"FINDING (not posted: {record['why']}) topic={FINDING_TOPIC} repo={OWNER_REPO}\n"
+                 f"  title: {title}\n  body:\n" + "\n".join("    " + ln for ln in body.splitlines()))
+        return None
+
+    def read_dev_notes(self) -> None:
+        f = self.run("fetch-dev-notes", ["git", "-C", str(self.dev_notes), "fetch", "origin", "main"])
+        if f.returncode != 0:
+            raise Stop(EXIT_DEV_NOTES, f"RUN: STOPPED dev-notes fetch failed (exit {f.returncode}); a stale R "
+                                       "would read and publish on an old tip", self.tail(f))
+        r = self.run("resolve-r", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "sha",
+                                   "refs/remotes/origin/main"], capture=True)
+        sha = str(r.stdout).strip().splitlines()[-1:] if r.returncode == 0 else []
+        if not sha or not HEX40.match(sha[0]):
+            raise Stop(EXIT_DEV_NOTES, "RUN: STOPPED dev-notes refs/remotes/origin/main did not resolve", self.tail(r))
+        self.ref = sha[0]
+        self.report["dev_notes_ref"] = self.ref
+        self.status_in = self.scratch / "STATUS.md"
+        c = self.run("read-status", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat", self.ref,
+                                     STATUS_REL, "--save", str(self.status_in)])
+        if c.returncode != 0 or not self.status_in.is_file():
+            what = "is not at R (MISSING_AT_REF)" if c.returncode == 1 else "could not be read (UNKNOWN)"
+            raise Stop(EXIT_DEV_NOTES, f"RUN: STOPPED dev-notes {STATUS_REL} {what} at {self.ref}; a weekly take "
+                                       "chains onto a published snapshot", self.tail(c))
+        blob = self.run("hash-status", ["git", "-C", str(self.dev_notes), "hash-object", "--no-filters",
+                                        str(self.status_in)], capture=True)
+        at_ref = self.run("blob-at-r", ["git", "-C", str(self.dev_notes), "rev-parse", f"{self.ref}:{STATUS_REL}"],
+                          capture=True)
+        self.status_blob = str(blob.stdout).strip()
+        if blob.returncode != 0 or self.status_blob != str(at_ref.stdout).strip():
+            raise Stop(EXIT_DEV_NOTES, "RUN: STOPPED dev-notes the STATUS.md read does not hash to its blob at R")
+        lines = self.status_in.read_text(encoding="utf-8").splitlines()
+        self.snapshot_lines = [m.groups() for m in (SNAPSHOT_LINE.match(ln.rstrip("\r")) for ln in lines) if m]
+        self.table_dates = [m.group(1) for m in (TABLE_LINE.match(ln.rstrip("\r")) for ln in lines) if m]
+        self.log(f"run: dev-notes R={self.ref}; STATUS.md blob {self.status_blob}, "
+                 f"{len(self.snapshot_lines)} snapshot line(s)")
+
+    def pin_check(self) -> dict:
+        pins = self.scratch / "pins.json"
+        argv = [self.py, "-s", "-E", "-m", "pins.ratified", "--live", f"--status={self.status_for_pins}",
+                "--ctc-state=proven", f"--owner-tenant={self.tenant}", f"--ctc-note={self.report['owner']['note']}",
+                f"--bearer-file={self.ctc_tmp / 'bearer.hdr'}", f"--coord={self.report['coord']}", f"--out={pins}"]
+        if self.coord_revive:
+            argv.append(f"--coord-revive={self.coord_revive}")
+        p = self.run("pin-check", argv, cwd=self.evals, capture=True)
+        if p.returncode != 0 or not pins.is_file():
+            return {"ok": False, "why": f"pins.ratified exited {p.returncode}", "tail": self.tail(p)}
+        result = json.loads(pins.read_text(encoding="utf-8"))
+        door = result.get("door") or {}
+        self.log(f"run: pins {result.get('state')} drift={result.get('drift')}")
+        self.report["pins"] = {"state": result.get("state"), "drift": result.get("drift"),
+                               "door_answered": door.get("answered"), "door_reason": door.get("reason"),
+                               "sha256": sha256_file(pins)}
+        if not door.get("answered"):
+            self.log(f"run: pins: NO DOOR ANSWERED -- {door.get('reason')}")
+            return {"ok": False, "no_door": True, "why": door.get("reason"), "path": pins, "result": result}
+        return {"ok": True, "path": pins, "result": result}
+
+    def suites(self) -> None:
+        fixture = self.scratch / "suite-fixture"
+        pinned = {"SNAPTEST_PINNED_READ": str(self.pinned_read)}
+        a = self.run("suite-fixes", [self.py, "-I", str(self.evals / "tests/snapshot_fixes.py"),
+                                     str(self.evals / "weekly/snapshot.py")],
+                     extra_env={**pinned, "SNAPTEST_KEEP": str(fixture)})
+        if a.returncode != 0:
+            raise Stop(EXIT_SUITE, f"RUN: STOPPED suite failed tests/snapshot_fixes.py exit {a.returncode}; no take",
+                       self.tail(a))
+        b = self.run("suite-ledger", [self.py, "-I", str(self.evals / "tests/snapshot_ledger.py"),
+                                      str(self.evals / "weekly/snapshot.py"), str(fixture / "2026-12-07")],
+                     extra_env=pinned)
+        if b.returncode != 0:
+            raise Stop(EXIT_SUITE, f"RUN: STOPPED suite failed tests/snapshot_ledger.py exit {b.returncode}; no take",
+                       self.tail(b))
+        self.log("run: both offline suites passed")
+
+    def take(self) -> None:
+        self.snap_dir = self.scratch / "snapshots" / self.date
+        self.snap_dir.parent.mkdir(exist_ok=True)
+        p = self.run("take", [self.py, "-I", str(self.evals / "weekly/snapshot.py"), "take", "--out",
+                              str(self.snap_dir), "--date", self.date, "--phase", str(self.args.phase),
+                              "--prev-root", str(self.dev_notes), "--prev-ref", self.ref, "--pinned-read",
+                              str(self.pinned_read), "--procedure-commit", self.commit, "--evals-root",
+                              str(self.evals)], credential=True)
+        if p.returncode != 0:
+            kind = "an UNKNOWN or SMOKE snapshot" if p.returncode == 3 else "refused"
+            raise Stop(EXIT_TAKE, f"RUN: UNKNOWN take exited {p.returncode} ({kind}); nothing to publish",
+                       self.tail(p))
+        self.manifest_path = self.snap_dir / "manifest.json"
+        self.manifest_sha = sha256_file(self.manifest_path)
+        self.log(f"run: take complete, manifest {self.manifest_sha}")
+
+    def status(self) -> None:
+        self.status_new = self.scratch / "STATUS.new.md"
+        p = self.run("status", [self.py, "-I", str(self.evals / "weekly/snapshot.py"), "status", "--status-in",
+                                str(self.status_in), "--status-out", str(self.status_new), "--snapshot-dir",
+                                str(self.snap_dir), "--root", str(self.dev_notes), "--ref", self.ref,
+                                "--pinned-read", str(self.pinned_read)])
+        if p.returncode != 0 or not self.status_new.is_file():
+            raise Stop(EXIT_STATUS, f"RUN: STOPPED status refused (exit {p.returncode}); read its message",
+                       self.tail(p))
+
+    def ledger(self) -> Path:
+        """<scratch>/ledger/snapshots: every snapshot published at R, read through pinned-read.sh, plus the new one."""
+        root = self.scratch / "ledger" / "snapshots"
+        root.mkdir(parents=True)
+        ls = self.run("ls-snapshots", ["git", "-C", str(self.dev_notes), "ls-tree", "-r", "--name-only", self.ref,
+                                       "--", SNAP_REL + "/"], capture=True)
+        if ls.returncode != 0:
+            raise RuntimeError("the published snapshots could not be listed at R")
+        for rel in str(ls.stdout).splitlines():
+            rel = rel.strip()
+            if not rel.startswith(SNAP_REL + "/"):
+                continue
+            dest = root / rel[len(SNAP_REL) + 1:]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            c = self.run("read-snapshot-file", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat",
+                                                self.ref, rel, "--save", str(dest)])
+            if c.returncode != 0:
+                raise RuntimeError(f"{rel} could not be read at R")
+            Path(str(dest) + ".pin").unlink(missing_ok=True)
+        shutil.copytree(self.snap_dir, root / self.date)
+        return root
+
+    def compute(self, pins: Path) -> Path | None:
+        out = self.scratch / "tables" / self.date
+        try:
+            root = self.ledger()
+        except RuntimeError as exc:
+            self.report["table_error"] = str(exc)
+            return None
+        p = self.run("compute", [self.py, "-s", "-E", "-m", "horizon.compute", str(root), self.date, "--out",
+                                 str(out), "--script-commit", self.commit, "--pins", str(pins)], cwd=self.evals)
+        if p.returncode != 0 or not (out / "table.json").is_file():
+            self.report["table_error"] = f"horizon.compute exited {p.returncode}"
+            self.log("run: compute failed\n" + self.tail(p))
+            return None
+        shutil.copyfile(pins, out / "pins.json")
+        return out
+
+    # --- the plan -----------------------------------------------------------------------------------------------
+
+    def publish_plan(self, table_dir: Path | None, pins: dict | None) -> None:
+        publish = self.scratch / "publish"
+        publish.mkdir(exist_ok=True)
+        status_out = publish / "STATUS.md"
+        text = self.status_new.read_text(encoding="utf-8")
+        table_line = None
+        if table_dir is not None and pins is not None:
+            drift = pins.get("drift")
+            table_line = (f"table: {self.date} script={self.commit} manifest={self.manifest_sha} "
+                          f'pins="{pins.get("state")}" drift={"UNKNOWN" if drift is None else drift}')
+            text = (text if text.endswith("\n") else text + "\n") + table_line + "\n"
+        status_out.write_text(text, encoding="utf-8", newline="\n")
+        puts = [(STATUS_REL, status_out, self.status_blob)]
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        names = ["manifest.json"] + sorted(e["path"] for e in (manifest.get("files") or {}).values()
+                                           if isinstance(e, dict) and e.get("path"))
+        for name in names:
+            puts.append((f"{SNAP_REL}/{self.date}/{name}", self.snap_dir / name, "new"))
+        if table_dir is not None:
+            for name in ("table.md", "table.json", "pins.json"):
+                puts.append((f"{TABLE_REL}/{self.date}/{name}", table_dir / name, "new"))
+        msg = self.scratch / "commit-msg.txt"
+        msg.write_text(f"chore: horizon weekly snapshot {self.date}"
+                       f"{' and table' if table_dir is not None else ''}\n\n"
+                       f"Plan {PLAN}, Phase 4. Taken by qontinui/qontinui-factory-evals weekly/run.py at "
+                       f"{self.commit}; manifest sha256 {self.manifest_sha}; read at qontinui-dev-notes {self.ref}.\n",
+                       encoding="utf-8")
+        argv = ["bash", str(self.ccfg / "scripts/plumbing-push.sh"), "--root", str(self.dev_notes), "--branch", "main",
+                "--message-file", str(msg)]
+        for rel, src, base in puts:
+            argv += ["--put", f"{rel}={src}", "--based-on", f"{rel}={base}"]
+        files = [{"path": rel, "source": str(src), "based_on": base, "sha256": sha256_file(src)} for rel, src, base in puts]
+        self.report["publish"] = {"command": argv, "files": files, "table_line": table_line,
+                                  "table_withheld": table_dir is None}
+        self.log("\nPUBLISH (not done; run it through gitr, trust only its PUSHED line):")
+        head = argv[:argv.index("--put")] if "--put" in argv else argv
+        rows = [" ".join(_quote(a) for a in head)]
+        rows += [" ".join(_quote(a) for a in argv[i:i + 4]) for i in range(len(head), len(argv), 4)]
+        self.log("  " + " \\\n    ".join(rows))
+        if table_line:
+            self.log(f"  STATUS.md gains: {table_line}")
+        month = self.date[:7]
+        if table_dir is not None and not any(d.startswith(month) for d in self.table_dates):
+            # The page body is table.md plus its directory's NOTES.md, if any (publish.py page_body): publish from
+            # the pushed copy when a NOTES.md is added beside it before the push.
+            cmd = [self.py, "-m", "horizon.publish", str(table_dir / "table.md"), "--month", month, "--door", "api",
+                   "--bearer-file", "<a header file staged by ctc_owner_tenant qontinui/qontinui-dev-notes>"]
+            self.report["monthly_page"] = {"first_run_of_month": True, "command": cmd, "cwd": str(self.evals)}
+            self.log(f"\nMONTHLY PAGE (first table of {month}; after the push, from {self.evals}):\n  "
+                     + " ".join(_quote(a) for a in cmd))
+        else:
+            self.report["monthly_page"] = {"first_run_of_month": False}
+        self.gate_plan()
+
+    def gate_plan(self) -> None:
+        n = self.args.week if self.args.week is not None else len(self.snapshot_lines)
+        since = self.started.isoformat().replace("+00:00", "Z")
+        unit = self.args.work_unit_id or PLAN_WORK_UNIT_ID
+        gates = []
+        for label, secs, extra in (("work", WEEK_SECS, []), ("check", CHECK_SECS, [f"check {n + 1}"])):
+            gates.append({"work_unit_id": unit, "phase_name": f"Phase 4 weekly {label} {n + 1}",
+                          "predicate": {"kind": "time_elapsed", "since": since, "duration_secs": secs},
+                          "continuation": {"action": "run_skill", "skill": "implement-phase",
+                                           "args": [PLAN, "Phase 4", *extra]}})
+        self.report["gates"] = {"week": n, "week_source": "--week" if self.args.week is not None
+                                else "snapshot lines in STATUS.md at R", "register": gates}
+        self.log(f"\nGATES (not registered; coord_register_gate each, then coord_gate_inspect: will_dispatch true; "
+                 f"give the check gate another target_device_id when two runner devices are online):")
+        for g in gates:
+            self.log("  " + json.dumps(g, sort_keys=True))
+
+    # --- the whole run ------------------------------------------------------------------------------------------
+
+    def execute(self) -> tuple[int, str]:
+        self.check_evals()
+        self.resolve_owner()
+        if self.args.until == "owner":
+            return EXIT_UNTIL, f"RUN: ok until=owner -- tenant {self.tenant} proven to own {OWNER_REPO}"
+        self.read_dev_notes()
+        if self.args.until == "pins":
+            self.status_for_pins = self.status_in
+            pins = self.pin_check()
+            if pins.get("no_door"):
+                return EXIT_UNTIL, f"RUN: ok until=pins -- pins NO DOOR ANSWERED: {pins.get('why')}"
+            return EXIT_UNTIL, (f"RUN: ok until=pins -- pins {(pins.get('result') or {}).get('state')} "
+                                f"drift={(pins.get('result') or {}).get('drift')}" if pins["ok"]
+                                else f"RUN: ok until=pins -- pin check failed: {pins.get('why')}")
+        self.suites()
+        self.take()
+        self.status()
+        self.status_for_pins = self.status_new
+        pins = self.pin_check()
+        table_dir = self.compute(pins["path"]) if pins["ok"] else None
+        self.publish_plan(table_dir, pins.get("result") if table_dir is not None else None)
+        if pins.get("no_door"):
+            title = (f"Horizon weekly run {self.date}: no door answered the pin check, so this week's table is "
+                     f"withheld (snapshot {self.manifest_sha[:12]} is publishable)")
+            body = (f"EVIDENCE: pins.ratified --live at qontinui/qontinui-factory-evals {self.commit} sent its reads to "
+                    f"{self.report['coord']}/mcp under the owner tenant {self.tenant}'s bearer and none was answered: "
+                    f"{pins.get('why')}\nMETHOD: python3 -I weekly/run.py ... --until pins re-runs the owner "
+                    f"resolution and the pin check alone.\nWHAT TO DO: restore the door, then re-run the pin check "
+                    f"and horizon.compute on snapshot {self.date} and publish its table. A table must not be "
+                    f"published with a pin state no door read.")
+            fid = self.post_finding(title, body, {}, extra_keys=[f"plan:{PLAN}", "weekly-run:pins-no-door"])
+            return EXIT_NO_DOOR, (f"RUN: PARTIAL pins no door answered -- {pins.get('why')}; snapshot "
+                                  f"{self.manifest_sha} publishable, table withheld; "
+                                  + (f"finding {fid} posted" if fid else "finding NOT posted (printed above)"))
+        if table_dir is None:
+            why = pins.get("why") if not pins["ok"] else self.report.get("table_error")
+            return EXIT_TABLE, (f"RUN: PARTIAL table -- {why}; snapshot {self.manifest_sha} publishable, "
+                                "table withheld")
+        return EXIT_OK, (f"RUN: ok {self.date} snapshot manifest={self.manifest_sha} pins=\""
+                         f"{pins['result'].get('state')}\" drift={pins['result'].get('drift')} -- publish plan and "
+                         f"gates printed; run.json at {self.scratch / 'run.json'}")
+
+    def finish(self, code: int, line: str) -> int:
+        self.report["outcome"] = {"exit": code, "line": line.splitlines()[0]}
+        try:
+            if self.scratch.is_dir():
+                (self.scratch / "run.json").write_text(
+                    self.scrub(json.dumps(self.report, indent=1, sort_keys=True)) + "\n", encoding="utf-8")
+        finally:
+            if self.ctc_tmp is not None:
+                shutil.rmtree(self.ctc_tmp, ignore_errors=True)
+            self._token = None
+        print(line, flush=True)
+        return code
+
+
+def _quote(s: str) -> str:
+    return shlex.quote(s)
+
+
+def parse(argv: list[str] | None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--dev-notes", required=True, help="a qontinui-dev-notes checkout (fetched here, never pulled)")
+    ap.add_argument("--ccfg", required=True, help="a qontinui-claude-config checkout (its scripts/lib are used in place)")
+    ap.add_argument("--scratch", required=True, help="an empty or absent output directory")
+    ap.add_argument("--date", default=None, help="YYYY-MM-DD; default the UTC date now (take refuses any other)")
+    ap.add_argument("--phase", type=int, default=4, choices=(4,))
+    ap.add_argument("--coord", default=None, help=f"coord base (default {DEFAULT_COORD})")
+    ap.add_argument("--week", type=int, default=None, help="this run's week n (default: snapshot lines at R)")
+    ap.add_argument("--work-unit-id", default=None,
+                    help=f"this plan's coord work unit, named in the printed gates (default {PLAN_WORK_UNIT_ID})")
+    ap.add_argument("--finding-tenant", default=None, help="the tenant to post a stop finding under when the owner "
+                    "is not proven (default $QONTINUI_TENANT_ID, else the device's sole binding)")
+    ap.add_argument("--until", choices=("owner", "pins"), default=None,
+                    help="stop after the owner resolution, or after the pin check (no suite, no take)")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = parse(argv)
+    except SystemExit as exc:
+        print(f"RUN: REFUSED usage", flush=True)
+        return EXIT_REFUSED if exc.code else EXIT_OK
+    run = Run(args)
+    try:
+        run.report["coord"] = coord_base(args.coord or DEFAULT_COORD)
+        if args.date and not DATE.match(args.date):
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --date {args.date!r} is not YYYY-MM-DD")
+        for u in (args.finding_tenant, args.work_unit_id):
+            if u is not None and not UUID.match(u):
+                raise Stop(EXIT_REFUSED, f"RUN: REFUSED {u!r} is not a lowercase uuid")
+        for path, what in ((run.ctc_lib, "coord-tenant-credential.sh"), (run.pinned_read, "pinned-read.sh")):
+            if not path.is_file():
+                raise Stop(EXIT_REFUSED, f"RUN: REFUSED --ccfg has no scripts/lib/{what}")
+        if run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch} is not an empty or absent directory")
+        run.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        code, line = run.execute()
+    except ValueError as exc:
+        code, line = EXIT_REFUSED, f"RUN: REFUSED {exc}"
+    except Stop as stop:
+        code, line = stop.code, stop.line
+        if stop.detail:
+            print(stop.detail, flush=True)
+    except Exception as exc:  # noqa: BLE001 - every exit path states its outcome
+        detail = run.scrub("".join(traceback.format_exception(exc)))
+        print(detail, file=sys.stderr)
+        code, line = EXIT_UNKNOWN, f"RUN: UNKNOWN internal fault {type(exc).__name__}: {run.scrub(str(exc))[:300]}"
+    return run.finish(code, line)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

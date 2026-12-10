@@ -56,6 +56,11 @@ jobs:
         # Fails unless each test file that guards a registered file ran tests,
         # and at least MIN_TESTS ran in all, so a file that silently stops
         # being collected fails here instead of passing green.
+        # tests/test_snapshot_suites.py (weekly/snapshot.py's two offline
+        # suites) and four provenance tests read git through
+        # qontinui-claude-config's pinned-read.sh, which this runner does not
+        # have: they are SKIPPED here, never counted as run. The weekly run
+        # runs both suites before every take.
         env:
           MIN_TESTS: "60"
         run: |
@@ -63,7 +68,8 @@ jobs:
           python3 -I - <<'PY'
           import os
           import xml.etree.ElementTree as ET
-          REQUIRED = ("tests.test_definitions", "tests.test_thresholds", "tests.test_seal")
+          REQUIRED = ("tests.test_definitions", "tests.test_thresholds", "tests.test_seal",
+                      "tests.test_snapshot_sources")
           ran, failed = {}, 0
           for case in ET.parse("pytest.xml").getroot().iter("testcase"):
               module = case.get("classname", "")

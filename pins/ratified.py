@@ -1,7 +1,12 @@
 """The pin check: which ratified versions a reading uses, and what proves it.
 
-    python -m pins.ratified --live --status <STATUS.md> --coord-revive <path> --ctc-lib <path> \
-        --out pins.json
+    # the caller resolved the owner (weekly/run.py, after ctc_owner_tenant):
+    python -m pins.ratified --live --status <STATUS.md> --ctc-state "$CTC_STATE" \
+        --owner-tenant "$CTC_TENANT" --ctc-note "$CTC_NOTE" --bearer-file "$CTC_TMP/bearer.hdr" \
+        [--coord https://coord.qontinui.io] [--coord-revive <path>] --out pins.json
+    # standalone: resolve the owner here, sourcing the library at a path passed in:
+    python -m pins.ratified --live --status <STATUS.md> --ctc-lib <coord-tenant-credential.sh> \
+        [--coord <url>] [--coord-revive <path>] --out pins.json
     python -m pins.ratified --reads <reads.json> --out pins.json   # offline, for tests
 
 Prints the drift count and exactly one of the four states of DEFINITIONS.md
@@ -24,6 +29,19 @@ What it reads (the `reads` object; `--live` gathers it, `--reads` supplies it):
   `answered_by`.
 * `owner_tenant`: the tenant `ctc_owner_tenant` proves owns
   qontinui/qontinui-dev-notes, or null.
+* `door` (live reads only): which door carried the reads, how many were sent
+  and answered, and, when none answered, the reason. It is copied into
+  `pins.json` so a run in which no door answered is never read as an ordinary
+  `pin UNKNOWN`.
+
+The door is passed in, never discovered: every read goes to coord's remote
+MCP door `POST <coord>/mcp` under the owner tenant's bearer, read from a
+header file (`Authorization: Bearer <token>`, as ctc_owner_tenant leaves it at
+`$CTC_TMP/bearer.hdr`). Nothing depends on the working directory or on any
+`.mcp.json`. The bearer is never printed, never on argv and never in
+`pins.json`; the coord base must be https or loopback http, and a redirect is
+not followed. `coord-revive.sh call` is used only for a read `/mcp` does not
+serve to this principal, and its exit 8 makes that read UNKNOWN.
 
 How the door that took an answer is read: `answered_by` absent is an unreadable
 door record (`pin UNKNOWN`). A value naming an SSO or user principal (`sso:`,
@@ -34,6 +52,7 @@ general respond door's `unknown`, cannot prove a human answered.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -41,6 +60,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 FIRST_QUESTION = "5610f541-18ab-40a0-ba00-da40c30ea939"
@@ -176,58 +198,239 @@ def finish(state: str, qset, reads: dict, reasons: list[str]) -> dict:
                              "body_matches": served["version"] == version and served.get("sha256") == sha}
             if drift is not None:
                 drift += edits
-    return {"state": state, "drift": drift, "set": qset, "documents": per_doc,
+    door = reads.get("door")
+    if door is not None and not door.get("answered"):
+        reasons = [f"no door answered: {door.get('reason')}"] + reasons
+    out = {"state": state, "drift": drift, "set": qset, "documents": per_doc,
             "owner_tenant": reads.get("owner_tenant"),
             "questions": [{"id": q["id"], "status": (q.get("answer") or {}).get("status")} for q in
                           (reads.get("questions") or [])],
             "reasons": reasons}
+    if door is not None:
+        out["door"] = door
+    return out
 
 
 # --- live reads -------------------------------------------------------------------
 
-def call(coord_revive: str, tenant: str, tool: str, args: dict):
-    """One coord MCP read through `coord-revive.sh call`; None when it fails (UNKNOWN)."""
-    env = dict(os.environ, QONTINUI_TENANT_ID=tenant)
-    try:
-        p = subprocess.run(["bash", coord_revive, "call", tool, json.dumps(args)], env=env,
-                           capture_output=True, text=True, timeout=120, check=False)
-    except subprocess.TimeoutExpired:
-        return None
-    if p.returncode != 0:
-        return None  # exit 8 (tenant refusal) and every other failure: UNKNOWN, never empty
-    try:
-        body = json.loads(p.stdout)
-    except json.JSONDecodeError:
-        return None
-    if body.get("isError"):
-        return None
-    return body.get("structuredContent")
+DEFAULT_COORD = "https://coord.qontinui.io"
+OWNER_REPO = "qontinui/qontinui-dev-notes"
+CTC_STATES = ("proven", "refuted", "unknown")
+READ_TIMEOUT = 60
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# coord's /mcp answers a tool closed to this principal with this structured
+# error (crates/coord/src/mcp/mod.rs `masked_tool_refusal`), and a tool it does
+# not serve at all with the text `unknown tool: <name>`.
+NOT_SERVED = "tool_not_available_to_principal"
 
 
-def owner_tenant(ctc_lib: str, repo: str) -> str | None:
-    """ctc_owner_tenant, sourced and called directly in bash; CTC_STATE must read proven."""
-    script = '. "$1" || exit 3; ctc_owner_tenant "$2" >/dev/null 2>&1; printf "%s %s\\n" "${CTC_STATE:-}" "${CTC_TENANT:-}"'
-    # The function leaves a bearer at $CTC_TMP/bearer.hdr on `proven`. This
-    # check needs only the verdict, so it runs in a private directory that is
-    # removed, bearer and all, as soon as the verdict is read.
-    with tempfile.TemporaryDirectory(prefix="pins-ctc-") as tmp:
-        env = dict(os.environ, CTC_TMP=tmp)
-        p = subprocess.run(["bash", "-c", script, "pins", ctc_lib, repo], env=env,
+class DoorError(ValueError):
+    """A door that cannot be used; the message never carries a credential."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, not a hop: following one would carry the bearer elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def coord_base(url: str) -> str:
+    """The coord base, refused unless https or loopback (a bearer is sent to it)."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    secure = parts.scheme == "https" and bool(host)
+    loopback = parts.scheme == "http" and host in LOOPBACK_HOSTS
+    if not (secure or loopback) or parts.username or parts.password or parts.query or parts.fragment:
+        raise DoorError(f"coord base {url!r} is neither https nor loopback http; no bearer is sent to it")
+    return url.rstrip("/")
+
+
+def read_bearer(path: Path) -> str:
+    """The token of the `Authorization: Bearer <token>` line of a header file (curl's `-H @file` grammar)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DoorError(f"the bearer file {str(path)!r} is unreadable ({type(exc).__name__})") from None
+    for line in text.splitlines():
+        name, sep, value = line.partition(":")
+        if not sep or name.strip().lower() != "authorization":
+            continue
+        scheme, _, token = value.strip().partition(" ")
+        token = token.strip()
+        if scheme.lower() == "bearer" and token and not any(c.isspace() for c in token):
+            return token
+    raise DoorError(f"the bearer file {str(path)!r} carries no `Authorization: Bearer <token>` line")
+
+
+def jwt_claim(token: str, name: str):
+    """One claim of a JWT's payload, or None when the token is not a readable JWT.
+
+    A JWT payload is base64, not encrypted; only the claim is returned, never the token.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError:
+        return None
+    return claims.get(name) if isinstance(claims, dict) else None
+
+
+class McpDoor:
+    """coord's generic remote MCP door: `POST <coord>/mcp`, one JSON-RPC 2.0 `tools/call` per read.
+
+    The route is `mcp_authed` in qontinui-coord `crates/coord/src/mcp/mod.rs`
+    (read at 1d14ebd2): `require_jwt`, then `tools/call`, answered as
+    `{"jsonrpc":"2.0","id":..,"result":{"content":[..],"isError":..,"structuredContent":{..}}}`
+    over HTTP 200; a protocol fault is a JSON-RPC `error`. The bearer goes in a
+    header only. A read /mcp does not serve to this principal falls back to
+    `coord-revive.sh call` when one was given; its exit 8 (TENANT_MISMATCH,
+    TENANT_UNKNOWN, TENANT_INVALID) makes that read UNKNOWN.
+    """
+
+    def __init__(self, coord: str, bearer: str, tenant: str, coord_revive: str | None = None):
+        self.url = coord + "/mcp"
+        self._bearer = bearer
+        self.tenant = tenant
+        self.coord_revive = coord_revive
+        self.sent = self.answered = self.fallback = 0
+        self.failures: list[str] = []
+
+    def _fail(self, tool: str, reason: str):
+        self.failures.append(f"{tool}: {reason}")
+        return None
+
+    def call(self, tool: str, args: dict):
+        """The `structuredContent` of one read, or None (UNKNOWN, never empty)."""
+        self.sent += 1
+        msg = {"jsonrpc": "2.0", "id": self.sent, "method": "tools/call",
+               "params": {"name": tool, "arguments": args}}
+        req = urllib.request.Request(self.url, data=json.dumps(msg).encode("utf-8"), method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json",
+            "Authorization": f"Bearer {self._bearer}",
+            "x-qontinui-transport": "remote_mcp", "x-qontinui-reporter": "factory-evals-pins"})
+        try:
+            with _OPENER.open(req, timeout=READ_TIMEOUT) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return self._fail(tool, f"{self.url} answered HTTP {exc.code}")
+        except urllib.error.URLError as exc:
+            return self._fail(tool, f"{self.url} did not answer ({exc.reason})")
+        except (OSError, ValueError) as exc:
+            return self._fail(tool, f"{self.url} gave no readable answer ({type(exc).__name__})")
+        if not isinstance(body, dict):
+            return self._fail(tool, "the reply is not a JSON-RPC object")
+        if body.get("error") is not None:
+            err = body["error"] if isinstance(body["error"], dict) else {}
+            return self._fail(tool, f"JSON-RPC error {err.get('code')}: {err.get('message')}")
+        result = body.get("result")
+        if not isinstance(result, dict):
+            return self._fail(tool, "the reply carries no JSON-RPC result")
+        structured = result.get("structuredContent")
+        if result.get("isError"):
+            text = " ".join(str(c.get("text", "")) for c in result.get("content") or [] if isinstance(c, dict))
+            if (isinstance(structured, dict) and structured.get("error") == NOT_SERVED) \
+                    or text.startswith("unknown tool:"):
+                return self._fallback(tool, args)
+            return self._fail(tool, f"the tool refused: {text[:200]}")
+        if not isinstance(structured, dict):
+            return self._fail(tool, "the result carries no structuredContent")
+        self.answered += 1
+        return structured
+
+    def _fallback(self, tool: str, args: dict):
+        if not self.coord_revive:
+            return self._fail(tool, "/mcp does not serve it to this principal, and no --coord-revive was given")
+        self.fallback += 1
+        env = dict(os.environ, QONTINUI_TENANT_ID=self.tenant)
+        try:
+            p = subprocess.run(["bash", self.coord_revive, "call", tool, json.dumps(args)], env=env,
+                               capture_output=True, text=True, timeout=120, check=False)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return self._fail(tool, f"coord-revive call failed ({type(exc).__name__})")
+        if p.returncode == 8:
+            why = next((ln.strip() for ln in p.stderr.splitlines() if "TENANT_" in ln), "tenant refusal")
+            return self._fail(tool, f"coord-revive call exit 8 ({why[:200]})")
+        if p.returncode != 0:
+            return self._fail(tool, f"coord-revive call exit {p.returncode}")
+        try:
+            body = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            return self._fail(tool, "coord-revive call printed no JSON")
+        structured = body.get("structuredContent") if isinstance(body, dict) else None
+        if body.get("isError") or not isinstance(structured, dict):
+            return self._fail(tool, "coord-revive call returned no usable result")
+        self.answered += 1
+        return structured
+
+    def report(self) -> dict:
+        return {"transport": "remote_mcp", "url": self.url, "reads_sent": self.sent,
+                "reads_answered": self.answered, "fallback_reads": self.fallback,
+                "answered": self.answered > 0, "failures": self.failures[:20],
+                "reason": None if self.answered else
+                (self.failures[0] + (f" (and {len(self.failures) - 1} more failed reads)"
+                                     if len(self.failures) > 1 else "")
+                 if self.failures else "no read was sent")}
+
+
+def owner_from_ctc_lib(ctc_lib: str, coord: str, tmp: str) -> dict:
+    """ctc_owner_tenant, sourced from `ctc_lib` and called directly in bash (never in `$(...)`).
+
+    On `proven` the function leaves the owner tenant's bearer at
+    `<tmp>/bearer.hdr`; the caller removes `tmp` once its reads are done.
+    """
+    script = ('. "$1" || { printf "unknown\\n\\nsourcing %s failed\\n" "$1"; exit 0; }\n'
+              'ctc_owner_tenant "$2" >/dev/null 2>&1\n'
+              'printf "%s\\n%s\\n%s\\n" "${CTC_STATE:-}" "${CTC_TENANT:-}" "${CTC_NOTE:-}"\n')
+    env = dict(os.environ, CTC_TMP=tmp, CTC_COORD_URL=coord)
+    try:
+        p = subprocess.run(["bash", "-c", script, "pins", ctc_lib, OWNER_REPO], env=env,
                            capture_output=True, text=True, timeout=300, check=False)
-    parts = p.stdout.strip().split()
-    if len(parts) == 2 and parts[0] == "proven":
-        return parts[1]
-    return None
+        out = p.stdout
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        out = f"unknown\n\nctc_owner_tenant did not finish ({type(exc).__name__})\n"
+    state, tenant, note = (out.split("\n", 2) + ["", "", ""])[:3]
+    return {"state": state.strip() or "unknown", "tenant": tenant.strip() or None,
+            "note": " ".join(note.split()), "bearer_file": Path(tmp) / "bearer.hdr"}
 
 
-def live_reads(status_path: Path, coord_revive: str, ctc_lib: str) -> dict:
-    tenant = owner_tenant(ctc_lib, "qontinui/qontinui-dev-notes")
-    reads = {"owner_tenant": tenant, "documents": {}, "questions": []}
-    if tenant is None:
-        return reads  # no question read: pin UNKNOWN
+def live_reads(status_path: Path, coord: str, owner: dict, coord_revive: str | None = None) -> dict:
+    """Every read of the pin check, over the owner tenant's bearer; independent of the working directory.
+
+    `owner` is `{"state", "tenant", "note", "bearer_file"}`: ctc_owner_tenant's
+    CTC_STATE, CTC_TENANT and CTC_NOTE, and the header file holding the bearer
+    it staged. `reads["door"]` says whether any door answered, and why not.
+    """
+    reads = {"owner_tenant": None, "documents": {}, "questions": []}
+    blank = {"transport": "remote_mcp", "url": coord + "/mcp", "reads_sent": 0, "reads_answered": 0,
+             "fallback_reads": 0, "answered": False, "failures": []}
+    state, tenant = owner.get("state"), owner.get("tenant")
+    if state != "proven" or not tenant or not UUID.match(tenant):
+        note = f": {owner['note']}" if owner.get("note") else ""
+        reads["door"] = {**blank, "reason": f"the tenant that owns {OWNER_REPO} is not proven "
+                                            f"(CTC_STATE={state}{note}); no read was sent"}
+        return reads
+    reads["owner_tenant"] = tenant
+    try:
+        bearer = read_bearer(Path(owner["bearer_file"]))
+    except DoorError as exc:
+        reads["door"] = {**blank, "reason": f"{exc}; no read was sent"}
+        return reads
+    claimed = jwt_claim(bearer, "tenant_id")
+    if claimed is not None and str(claimed) != tenant:
+        reads["door"] = {**blank, "reason": f"the bearer claims tenant {claimed}, not the owner tenant "
+                                            f"{tenant}; no read was sent"}
+        return reads
+    door = McpDoor(coord, bearer, tenant, coord_revive)
     for name in SET_2026_12_07:
         kind, doc = name.split("/", 1)
-        r = call(coord_revive, tenant, "coord_get_prompt_document", {"kind": kind, "name": doc})
+        r = door.call("coord_get_prompt_document", {"kind": kind, "name": doc})
         d = (r or {}).get("document") or {}
         body = d.get("body")
         reads["documents"][name] = None if body is None else {
@@ -237,8 +440,8 @@ def live_reads(status_path: Path, coord_revive: str, ctc_lib: str) -> dict:
         if q.get("unparseable"):
             reads["questions"].append({**q, "answer": None})
             continue
-        ans = call(coord_revive, tenant, "coord_get_answer", {"question_id": q["id"]})
-        reads["questions"].append({**q, "answer": ans})
+        reads["questions"].append({**q, "answer": door.call("coord_get_answer", {"question_id": q["id"]})})
+    reads["door"] = door.report()
     return reads
 
 
@@ -248,21 +451,48 @@ def main(argv=None) -> int:
     src.add_argument("--live", action="store_true")
     src.add_argument("--reads", type=Path)
     ap.add_argument("--status", type=Path, help="qontinui-dev-notes ledgers/horizon/STATUS.md")
-    ap.add_argument("--coord-revive", help="path to coord-revive.sh")
-    ap.add_argument("--ctc-lib", help="path to scripts/lib/coord-tenant-credential.sh")
+    ap.add_argument("--coord", default=DEFAULT_COORD, help="coord base (https, or loopback http)")
+    ap.add_argument("--bearer-file", type=Path,
+                    help="header file with the owner tenant's `Authorization: Bearer` line ($CTC_TMP/bearer.hdr)")
+    ap.add_argument("--owner-tenant", help="CTC_TENANT from the caller's ctc_owner_tenant")
+    ap.add_argument("--ctc-state", choices=CTC_STATES, help="CTC_STATE from the caller's ctc_owner_tenant")
+    ap.add_argument("--ctc-note", default="", help="CTC_NOTE from the caller's ctc_owner_tenant")
+    ap.add_argument("--ctc-lib", help="path to scripts/lib/coord-tenant-credential.sh (standalone: resolve here)")
+    ap.add_argument("--coord-revive", help="coord-revive.sh, only for a read /mcp does not serve")
     ap.add_argument("--save-reads", type=Path, help="also write the raw reads (for audit)")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     if args.live:
-        if not (args.status and args.coord_revive and args.ctc_lib):
-            ap.error("--live needs --status, --coord-revive and --ctc-lib")
-        reads = live_reads(args.status, args.coord_revive, args.ctc_lib)
+        if not args.status:
+            ap.error("--live needs --status")
+        if bool(args.ctc_state) == bool(args.ctc_lib):
+            ap.error("--live needs exactly one of --ctc-state (the caller resolved the owner) or --ctc-lib")
+        if args.ctc_state == "proven" and not (args.owner_tenant and args.bearer_file):
+            ap.error("--ctc-state proven needs --owner-tenant and --bearer-file")
+        try:
+            coord = coord_base(args.coord)
+        except DoorError as exc:
+            ap.error(str(exc))
+        if args.ctc_state:
+            owner = {"state": args.ctc_state, "tenant": args.owner_tenant, "note": args.ctc_note,
+                     "bearer_file": args.bearer_file}
+            reads = live_reads(args.status, coord, owner, args.coord_revive)
+        else:
+            with tempfile.TemporaryDirectory(prefix="pins-ctc-") as tmp:
+                reads = live_reads(args.status, coord, owner_from_ctc_lib(args.ctc_lib, coord, tmp),
+                                   args.coord_revive)
     else:
         reads = json.loads(args.reads.read_text(encoding="utf-8"))
     if args.save_reads:
         args.save_reads.write_text(json.dumps(reads, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     result = decide(reads)
     args.out.write_text(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    door = result.get("door")
+    if door is not None:
+        if door["answered"]:
+            print(f"pins: door {door['url']} answered {door['reads_answered']}/{door['reads_sent']} reads")
+        else:
+            print(f"pins: NO DOOR ANSWERED — {door['reason']}")
     print(f"pins: {result['state']} drift={result['drift']}")
     return 0
 

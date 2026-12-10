@@ -1,0 +1,444 @@
+"""weekly/snapshot.py's plan Phase 3b additions, and how horizon/compute.py reads them.
+
+The queue and edges sources (each UNKNOWN, never empty, when it cannot be read whole), the S0 and state machinery
+that counts them, the procedure provenance take refuses without and verify reads, and section 6.2's completion,
+requested-first draw and section 6.1's successor as compute.py reads them from a schema-9 snapshot. Everything is
+synthetic and offline: no request leaves the process.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import test_horizon as th
+from horizon import compute
+
+REPO = Path(__file__).resolve().parent.parent
+PROCEDURE = REPO / "weekly" / "snapshot.py"
+
+_spec = importlib.util.spec_from_file_location("weekly_snapshot", PROCEDURE)
+snap = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(snap)
+
+UNIT_A = "00000000-0000-4000-8000-00000000000a"
+UNIT_B = "00000000-0000-4000-8000-00000000000b"
+ART_A = "10000000-0000-4000-8000-00000000000a"
+ART_B = "10000000-0000-4000-8000-00000000000b"
+
+
+# --- the queue source ------------------------------------------------------------------
+
+class FakeCoord:
+    """A coord answering each path from a table; a path it does not hold answers 404."""
+
+    def __init__(self, answers: dict):
+        self.answers = answers
+        self.asked: list[tuple[str, dict]] = []
+        self.requests = self.retries = 0
+
+    def get(self, path, params=None, door=None, final=None):
+        self.asked.append((path, dict(params or {})))
+        answer = self.answers.get(path)
+        if callable(answer):
+            return answer(dict(params or {}))
+        return answer if answer is not None else (404, {"error": f"unexpected {path}"})
+
+    def reset_breaker(self, door):
+        pass
+
+
+def queue_doc(**over):
+    item = {"work_unit_id": UNIT_A, "slug": "a", "first_ever_shipped_at": "2026-12-01T00:00:00Z",
+            "selection": "sampled", "bucket": "S", "refuted_verdict_id": None, "claim": {"slug": "a"}}
+    doc = {"degraded": False, "generated_at": "2026-12-10T00:00:00Z",
+           "window": {"days": 365, "from": "2025-12-10T00:00:00Z", "to": "2026-12-10T00:00:00Z"},
+           "population_query_id": "q", "effective_rate_bp": 1500, "configured_rate_bp": 1000, "rate_source": "x",
+           "surge_reason": None, "population": 40, "already_verdicted": 3, "selected_total": 1, "recheck_total": 0,
+           "selected": [item], "recheck": [], "limit": 100, "truncated": False,
+           "claims_unreadable": {"count": 0, "first": []}, "not_a_claim": {"count": 0, "first": []}}
+    doc.update(over)
+    return doc
+
+
+def entry_of(src) -> dict:
+    return {"state": src.state, "rows": len(src.rows), "unknown_rows": src.unknown_rows, "reasons": src.reasons,
+            "path": "queue.jsonl.gz", **{f"detail_{k}": v for k, v in src.extra.items()}}
+
+
+def test_whole_queue_reads_ok_with_its_recorded_fields():
+    coord = FakeCoord({"/coord/verification/queue": (200, queue_doc())})
+    src = snap.read_queue(coord)
+    assert coord.asked == [("/coord/verification/queue", {"window": "365d", "limit": "100"})]
+    assert src.state == "ok" and src.reasons == []
+    assert src.rows[0]["selection"] == "sampled" and src.rows[0]["bucket"] == "S" and src.rows[0]["list"] == "selected"
+    for key, value in (("effective_rate_bp", 1500), ("population", 40), ("selected_total", 1), ("limit", 100),
+                       ("truncated", False)):
+        assert src.extra[key] == value
+    assert src.extra["window"]["from"] == "2025-12-10T00:00:00Z"
+    entry = entry_of(src)
+    assert snap.recount("queue", entry, src.rows) == []
+
+
+def test_truncated_queue_is_unknown_and_recount_holds_it_there():
+    doc = queue_doc(selected_total=1989, truncated=True, limit=100)
+    src = snap.read_queue(FakeCoord({"/coord/verification/queue": (200, doc)}))
+    assert src.state == "UNKNOWN"
+    assert any("truncated" in r and "requested-first" in r and "completion" in r for r in src.reasons)
+    entry = entry_of(src)
+    assert snap.recount("queue", entry, src.rows) == []
+    # An entry rewritten to read ok beside truncated true is below the state its record forces.
+    forged = {**entry, "state": "ok", "reasons": []}
+    assert any("at least UNKNOWN" in p for p in snap.recount("queue", forged, src.rows))
+
+
+@pytest.mark.parametrize("answer, needle", [
+    ((503, {"error": "store_unavailable"}), "http 503"),
+    ((200, {"degraded": True, "reason": "verification surface missing", "selected": None}), "degraded True"),
+    ((200, queue_doc(claims_unreadable={"count": 2, "first": ["x"]})), "could not read 2"),
+    ((200, queue_doc(selected_total=3)), "not coord's 3 + 0"),
+])
+def test_queue_that_cannot_be_read_whole_is_unknown_never_empty(answer, needle):
+    src = snap.read_queue(FakeCoord({"/coord/verification/queue": answer}))
+    assert src.state == "UNKNOWN" and any(needle in r for r in src.reasons), src.reasons
+
+
+def test_not_a_claim_units_are_counted_out_of_a_whole_list():
+    doc = queue_doc(selected_total=2, not_a_claim={"count": 1, "first": ["b (no_citations)"]})
+    src = snap.read_queue(FakeCoord({"/coord/verification/queue": (200, doc)}))
+    assert src.state == "ok", src.reasons
+
+
+# --- the edges source ------------------------------------------------------------------
+
+def walked(*rows):
+    return [{"id": r[0], "slug": r[1], "status": r[2]} for r in rows]
+
+
+def plan_library(artifacts: dict, *, ignore_filter=False, truncated=False):
+    """A plan library holding {id: artifact}; the list route filters by work_unit_slug or slug unless told not to."""
+    def listing(params):
+        items = list(artifacts.values())
+        for key in ("work_unit_slug", "slug"):
+            if key in params and not ignore_filter:
+                items = [a for a in items if a.get(key) == params[key]]
+        return 200, {"items": [{k: a.get(k) for k in ("id", "slug", "kind", "work_unit_slug")} for a in items],
+                     "total": len(items), "truncated": truncated, "next_cursor": None}
+    answers = {snap.PLAN_LIBRARY_PATH: listing}
+    for aid, art in artifacts.items():
+        answers[f"{snap.PLAN_LIBRARY_PATH}/{aid}"] = (200, art)
+    return FakeCoord(answers)
+
+
+def artifact(aid, stem, edges=()):
+    return {"id": aid, "slug": stem, "kind": "plan", "work_unit_slug": stem, "source_repo": "d/plans",
+            "status": "superseded", "content_sha256": "0" * 64, "updated_at": "2026-12-01T00:00:00Z",
+            "edges": list(edges)}
+
+
+def supersedes(from_id, to_id):
+    return {"id": "e1", "from_id": from_id, "to_id": to_id, "relation": "supersedes", "direction": "incoming",
+            "note": None, "created_by": None, "created_at": "2026-12-02T00:00:00Z", "peer_kind": "plan",
+            "peer_slug": "b", "peer_title": "B"}
+
+
+def test_ended_unit_records_its_successor_resolved_to_the_walked_unit():
+    units = walked((UNIT_A, "a", "superseded"), (UNIT_B, "b", "shipped"))
+    api = plan_library({ART_A: artifact(ART_A, "a", [supersedes(ART_B, ART_A)]), ART_B: artifact(ART_B, "b")})
+    src = snap.read_edges(api, units, units, 1, None)
+    assert src.state == "ok", src.reasons
+    [row] = src.rows
+    assert row["work_unit_id"] == UNIT_A and row["state"] == "ok" and row["lookup"] == "work_unit_slug"
+    [edge] = row["edges"]
+    assert edge["successor_state"] == "ok" and edge["successor_work_unit_id"] == UNIT_B
+    assert src.extra["supersedes_edges"] == 1 and src.extra["successors_unknown"] == 0
+    assert snap.recount("edges", {**entry_of(src), "path": "edges.jsonl.gz"}, src.rows) == []
+
+
+def test_unfound_artifact_is_unknown_never_no_successor():
+    units = walked((UNIT_A, "a", "archived"))
+    api = plan_library({})
+    src = snap.read_edges(api, units, units, 1, None)
+    [row] = src.rows
+    assert row["state"] == "UNKNOWN" and "no plan artifact names this stem" in row["error"]
+    assert src.state == "UNKNOWN" and src.unknown_rows == 1
+    # Both keys were asked before UNKNOWN was concluded.
+    keys = [next(k for k in ("work_unit_slug", "slug") if k in p) for path, p in api.asked
+            if path == snap.PLAN_LIBRARY_PATH]
+    assert keys == ["work_unit_slug", "slug"]
+
+
+def test_unfiltered_page_is_unknown_not_absence():
+    units = walked((UNIT_A, "a", "obsolete"))
+    api = plan_library({ART_B: artifact(ART_B, "b")}, ignore_filter=True)
+    src = snap.read_edges(api, units, units, 1, None)
+    assert src.rows[0]["state"] == "UNKNOWN" and "did not apply the filter" in src.rows[0]["error"]
+
+
+def test_truncated_list_page_is_unknown():
+    units = walked((UNIT_A, "a", "obsolete"))
+    api = plan_library({ART_A: artifact(ART_A, "a")}, truncated=True)
+    assert snap.read_edges(api, units, units, 1, None).rows[0]["state"] == "UNKNOWN"
+
+
+def test_found_by_slug_on_the_retry_when_work_unit_slug_is_unset():
+    units = walked((UNIT_A, "a", "superseded"))
+    art = {**artifact(ART_A, "a"), "work_unit_slug": None}
+    src = snap.read_edges(plan_library({ART_A: art}), units, units, 1, None)
+    assert src.rows[0]["state"] == "ok" and src.rows[0]["lookup"] == "slug" and src.rows[0]["edges"] == []
+
+
+def test_successor_the_walk_did_not_serve_is_unknown_and_partial():
+    units = walked((UNIT_A, "a", "superseded"))
+    api = plan_library({ART_A: artifact(ART_A, "a", [supersedes(ART_B, ART_A)]), ART_B: artifact(ART_B, "zz")})
+    src = snap.read_edges(api, units, units, 1, None)
+    [edge] = src.rows[0]["edges"]
+    assert edge["successor_state"] == "UNKNOWN" and "did not serve" in edge["successor_error"]
+    assert src.state == "partial" and src.extra["successors_unknown"] == 1
+    entry = {**entry_of(src), "path": "edges.jsonl.gz"}
+    assert snap.recount("edges", entry, src.rows) == []
+    assert any("at least partial" in p for p in snap.recount("edges", {**entry, "state": "ok", "reasons": []},
+                                                              src.rows))
+
+
+def test_refused_credential_makes_every_ended_unit_unknown_and_sends_nothing():
+    units = walked((UNIT_A, "a", "superseded"), (UNIT_B, "b", "shipped"))
+    api = plan_library({})
+    src = snap.read_edges(api, units, units, 1, "the device JWT carries no user_id claim")
+    assert api.asked == [] and src.state == "UNKNOWN"
+    assert src.rows[0]["state"] == "UNKNOWN" and "user_id" in src.rows[0]["error"]
+
+
+def test_no_ended_unit_is_an_ok_empty_source():
+    units = walked((UNIT_B, "b", "shipped"))
+    src = snap.read_edges(plan_library({}), units, units, 1, "refused")
+    assert src.state == "ok" and src.rows == []
+
+
+# --- state: S0 and the edges population ------------------------------------------------
+
+def test_edges_that_do_not_cover_the_walk_make_the_snapshot_unknown():
+    units = walked((UNIT_A, "a", "superseded"), (UNIT_B, "b", "obsolete"))
+    rows = {"work-units": units, "edges": [{"slug": "a", "work_unit_id": UNIT_A, "state": "ok", "edges": []}]}
+    assert "walk served 2" in snap.edges_population_problem(rows)
+    rows["edges"].append({"slug": "b", "work_unit_id": UNIT_B, "state": "UNKNOWN"})
+    assert snap.edges_population_problem(rows) is None
+    rows["edges"].append({"slug": "b", "work_unit_id": UNIT_B, "state": "ok"})
+    assert "not one per walked unit" in snap.edges_population_problem(rows)
+
+
+def test_a_reader_that_raises_leaves_an_unknown_entry_with_its_reason():
+    def boom():
+        raise RuntimeError("early stop")
+    src = snap.guarded_read("edges", "GET x", boom)
+    assert src.state == "UNKNOWN" and src.rows == [] and any("early stop" in r for r in src.reasons)
+
+
+def test_schema_sources_and_legacy_schema_differ_only_by_queue_and_edges():
+    assert snap.SOURCES_BY_SCHEMA[snap.SCHEMA] == (*snap.SOURCES_BY_SCHEMA[snap.LEGACY_SCHEMA], "queue", "edges")
+    assert snap.PREV_SCHEMAS == ("horizon-snapshot/9", "horizon-snapshot/8")
+
+
+# --- procedure provenance --------------------------------------------------------------
+
+def pinned_read() -> Path | None:
+    named = os.environ.get("SNAPTEST_PINNED_READ")
+    if named:
+        return Path(named) if Path(named).is_file() else None
+    # Above this repository and above the working directory, the latter also as the shell spelled it ($PWD): an
+    # agent worktree is often reached through a symlink, and only that spelling sits under the workspace.
+    starts = [REPO, Path(os.getcwd())] + ([Path(os.environ["PWD"])] if os.path.isabs(os.environ.get("PWD", "")) else [])
+    for start in starts:
+        for here in (start, *start.parents):
+            found = here / "qontinui-claude-config" / "scripts" / "lib" / "pinned-read.sh"
+            if found.is_file():
+                return found
+    return None
+
+
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+                          env=env).stdout.strip()
+
+
+@pytest.fixture
+def evals(tmp_path):
+    found = pinned_read()
+    if found is None:
+        pytest.skip("pinned-read.sh not found (set SNAPTEST_PINNED_READ): the provenance check reads through it")
+    repo = tmp_path / "evals"
+    (repo / "weekly").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1", "-b", "main", str(repo)], check=True)
+    shutil.copy(PROCEDURE, repo / "weekly" / "snapshot.py")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "--no-verify", "-m", "procedure")
+    return repo, git(repo, "rev-parse", "HEAD"), found
+
+
+def provenance_args(repo, commit, pinned):
+    return argparse.Namespace(evals_root=str(repo), procedure_commit=commit, pinned_read=str(pinned), prev_root=None)
+
+
+def test_take_accepts_the_procedure_at_a_clean_checkout_of_its_commit(evals):
+    repo, commit, pinned = evals
+    assert snap.procedure_problem(provenance_args(repo, commit, pinned), PROCEDURE.read_bytes()) is None
+
+
+def test_take_refuses_a_dirty_evals_checkout(evals):
+    repo, commit, pinned = evals
+    (repo / "weekly" / "snapshot.py").write_text("# edited\n")
+    why = snap.procedure_problem(provenance_args(repo, commit, pinned), PROCEDURE.read_bytes())
+    assert why is not None and "changes to tracked files" in why
+
+
+def test_take_refuses_a_checkout_at_another_commit(evals):
+    repo, commit, pinned = evals
+    git(repo, "commit", "-q", "--allow-empty", "--no-verify", "-m", "later")
+    why = snap.procedure_problem(provenance_args(repo, commit, pinned), PROCEDURE.read_bytes())
+    assert why is not None and "not --procedure-commit" in why
+
+
+def test_take_refuses_running_bytes_the_commit_does_not_hold(evals):
+    repo, commit, pinned = evals
+    why = snap.procedure_problem(provenance_args(repo, commit, pinned), PROCEDURE.read_bytes() + b"\n# other\n")
+    assert why is not None and "is not weekly/snapshot.py at" in why
+
+
+def test_take_usage_refuses_a_missing_or_short_commit():
+    today = snap.utc_today()
+    base = dict(out=f"x/{today}", date=today, workers=1, mcp_workers=1, min_credential_minutes=60,
+                tenant=None, first=False, limit_units=0, phase=4, prev_root="r", prev_dir=None)
+    for commit, root, needle in ((None, "e", "not a 40-hex commit"), ("abc", "e", "not a 40-hex commit"),
+                                 ("a" * 40, None, "--evals-root is required")):
+        why = snap.take_usage_problem(argparse.Namespace(**base, procedure_commit=commit, evals_root=root))
+        assert why is not None and needle in why, why
+
+
+def test_procedure_field_must_name_the_evaluator_repo_commit_path_and_digest():
+    good = {"repo": snap.EVALS_REPO, "commit": "a" * 40, "path": "weekly/snapshot.py", "sha256": "b" * 64}
+    assert snap.procedure_field_problem(good) is None
+    for key, value in (("repo", "x/y"), ("commit", "a" * 12), ("path", "ledgers/horizon/snapshot.py"),
+                       ("sha256", None)):
+        assert snap.procedure_field_problem({**good, key: value}) is not None
+
+
+# --- compute.py: section 6.1's successor and section 6.2's queue reads ---------------------
+
+def per_unit_edges(unit_id, state="ok", edges=()):
+    return {"work_unit_id": unit_id, "slug": "x", "status": "superseded", "state": state, "edges": list(edges)}
+
+
+def test_per_unit_edges_row_counts_the_unit_under_its_successor(tmp_path):
+    us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded")]
+    rows = [per_unit_edges(us[-1]["id"], edges=[{"successor_work_unit_id": us[0]["id"], "successor_state": "ok"}])]
+    t = th.build(tmp_path, us, extra={"edges": rows})
+    assert t["out_lists"]["counted_under_successor"] == ["2026-unit-0060"]
+
+
+def test_per_unit_edges_row_not_read_leaves_the_successor_unknown(tmp_path):
+    us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded")]
+    t = th.build(tmp_path, us, extra={"edges": [per_unit_edges(us[-1]["id"], state="UNKNOWN")]})
+    assert t["unknown_units"] == [{"slug": "2026-unit-0060", "cohort": "2026-09",
+                                   "inputs": ["successor (status snapshot 2026-12-20 could not read the unit's "
+                                              "edges)"]}]
+
+
+def test_ended_unit_with_no_per_unit_row_is_unknown(tmp_path):
+    us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded"),
+                            th.unit(61, "2026-09-01T00:00:00Z", status="obsolete")]
+    t = th.build(tmp_path, us, extra={"edges": [per_unit_edges(us[-2]["id"])]})
+    assert {"slug": "2026-unit-0061", "cohort": "2026-09",
+            "inputs": ["successor (status snapshot 2026-12-20 recorded no edges row for the unit)"]} in t["unknown_units"]
+    assert t["failures_with_no_recorded_successor"] == 1  # unit 60: read, and no successor
+
+
+def test_unresolved_successor_is_unknown_never_no_successor(tmp_path):
+    us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded")]
+    rows = [per_unit_edges(us[-1]["id"], edges=[{"successor_work_unit_id": None, "successor_state": "UNKNOWN"}])]
+    t = th.build(tmp_path, us, extra={"edges": rows})
+    assert t["unknown_units"] == [{"slug": "2026-unit-0060", "cohort": "2026-09",
+                                   "inputs": ["successor (its unit record cannot be read)"]}]
+
+
+def d_applied_units():
+    us = [th.unit(i, "2026-09-01T00:00:00Z", phases=2, shipped="2026-09-10T00:00:00Z") for i in range(40)]
+    verds = [th.verdict_row(u, [("2026-09-20T00:00:00Z", "surge", "survived", 10000)]) for u in us[:30]]
+    verds += [th.verdict_row(u) for u in us[30:]]
+    return us, verds
+
+
+def queue_rows(selected_ids):
+    return [{"work_unit_id": uid, "slug": "x", "selection": "sampled", "bucket": "S", "list": "selected"}
+            for uid in selected_ids]
+
+
+def build_with_queue(tmp_path, us, verds, rows, *, truncated=False, window_from="2025-12-20T00:00:00Z"):
+    th.build(tmp_path, us, verds=verds, extra={"queue": rows})
+    manifest_path = tmp_path / "2026-12-20" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"]["queue"].update(detail_truncated=truncated,
+                                      detail_window={"days": 365, "from": window_from, "to": th.TAKEN})
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True))
+    return compute.build(tmp_path, "2026-12-20", "f" * 40, th.PINS)
+
+
+def test_completion_counts_drawn_units_not_yet_verified(tmp_path):
+    us, verds = d_applied_units()
+    t = build_with_queue(tmp_path, us, verds, queue_rows([u["id"] for u in us[30:35]]))
+    c = t["cohorts"]["2026-09"]["cells"]["2"]
+    assert c["d"] == "applied"
+    assert c["completion"] == {"verified": 30, "drawn_not_verified": 5, "share": pytest.approx(30 / 35)}
+    assert c["requested_first"] == {"units": 0, "listed_as_drawn": 0, "not_listed": 0, "draw_unknown": 0}
+
+
+def test_truncated_queue_makes_completion_unknown(tmp_path):
+    us, verds = d_applied_units()
+    t = build_with_queue(tmp_path, us, verds, queue_rows([]), truncated=True)
+    c = t["cohorts"]["2026-09"]["cells"]["2"]
+    assert c["d"] == "applied" and c["completion"].startswith("UNKNOWN (queue read truncated")
+
+
+def test_queue_window_after_first_shipped_makes_completion_unknown(tmp_path):
+    us, verds = d_applied_units()
+    t = build_with_queue(tmp_path, us, verds, queue_rows([]), window_from="2026-10-01T00:00:00Z")
+    assert t["cohorts"]["2026-09"]["cells"]["2"]["completion"].startswith("UNKNOWN (the queue read's window")
+
+
+def test_requested_first_draw_reads_from_a_queue_taken_before_the_verdict(tmp_path):
+    us, verds = d_applied_units()
+    early = tmp_path / "chain"
+    # Snapshot 1, before the requested verdicts, lists unit 30 as selected; snapshot 2 is the reading one.
+    verds2 = list(verds)
+    for k in (30, 31):
+        verds2[k] = th.verdict_row(us[k], [("2026-11-01T00:00:00Z", "requested", "survived", 10000)])
+    th.write_snapshot(early, "2026-10-20", us, [th.citation(u) for u in us], verds,
+                      extra={"queue": queue_rows([us[30]["id"]])}, taken="2026-10-20T00:00:00Z")
+    first_manifest = early / "2026-10-20" / "manifest.json"
+    m = json.loads(first_manifest.read_text())
+    m["files"]["queue"].update(detail_truncated=False,
+                               detail_window={"from": "2025-10-20T00:00:00Z", "to": "2026-10-20T00:00:00Z"})
+    first_manifest.write_text(json.dumps(m, sort_keys=True))
+    prev = hashlib.sha256(first_manifest.read_bytes()).hexdigest()
+    th.write_snapshot(early, "2026-12-20", us, [th.citation(u) for u in us], verds2, prev=prev)
+    t = compute.build(early, "2026-12-20", "f" * 40, th.PINS)
+    c = t["cohorts"]["2026-09"]["cells"]["2"]
+    assert c["requested_first"] == {"units": 2, "listed_as_drawn": 1, "not_listed": 1, "draw_unknown": 0}
+    # The reading snapshot recorded no queue: completion says so, as before.
+    assert c["completion"] == compute.NO_QUEUE
+
+
+def test_without_any_queue_both_read_the_unchanged_unknown(tmp_path):
+    us, verds = d_applied_units()
+    c = th.build(tmp_path, us, verds=verds)["cohorts"]["2026-09"]["cells"]["2"]
+    assert c["requested_first"] == c["completion"] == "UNKNOWN (no queue.jsonl in the snapshot)"

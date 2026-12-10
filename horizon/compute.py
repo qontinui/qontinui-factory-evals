@@ -22,9 +22,16 @@ input the snapshot does not carry apply nothing in its place:
 * An archived, obsolete or superseded unit is judged only from the
   `supersedes` edges its status snapshot recorded in `edges.jsonl.gz`
   (section 6.1). Without that file its outcome is UNKNOWN (out reason 5),
-  listed per unit, never a failure.
+  listed per unit, never a failure. Snapshot schema 9 writes one row per
+  ended unit (its `state`, and its `edges`, each with `successor_state`); a
+  row whose state is not ok, an ended unit with no row there, or an edge
+  whose successor could not be read leaves that unit's successor UNKNOWN.
 * The requested-first draw and completion (section 6.2) read
-  `queue.jsonl.gz`. Without it both read UNKNOWN beside `f`.
+  `queue.jsonl.gz` (snapshot schema 9). Without it, in every snapshot of the
+  chain for requested-first and in the reading snapshot for completion, both
+  read UNKNOWN beside `f`. A queue read is whole only when its entry is ok
+  and records `truncated` false; one that is not makes completion UNKNOWN,
+  and gives no reading of a requested-first unit's draw.
 
 Two numerical conventions, stated because they decide outputs:
 
@@ -236,16 +243,71 @@ def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
 
 
 def edges_of(s: Snapshot) -> dict | None:
-    """`supersedes` edges a snapshot recorded, by unit id; None when it recorded none."""
+    """`supersedes` edges a snapshot recorded, by unit id; None when it recorded none.
+
+    Two shapes are read. One row per edge (`work_unit_id`,
+    `successor_work_unit_id`). Or, as snapshot schema 9 writes it, one row per
+    ended unit carrying an `edges` list: there each edge is listed under the
+    unit, and `edges_unread` names the units whose successor was not read.
+    """
     if not s.readable("edges"):
         return None
     key = "edges:by_unit"
     if key not in s._cache:
         by_unit = defaultdict(list)
         for r in s.rows("edges"):
-            by_unit[r["work_unit_id"]].append(r)
+            if isinstance(r.get("edges"), list):
+                by_unit[r["work_unit_id"]].extend(r["edges"] if r.get("state") == "ok" else [])
+            else:
+                by_unit[r["work_unit_id"]].append(r)
         s._cache[key] = by_unit
     return s._cache[key]  # type: ignore[return-value]
+
+
+def edges_unread(s: Snapshot, uid: str) -> str | None:
+    """Why a snapshot's edges do not say whether the ended unit has a successor, or None.
+
+    Only the per-unit shape records it: a unit whose row is not ok, or that has
+    no row while the file holds per-unit rows, was not read. The per-edge shape
+    has no such record, and is read as it always was.
+    """
+    if not s.readable("edges"):
+        return None
+    rows = s.rows("edges")
+    per_unit = [r for r in rows if isinstance(r.get("edges"), list)]
+    if not per_unit:
+        return None
+    mine = [r for r in per_unit if r.get("work_unit_id") == uid]
+    if not mine:
+        return f"successor (status snapshot {s.date} recorded no edges row for the unit)"
+    if any(r.get("state") != "ok" for r in mine):
+        return f"successor (status snapshot {s.date} could not read the unit's edges)"
+    return None
+
+
+def queue_view(s: Snapshot) -> dict | None:
+    """A snapshot's read of coord's verification queue, or None when it recorded none.
+
+    {"whole": False, "why": ...} when the read is not the whole candidate list
+    (an entry not ok, or `truncated` not false); else {"whole": True,
+    "window_from": the window's start, "selected": ids listed as selected,
+    "listed": every id listed}.
+    """
+    if s.state("queue") == "absent":
+        return None
+    entry = s.manifest["files"]["queue"]
+    if entry.get("state") != "ok" or not s.readable("queue"):
+        return {"whole": False, "why": f"queue {s.state('queue')} in snapshot {s.date}"}
+    if entry.get("detail_truncated") is not False:
+        return {"whole": False, "why": f"queue read truncated in snapshot {s.date}"}
+    window = entry.get("detail_window")
+    window_from = ts(window.get("from")) if isinstance(window, dict) else None
+    if window_from is None:
+        return {"whole": False, "why": f"queue read in snapshot {s.date} records no window start"}
+    rows = s.rows("queue")
+    return {"whole": True, "window_from": window_from,
+            "selected": {r.get("work_unit_id") for r in rows if r.get("list") == "selected"},
+            "listed": {r.get("work_unit_id") for r in rows}}
 
 
 def judged_at(snaps: list[Snapshot], uid: str, authored: datetime) -> Snapshot | None:
@@ -312,6 +374,10 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
             for land in r["traced_lands"]:
                 red_traced[land].append(ts(r["first_seen_at"]))
 
+    # Section 6.2's queue reads: the reading snapshot's for completion, and
+    # every chain member's for a requested-first unit's draw.
+    cur_queue = queue_view(cur)
+    chain_queues = [(x.taken, q) for x in snaps if (q := queue_view(x)) is not None]
     all_draws = []
     for row in (cur.rows("verdicts") if cur.readable("verdicts") else []):
         for v in row.get("verdicts") or []:
@@ -414,6 +480,8 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         s_edges = edges_of(sshot)
         if ended and s_edges is None:
             missing.append(f"successor (status snapshot {sshot.date} recorded no edges)")
+        elif ended and (why_edges := edges_unread(sshot, uid)) is not None:
+            missing.append(why_edges)
         if "first_shipped_at" not in row or "last_shipped_retracted_at" not in row:
             missing.append("unit record")
         if missing:
@@ -448,7 +516,10 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
                 return sorted(json.dumps(e, sort_keys=True) for e in es)
             if cur_edges is not None and canon(cur_edges.get(uid, [])) != canon(s_edges.get(uid, [])):
                 later_edges_not_applied += 1
-            ok_succ, succ_unreadable = False, False
+            ok_succ = False
+            # An edge whose successor could not be resolved (schema 9's
+            # successor_state) is a successor not read, never "none".
+            succ_unreadable = any(e.get("successor_state") not in (None, "ok") for e in s_edges.get(uid, []))
             for e in succ:
                 sid = e["successor_work_unit_id"]
                 srow2 = units.get(sid)
@@ -480,6 +551,24 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         cmp_snap = next((x for x in snaps if x.taken >= cmp_cut), snaps[0] if cmp_cut < snaps[0].taken else None)
         cmp_row = cmp_snap.index("work-units").get(uid) if cmp_snap else None
         cmp_draws = [v for v in draws if ts(v["created_at"]) <= cmp_cut]
+        # Section 6.2: completion (drawn in the reading snapshot's queue and
+        # not yet verified) and a requested-first unit's draw.
+        if cur_queue is None:
+            q_completion = "absent"
+        elif not cur_queue["whole"]:
+            q_completion = f"UNKNOWN ({cur_queue['why']})"
+        elif first_shipped is None or first_shipped < cur_queue["window_from"]:
+            q_completion = "UNKNOWN (the queue read's window starts after the cell's earliest first_shipped_at)"
+        else:
+            q_completion = uid in cur_queue["selected"]
+        first_verdict = min(verdicts, key=lambda v: (ts(v["created_at"]), v.get("id") or ""), default=None)
+        q_requested = "absent" if not chain_queues else None
+        if chain_queues and first_verdict is not None and first_verdict.get("selection") == "requested":
+            fv_at = ts(first_verdict["created_at"])
+            before = [q for (t, q) in chain_queues if t < fv_at and q["whole"]
+                      and first_shipped is not None and q["window_from"] <= first_shipped]
+            q_requested = ("listed" if any(uid in q["selected"] for q in before)
+                           else "not_listed" if before else "unknown")
         cmp_pi, cmp_surge = (None, False)
         if cmp_draws:
             cmp_pi, cmp_surge = pi_for(cmp_draws, all_draws, first_shipped, cmp_cut)
@@ -497,6 +586,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
             min(draws, key=lambda v: (ts(v["created_at"]), v.get("id") or ""))["verdict"] not in FAILING_VERDICTS,
             "draws": [(ts(v["created_at"]), v.get("verdict")) for v in draws],
             "retracted_at": ts(row.get("last_shipped_retracted_at")),
+            "q_completion": q_completion, "q_requested": q_requested,
             "cmp": None if cmp_row is None else {
                 "b": cmp_row.get("last_shipped_retracted_at") is None, "c": cmp_c,
                 "sampled": bool(cmp_draws),
@@ -579,9 +669,37 @@ def cell(units, c_applied, apply_d, conf):
     surge_share = sum(wi for wi, u in zip(w, V) if u["pi_surge"]) / sw
     res.update(rate=(A / N) * (1 - f), interval=(i1[0] * i2[0], i1[1] * i2[1]), d="applied",
                f=f, V=len(V), n_eff=n_eff, surge_weight_share=surge_share,
-               requested_first="UNKNOWN (no queue.jsonl in the snapshot)",
-               completion="UNKNOWN (no queue.jsonl in the snapshot)")
+               requested_first=requested_first(units), completion=completion(A_units, V))
     return res
+
+
+NO_QUEUE = "UNKNOWN (no queue.jsonl in the snapshot)"
+
+
+def completion(A_units, V):
+    """Section 6.2's completion: the units in V, against those plus the units
+    among A the reading snapshot's queue lists as selected (drawn, not yet
+    verified). UNKNOWN when that read is absent, not whole, or its window
+    starts after the earliest first_shipped_at among A."""
+    marks = [u.get("q_completion", "absent") for u in A_units]
+    if any(m == "absent" for m in marks):
+        return NO_QUEUE
+    unknown = sorted({m for m in marks if isinstance(m, str)})
+    if unknown:
+        return unknown[0]
+    pending = sum(1 for u in A_units if not u["sampled"] and u["q_completion"] is True)
+    return {"verified": len(V), "drawn_not_verified": pending, "share": len(V) / (len(V) + pending)}
+
+
+def requested_first(units):
+    """Section 6.2: the cell's units verified first through `requested`, and
+    how many a snapshot taken before that verdict, whose queue read was whole,
+    listed as selected; the draw of those with no such read is UNKNOWN."""
+    marks = [u.get("q_requested") for u in units if u.get("q_requested") is not None]
+    if any(m == "absent" for m in marks):
+        return NO_QUEUE
+    return {"units": len(marks), "listed_as_drawn": marks.count("listed"),
+            "not_listed": marks.count("not_listed"), "draw_unknown": marks.count("unknown")}
 
 
 def d_weights(units, cells, c_applied) -> dict:
@@ -726,6 +844,10 @@ def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
             v = dict(u)
             v.update(b=u["cmp"]["b"], c=u["cmp"]["c"], sampled=u["cmp"]["sampled"],
                      d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"])
+            if u["q_completion"] != "absent":
+                # The reading snapshot's queue is read at the reading time, not
+                # at authored_at + 42 days: it says nothing of the comparison.
+                v["q_completion"] = "UNKNOWN (a comparison reading has no queue read at authored_at + 42 days)"
             units.append(v)
         c_ok, _ = conditions_for(units, c_applied)
         ds = d_state(units, floor_share, floor_n)

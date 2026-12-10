@@ -242,13 +242,26 @@ def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
     return snaps[-1]
 
 
-PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9",)
+PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9",)  # one edges row per ended unit
+PER_EDGE_SCHEMAS = (None, "horizon-snapshot/8")  # one row per edge (no manifest schema: a hand-built fixture)
+
+
+class UnknownSchema(ValueError):
+    """A snapshot whose manifest names a schema this script does not know how to read."""
 
 
 def per_unit_edges(s: Snapshot) -> bool:
     """Whether the snapshot's edges file has one row per ended unit, decided by its manifest's `schema` and never by
-    its rows: a schema-9 file with no rows still records that no ended unit was read."""
-    return s.manifest.get("schema") in PER_UNIT_EDGES_SCHEMAS
+    its rows: a schema-9 file with no rows still records that no ended unit was read. A schema in neither list is
+    refused rather than read in the wrong shape (a per-unit row read as an edge carries no successor, so every ended
+    unit would fail instead of reading UNKNOWN); a weekly/snapshot.py schema bump must add its schema here."""
+    schema = s.manifest.get("schema")
+    if schema in PER_UNIT_EDGES_SCHEMAS:
+        return True
+    if schema in PER_EDGE_SCHEMAS:
+        return False
+    raise UnknownSchema(f"snapshot {s.date}: manifest schema {schema!r} is not one compute.py reads "
+                        f"(known: {', '.join(str(x) for x in (*PER_EDGE_SCHEMAS, *PER_UNIT_EDGES_SCHEMAS))})")
 
 
 def edges_of(s: Snapshot) -> dict | None:

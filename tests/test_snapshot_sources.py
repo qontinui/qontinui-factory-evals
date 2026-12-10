@@ -445,3 +445,24 @@ def test_without_any_queue_both_read_the_unchanged_unknown(tmp_path):
     us, verds = d_applied_units()
     c = th.build(tmp_path, us, verds=verds)["cohorts"]["2026-09"]["cells"]["2"]
     assert c["requested_first"] == c["completion"] == "UNKNOWN (no queue.jsonl in the snapshot)"
+
+
+# --- compute reads every schema the procedure writes, and refuses one it does not know -----
+
+def test_compute_knows_the_schema_the_procedure_writes():
+    known = (*compute.PER_EDGE_SCHEMAS, *compute.PER_UNIT_EDGES_SCHEMAS)
+    assert snap.SCHEMA in known, "a weekly/snapshot.py schema bump must add its schema to horizon/compute.py"
+    assert snap.LEGACY_SCHEMA in known
+
+
+def test_an_unknown_schema_is_refused_not_read_as_edges():
+    class Stub:
+        date = "2027-01-01"
+        manifest = {"schema": "horizon-snapshot/99"}
+
+    with pytest.raises(compute.UnknownSchema):
+        compute.per_unit_edges(Stub())  # type: ignore[arg-type]
+    Stub.manifest = {"schema": "horizon-snapshot/9"}
+    assert compute.per_unit_edges(Stub()) is True  # type: ignore[arg-type]
+    Stub.manifest = {"schema": "horizon-snapshot/8"}
+    assert compute.per_unit_edges(Stub()) is False  # type: ignore[arg-type]

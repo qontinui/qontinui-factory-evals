@@ -867,6 +867,12 @@ def validate(run: Run, args: argparse.Namespace) -> None:
     run.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
+def _ignore_signals() -> None:
+    """From here on SIGTERM and SIGINT are ignored, so the cleanup that writes the RUN line always finishes."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse(argv)
@@ -875,6 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_REFUSED if exc.code else EXIT_OK
     run = Run(args)
     previous = signal.signal(signal.SIGTERM, _raise_terminated)
+    previous_int = signal.getsignal(signal.SIGINT)
     try:
         try:
             validate(run, args)
@@ -887,14 +894,17 @@ def main(argv: list[str] | None = None) -> int:
             what = "SIGTERM" if isinstance(exc, Terminated) else "SIGINT"
             code, line = EXIT_UNKNOWN, f"RUN: UNKNOWN interrupted by {what}; nothing to publish"
         except Exception as exc:  # noqa: BLE001 - every exit path states its outcome
+            _ignore_signals()  # salvage and finish run to their RUN line; a second signal cannot cut them short
             detail = run.scrub("".join(traceback.format_exception(exc)))
             print(detail, file=sys.stderr)
             code, line = EXIT_UNKNOWN, (f"RUN: UNKNOWN internal fault {type(exc).__name__}: "
                                         f"{run.scrub(str(exc))[:300]}{run.salvage()}")
+        _ignore_signals()
         return run.finish(code, line)
     finally:
         run.drop_credential()
         signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGINT, previous_int)
 
 if __name__ == "__main__":
     sys.exit(main())

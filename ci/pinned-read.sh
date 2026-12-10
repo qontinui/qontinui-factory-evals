@@ -62,7 +62,7 @@ case "$verb" in
     printf '%s\n' "$sha"; exit 0 ;;
   cat)
     if [ $# -eq 2 ]; then save=""
-    elif [ $# -eq 4 ] && [ "$3" = --save ]; then save=$4
+    elif [ $# -eq 4 ] && [ "$3" = --save ] && [ -n "$4" ]; then save=$4
     else echo "pinned-read (CI stand-in): cat needs <ref> <path> [--save <file>]" >&2; exit 2; fi
     ref=$1; path=$2
     case "$path" in ""|.|..|./*|../*|/*) line "$ref" "$U" "$path" "$U" "$U" >&2; exit 2 ;; esac

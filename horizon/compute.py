@@ -242,11 +242,20 @@ def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
     return snaps[-1]
 
 
+PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9",)
+
+
+def per_unit_edges(s: Snapshot) -> bool:
+    """Whether the snapshot's edges file has one row per ended unit, decided by its manifest's `schema` and never by
+    its rows: a schema-9 file with no rows still records that no ended unit was read."""
+    return s.manifest.get("schema") in PER_UNIT_EDGES_SCHEMAS
+
+
 def edges_of(s: Snapshot) -> dict | None:
     """`supersedes` edges a snapshot recorded, by unit id; None when it recorded none.
 
-    Two shapes are read. One row per edge (`work_unit_id`,
-    `successor_work_unit_id`). Or, as snapshot schema 9 writes it, one row per
+    The manifest's `schema` names the shape. Before schema 9, one row per edge
+    (`work_unit_id`, `successor_work_unit_id`). From schema 9, one row per
     ended unit carrying an `edges` list: there each edge is listed under the
     unit, and `edges_unread` names the units whose successor was not read.
     """
@@ -255,9 +264,11 @@ def edges_of(s: Snapshot) -> dict | None:
     key = "edges:by_unit"
     if key not in s._cache:
         by_unit = defaultdict(list)
+        per_unit = per_unit_edges(s)
         for r in s.rows("edges"):
-            if isinstance(r.get("edges"), list):
-                by_unit[r["work_unit_id"]].extend(r["edges"] if r.get("state") == "ok" else [])
+            if per_unit:
+                ok = r.get("state") == "ok" and isinstance(r.get("edges"), list)
+                by_unit[r.get("work_unit_id")].extend(r["edges"] if ok else [])
             else:
                 by_unit[r["work_unit_id"]].append(r)
         s._cache[key] = by_unit
@@ -267,20 +278,17 @@ def edges_of(s: Snapshot) -> dict | None:
 def edges_unread(s: Snapshot, uid: str) -> str | None:
     """Why a snapshot's edges do not say whether the ended unit has a successor, or None.
 
-    Only the per-unit shape records it: a unit whose row is not ok, or that has
-    no row while the file holds per-unit rows, was not read. The per-edge shape
-    has no such record, and is read as it always was.
+    Only the per-unit shape (schema 9, by the manifest) records it: a unit whose
+    row is not ok or carries no `edges` list, or that has no row, was not read;
+    so an empty schema-9 file leaves every ended unit's successor UNKNOWN. The
+    per-edge shape has no such record, and is read as it always was.
     """
-    if not s.readable("edges"):
+    if not s.readable("edges") or not per_unit_edges(s):
         return None
-    rows = s.rows("edges")
-    per_unit = [r for r in rows if isinstance(r.get("edges"), list)]
-    if not per_unit:
-        return None
-    mine = [r for r in per_unit if r.get("work_unit_id") == uid]
+    mine = [r for r in s.rows("edges") if r.get("work_unit_id") == uid]
     if not mine:
         return f"successor (status snapshot {s.date} recorded no edges row for the unit)"
-    if any(r.get("state") != "ok" for r in mine):
+    if any(r.get("state") != "ok" or not isinstance(r.get("edges"), list) for r in mine):
         return f"successor (status snapshot {s.date} could not read the unit's edges)"
     return None
 
@@ -569,6 +577,10 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
                       and first_shipped is not None and q["window_from"] <= first_shipped]
             q_requested = ("listed" if any(uid in q["selected"] for q in before)
                            else "not_listed" if before else "unknown")
+        # Section 6.4: a comparison reading counts only verdicts recorded by authored_at + 42 days, so a unit whose
+        # first verdict came later has no requested-first verdict in it.
+        cmp_q_requested = (q_requested if first_verdict is not None and ts(first_verdict["created_at"]) <= cmp_cut
+                           else "absent" if not chain_queues else None)
         cmp_pi, cmp_surge = (None, False)
         if cmp_draws:
             cmp_pi, cmp_surge = pi_for(cmp_draws, all_draws, first_shipped, cmp_cut)
@@ -591,7 +603,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
                 "b": cmp_row.get("last_shipped_retracted_at") is None, "c": cmp_c,
                 "sampled": bool(cmp_draws),
                 "d_fail": any(v.get("verdict") in FAILING_VERDICTS for v in cmp_draws),
-                "pi": cmp_pi, "pi_surge": cmp_surge},
+                "pi": cmp_pi, "pi_surge": cmp_surge, "q_requested": cmp_q_requested},
         })
     return {
         "T": T, "units_walked": len(units), "not_authored": not_authored, "out": out,
@@ -843,7 +855,8 @@ def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
                 continue
             v = dict(u)
             v.update(b=u["cmp"]["b"], c=u["cmp"]["c"], sampled=u["cmp"]["sampled"],
-                     d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"])
+                     d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"],
+                     q_requested=u["cmp"]["q_requested"])
             if u["q_completion"] != "absent":
                 # The reading snapshot's queue is read at the reading time, not
                 # at authored_at + 42 days: it says nothing of the comparison.

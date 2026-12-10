@@ -236,7 +236,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# No proxy, whatever the environment names (a loopback-http door would otherwise hand the bearer to an http_proxy in
+# cleartext), and no redirect.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def coord_base(url: str) -> str:
@@ -363,7 +365,9 @@ class McpDoor:
             body = json.loads(p.stdout)
         except json.JSONDecodeError:
             return self._fail(tool, "coord-revive call printed no JSON")
-        structured = body.get("structuredContent") if isinstance(body, dict) else None
+        if not isinstance(body, dict):
+            return self._fail(tool, "coord-revive call printed JSON that is not an object")
+        structured = body.get("structuredContent")
         if body.get("isError") or not isinstance(structured, dict):
             return self._fail(tool, "coord-revive call returned no usable result")
         self.answered += 1

@@ -335,6 +335,9 @@ def test_procedure_field_must_name_the_evaluator_repo_commit_path_and_digest():
 
 # --- compute.py: section 6.1's successor and section 6.2's queue reads ---------------------
 
+S9 = "horizon-snapshot/9"  # the manifest's schema names the edges shape (compute.per_unit_edges)
+
+
 def per_unit_edges(unit_id, state="ok", edges=()):
     return {"work_unit_id": unit_id, "slug": "x", "status": "superseded", "state": state, "edges": list(edges)}
 
@@ -342,13 +345,13 @@ def per_unit_edges(unit_id, state="ok", edges=()):
 def test_per_unit_edges_row_counts_the_unit_under_its_successor(tmp_path):
     us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded")]
     rows = [per_unit_edges(us[-1]["id"], edges=[{"successor_work_unit_id": us[0]["id"], "successor_state": "ok"}])]
-    t = th.build(tmp_path, us, extra={"edges": rows})
+    t = th.build(tmp_path, us, schema=S9, extra={"edges": rows})
     assert t["out_lists"]["counted_under_successor"] == ["2026-unit-0060"]
 
 
 def test_per_unit_edges_row_not_read_leaves_the_successor_unknown(tmp_path):
     us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded")]
-    t = th.build(tmp_path, us, extra={"edges": [per_unit_edges(us[-1]["id"], state="UNKNOWN")]})
+    t = th.build(tmp_path, us, schema=S9, extra={"edges": [per_unit_edges(us[-1]["id"], state="UNKNOWN")]})
     assert t["unknown_units"] == [{"slug": "2026-unit-0060", "cohort": "2026-09",
                                    "inputs": ["successor (status snapshot 2026-12-20 could not read the unit's "
                                               "edges)"]}]
@@ -357,7 +360,7 @@ def test_per_unit_edges_row_not_read_leaves_the_successor_unknown(tmp_path):
 def test_ended_unit_with_no_per_unit_row_is_unknown(tmp_path):
     us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded"),
                             th.unit(61, "2026-09-01T00:00:00Z", status="obsolete")]
-    t = th.build(tmp_path, us, extra={"edges": [per_unit_edges(us[-2]["id"])]})
+    t = th.build(tmp_path, us, schema=S9, extra={"edges": [per_unit_edges(us[-2]["id"])]})
     assert {"slug": "2026-unit-0061", "cohort": "2026-09",
             "inputs": ["successor (status snapshot 2026-12-20 recorded no edges row for the unit)"]} in t["unknown_units"]
     assert t["failures_with_no_recorded_successor"] == 1  # unit 60: read, and no successor
@@ -366,7 +369,7 @@ def test_ended_unit_with_no_per_unit_row_is_unknown(tmp_path):
 def test_unresolved_successor_is_unknown_never_no_successor(tmp_path):
     us = th.base_units() + [th.unit(60, "2026-09-01T00:00:00Z", status="superseded")]
     rows = [per_unit_edges(us[-1]["id"], edges=[{"successor_work_unit_id": None, "successor_state": "UNKNOWN"}])]
-    t = th.build(tmp_path, us, extra={"edges": rows})
+    t = th.build(tmp_path, us, schema=S9, extra={"edges": rows})
     assert t["unknown_units"] == [{"slug": "2026-unit-0060", "cohort": "2026-09",
                                    "inputs": ["successor (its unit record cannot be read)"]}]
 

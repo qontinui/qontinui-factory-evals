@@ -311,3 +311,65 @@ def test_live_flags_are_checked():
         ratified.main(["--live", "--status", "s", "--out", "o"])  # neither --ctc-state nor --ctc-lib
     with pytest.raises(SystemExit):
         ratified.main(["--live", "--status", "s", "--out", "o", "--ctc-state", "proven"])  # no bearer, no tenant
+
+
+class Recorder:
+    """A loopback HTTP server that records each request line it is sent and answers 200."""
+
+    def __init__(self):
+        self.lines = []
+        rec = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _answer(self):
+                rec.lines.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = do_POST = _answer
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.parametrize("module", ["pins.ratified", "horizon.publish", "weekly.run"])
+def test_bearer_openers_ignore_the_environment_proxy(module):
+    """A loopback-http door with an Authorization header must not be sent to an http_proxy (cleartext)."""
+    target, proxy = Recorder(), Recorder()
+    try:
+        code = ("import importlib, sys, urllib.request\n"
+                f"m = importlib.import_module({module!r})\n"
+                "req = urllib.request.Request(sys.argv[1] + '/mcp', data=b'{}', method='POST',\n"
+                "                             headers={'Authorization': 'Bearer secret-token'})\n"
+                "m._OPENER.open(req, timeout=20).read()\n")
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "no_proxy",
+                                                                          "all_proxy")}
+        env.update(http_proxy=proxy.url, HTTP_PROXY=proxy.url, PYTHONPATH=str(ROOT))
+        p = subprocess.run([sys.executable, "-c", code, target.url], cwd=ROOT, env=env, capture_output=True,
+                           text=True, timeout=60)
+        assert p.returncode == 0, p.stderr
+        assert proxy.lines == [], "the bearer went to the proxy"
+        assert target.lines == [("POST", "/mcp", "Bearer secret-token")]
+    finally:
+        target.close()
+        proxy.close()
+
+
+def test_a_fallback_reply_that_is_not_an_object_is_unknown(tmp_path):
+    revive = tmp_path / "coord-revive.sh"
+    door = ratified.McpDoor("http://127.0.0.1:9", BEARER, TENANT, coord_revive=str(revive))
+    for printed in ("[1, 2]", '"text"', "null", "3"):
+        revive.write_text(f"printf '%s' '{printed}'\n")
+        assert door._fallback("coord_get_answer", {}) is None
+    assert len(door.failures) == 4 and door.answered == 0
+    assert all("not an object" in f for f in door.failures)

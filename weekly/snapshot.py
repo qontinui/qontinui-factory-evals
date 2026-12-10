@@ -265,7 +265,15 @@ when the card reads ended (the land stamps are part of citations); `verification
 it with verdicts, so it is core too); at least half of the ten other sources
 (tips, interventions, reverts, red-main, intake, slot-hours, h-build and held-rows:
 every source plan Phase 1 lists but the core; and queue and edges, which plan Phase 3b
-added) are `ok` or `partial`, the plan's S0 stop rule; edges holds exactly one row per
+added) are `ok` or `partial`, the plan's S0 stop rule ("fewer than half of the other
+snapshot sources readable" stops), kept as the plan words it. Its margin is thinner than
+ten suggests: reverts and h-build are UNKNOWN in every snapshot (no served door), and queue
+is UNKNOWN by structure whenever coord's selected_total (with recheck_total) exceeds the
+door's 100-row limit, which takes no cursor. While that holds, 3 of the 10 are out before
+any read fails, so at least 5 of the other 7 (tips, interventions, red-main, intake,
+slot-hours, held-rows, edges) must read: at most 2 of those 7 may fail, the same margin of
+2 a horizon-snapshot/8 manifest had (4 of its 8, with 2 out by structure). queue counts in
+the denominator all the same; edges holds exactly one row per
 walked unit whose status is archived, obsolete or superseded; and tips holds at least 5 distinct ok finding ids and work-units 5
 slugs, the pool verify samples. A stamp coord serves
 with confidence withheld (`merged_at_state` `uncorroborated`) is counted apart
@@ -2851,7 +2859,9 @@ def load_prev(dirs: list[str]) -> Prev:
 
 
 # The S0 stop rule's other snapshot sources: every source plan Phase 1 lists but the core, and the two plan Phase 3b
-# added (the verification queue and the supersedes edges of the ended units).
+# added (the verification queue and the supersedes edges of the ended units). queue sits in the denominator even while
+# it is UNKNOWN by structure (selected_total + recheck_total over the door's 100-row limit): with reverts and h-build
+# never read, 5 of the remaining 7 must then read. The margin arithmetic is in the module docstring's completeness rule.
 LEGACY_OTHER_SOURCES = ("tips", "interventions", "reverts", "red-main", "intake", "slot-hours", "h-build", "held-rows")
 OTHER_SOURCES = (*LEGACY_OTHER_SOURCES, "queue", "edges")
 SOURCES = (*CORE_ENTRIES, *OTHER_SOURCES)  # the entries a manifest's files holds: each one, and no other

@@ -47,7 +47,7 @@ def verdict_row(u, verdicts=()):
 
 
 def write_snapshot(root: Path, date: str, units, citations, verdicts, *, extra=None, prev=None, taken=TAKEN,
-                   states=None):
+                   states=None, schema=None, entry_extra=None):
     d = root / date
     d.mkdir(parents=True)
     files = {"work-units": units, "citations": citations, "verdicts": verdicts}
@@ -61,8 +61,12 @@ def write_snapshot(root: Path, date: str, units, citations, verdicts, *, extra=N
     for name, state in (states or {}).items():
         entries.setdefault(name, {"state": state, "rows": None, "sha256": None})
     entries.setdefault("reverts", {"state": "UNKNOWN", "rows": None, "sha256": None})
+    for name, fields in (entry_extra or {}).items():
+        entries[name].update(fields)
     manifest = {"date": date, "prev": prev, "taken": {"started": taken, "ended": taken},
                 "credential": {"tenant_id": TENANT}, "state": "complete", "files": entries}
+    if schema is not None:
+        manifest["schema"] = schema
     (d / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
     return hashlib.sha256((d / "manifest.json").read_bytes()).hexdigest()
 
@@ -575,3 +579,42 @@ def test_non_ok_citation_row_at_the_judging_snapshot_leaves_c_unapplied(tmp_path
                    extra=extra, prev=sha)
     cohort = compute.build(tmp_path, "2026-12-20", "f" * 40, PINS)["cohorts"]["2026-09"]
     assert cohort["c_input_unreadable_units"] == 1
+
+
+def test_schema_9_edges_with_no_rows_leave_an_ended_unit_unknown_not_failed(tmp_path):
+    # The shape is the manifest's schema, not the rows': an empty schema-9 file read no ended unit.
+    us = base_units() + [unit(60, "2026-09-01T00:00:00Z", shipped="2026-09-10T00:00:00Z", status="obsolete")]
+    t = build(tmp_path, us, extra={"edges": []}, schema="horizon-snapshot/9")
+    assert t["failures_with_no_recorded_successor"] == 0
+    assert t["unknown_units"] == [{"slug": "2026-unit-0060", "cohort": "2026-09", "inputs": [
+        "successor (status snapshot 2026-12-20 recorded no edges row for the unit)"]}]
+
+
+def test_schema_9_edges_row_with_no_edges_list_is_unread(tmp_path):
+    us = base_units() + [unit(60, "2026-09-01T00:00:00Z", shipped="2026-09-10T00:00:00Z", status="obsolete")]
+    t = build(tmp_path, us, extra={"edges": [{"work_unit_id": us[-1]["id"], "state": "ok"}]},
+              schema="horizon-snapshot/9")
+    assert t["failures_with_no_recorded_successor"] == 0
+    assert t["unknown_units"][0]["inputs"] == ["successor (status snapshot 2026-12-20 could not read the unit's edges)"]
+
+
+def test_schema_9_edges_row_with_an_empty_list_reads_no_successor(tmp_path):
+    us = base_units() + [unit(60, "2026-09-01T00:00:00Z", shipped="2026-09-10T00:00:00Z", status="obsolete")]
+    t = build(tmp_path, us, extra={"edges": [{"work_unit_id": us[-1]["id"], "state": "ok", "edges": []}]},
+              schema="horizon-snapshot/9")
+    assert t["failures_with_no_recorded_successor"] == 1 and t["unknown_units"] == []
+
+
+def test_comparison_requested_first_counts_only_verdicts_by_42_days(tmp_path):
+    # DEFINITIONS 6.2 and 6.4: a comparison reading counts only verdicts recorded by authored_at + 42 days
+    # (2026-10-13 here), so a unit first verified through `requested` on 2026-11-01 is not requested-first in it.
+    us = [unit(i, "2026-09-01T00:00:00Z", phases=2, shipped="2026-09-10T00:00:00Z") for i in range(40)]
+    verds = [verdict_row(u, [("2026-11-01T00:00:00Z", "requested", "survived", 5000)] if i < 4 else
+                         [("2026-09-20T00:00:00Z", "sampled", "survived", 5000)]) for i, u in enumerate(us)]
+    queue = [{"work_unit_id": u["id"], "list": "selected"} for u in us[4:8]]
+    t = build(tmp_path, us, verds=verds, extra={"queue": queue}, schema="horizon-snapshot/9",
+              entry_extra={"queue": {"detail_truncated": False, "detail_window": {"from": "2026-09-01T00:00:00Z"}}})
+    headline = t["cohorts"]["2026-09"]["cells"]["2"]["requested_first"]
+    assert headline["units"] == 4 and headline["draw_unknown"] == 4  # no queue read before 2026-11-01
+    cmp = t["comparison"]["readings"]["2026-09"]["cells"]["2"]["requested_first"]
+    assert cmp == {"units": 0, "listed_as_drawn": 0, "not_listed": 0, "draw_unknown": 0}

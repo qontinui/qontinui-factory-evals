@@ -92,12 +92,15 @@ from pathlib import Path
 log = Path(os.environ["FAKE_LOG"])
 args = sys.argv[1:]
 cmd = args[0]
+(log / f"argv-{cmd}.json").write_text(json.dumps(args))
 opt = {args[i]: args[i + 1] for i in range(1, len(args) - 1) if args[i].startswith("--")}
 if cmd == "take":
     (log / "took").write_text(json.dumps({
         "jwt_is_run_bearer": os.environ.get("COORD_DEVICE_JWT") == os.environ["FAKE_TOKEN"],
         "tenant": os.environ.get("QONTINUI_TENANT_ID"), "prev_ref": opt["--prev-ref"],
-        "procedure_commit": opt["--procedure-commit"], "phase": opt["--phase"]}))
+        "procedure_commit": opt["--procedure-commit"], "phase": opt["--phase"],
+        "coord_http_url": os.environ.get("COORD_HTTP_URL"),
+        "plan_library_api_url": os.environ.get("PLAN_LIBRARY_API_URL")}))
     code = int(os.environ.get("FAKE_TAKE_EXIT", "0"))
     out = Path(opt["--out"]); out.mkdir(parents=True)
     (out / "work-units.jsonl.gz").write_bytes(b"rows")
@@ -120,6 +123,10 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 log = Path(os.environ["FAKE_LOG"])
 (log / f"suite-{name}").write_text("jwt" if os.environ.get("COORD_DEVICE_JWT") else "no-jwt")
+if os.environ.get("FAKE_SUITE_SLEEP"):
+    import time
+    (log / "suite-sleeping").write_text("x")
+    time.sleep(float(os.environ["FAKE_SUITE_SLEEP"]))
 if os.environ.get("SNAPTEST_KEEP"):
     (Path(os.environ["SNAPTEST_KEEP"]) / "2026-12-07").mkdir(parents=True, exist_ok=True)
 if os.environ.get("FAKE_SUITE_FAIL") == name:
@@ -127,7 +134,9 @@ if os.environ.get("FAKE_SUITE_FAIL") == name:
 '''
 
 RATIFIED = r'''
-import argparse, json, os
+import argparse, json, os, sys
+from pathlib import Path
+(Path(os.environ["FAKE_LOG"]) / "argv-pins.json").write_text(json.dumps(sys.argv[1:]))
 ap = argparse.ArgumentParser()
 for a in ("--status", "--ctc-state", "--owner-tenant", "--ctc-note", "--bearer-file", "--coord", "--out",
           "--coord-revive"):
@@ -141,12 +150,15 @@ door = {"answered": not dead, "reason": "https://x/mcp answered HTTP 503" if dea
 state = "pin UNKNOWN" if dead else "ratified in session, not recorded in coord"
 json.dump({"state": state, "drift": None if dead else 3, "door": door, "owner_tenant": a.owner_tenant},
           open(a.out, "w"))
+if os.environ.get("FAKE_PINS_GARBAGE"):
+    open(a.out, "wb").write(b"\xff not json")
 print("pins:", state)
 '''
 
 COMPUTE = r'''
-import argparse, json, os
+import argparse, json, os, sys
 from pathlib import Path
+(Path(os.environ["FAKE_LOG"]) / "argv-compute.json").write_text(json.dumps(sys.argv[1:]))
 ap = argparse.ArgumentParser()
 ap.add_argument("snapshots_dir"); ap.add_argument("date")
 ap.add_argument("--out"); ap.add_argument("--script-commit"); ap.add_argument("--pins")
@@ -244,10 +256,15 @@ def world(tmp_path):
     stub.close()
 
 
-def run(w, *extra, date="2027-01-04", **env):
-    argv = [sys.executable, "-I", str(w["e"] / "weekly" / "run.py"), "--dev-notes", str(w["d"]), "--ccfg",
-            str(w["c"]), "--scratch", str(w["scratch"]), "--date", date, "--coord", w["stub"].url, *extra]
-    p = subprocess.run(argv, env={**w["env"], **env}, capture_output=True, text=True, timeout=120)
+def argv_of(w, *extra, date="2027-01-04", coord=True):
+    return [sys.executable, "-I", str(w["e"] / "weekly" / "run.py"), "--dev-notes", str(w["d"]), "--ccfg",
+            str(w["c"]), "--scratch", str(w["scratch"]), "--date", date,
+            *(["--coord", w["stub"].url] if coord else []), *extra]
+
+
+def run(w, *extra, date="2027-01-04", coord=True, **env):
+    p = subprocess.run(argv_of(w, *extra, date=date, coord=coord), env={**w["env"], **env}, capture_output=True,
+                       text=True, timeout=120)
     return p
 
 
@@ -359,7 +376,8 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     r = git("rev-parse", "refs/remotes/origin/main", cwd=world["d"])
     took = json.loads((world["log"] / "took").read_text())
     assert took == {"jwt_is_run_bearer": True, "tenant": TENANT, "prev_ref": r, "procedure_commit": evals_head,
-                    "phase": "4"}
+                    "phase": "4", "coord_http_url": world["stub"].url,
+                    "plan_library_api_url": "https://api.qontinui.io"}
     # the suites ran without the credential
     assert {f.read_text() for f in world["log"].glob("suite-*")} == {"no-jwt"}
 
@@ -424,3 +442,147 @@ def test_until_owner_is_a_probe(world):
     assert p.returncode == 11 and last_line(p).startswith(f"RUN: ok until=owner -- tenant {TENANT}")
     assert not (world["log"] / "took").exists()
     assert_bearer_nowhere(world, p)
+
+
+# --- review fixes ---------------------------------------------------------------------------------------------
+
+def test_ambient_coord_and_api_urls_never_reach_take(world):
+    """The bearer goes only to the coord the owner was resolved against and the --api the run was given."""
+    ambient = {"COORD_HTTP_URL": "https://coord.ambient.invalid", "PLAN_LIBRARY_API_URL": "https://api.ambient.invalid"}
+    p = run(world, coord=False, **ambient)
+    assert p.returncode == 0, p.stdout + p.stderr
+    took = json.loads((world["log"] / "took").read_text())
+    assert took["coord_http_url"] == "https://coord.qontinui.io"
+    assert took["plan_library_api_url"] == "https://api.qontinui.io"
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["coord"] == "https://coord.qontinui.io" and report["plan_library_api"] == "https://api.qontinui.io"
+
+
+def test_api_flag_is_handed_to_take_and_recorded(world):
+    p = run(world, "--api", "https://api.example.test:8443/", PLAN_LIBRARY_API_URL="https://api.ambient.invalid")
+    assert p.returncode == 0, p.stdout + p.stderr
+    took = json.loads((world["log"] / "took").read_text())
+    assert took["coord_http_url"] == world["stub"].url
+    assert took["plan_library_api_url"] == "https://api.example.test:8443"
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["plan_library_api"] == "https://api.example.test:8443"
+
+
+@pytest.mark.parametrize("api", ["http://api.qontinui.io", "http://127.0.0.1:8000", "https://api.qontinui.io/v1",
+                                 "https://u:p@api.qontinui.io", "https://api.qontinui.io?x=1"])
+def test_an_api_that_is_not_https_host_port_is_refused(world, api):
+    p = run(world, "--api", api)
+    assert p.returncode == 2 and last_line(p).startswith("RUN: REFUSED --api"), p.stdout
+    assert not (world["log"] / "ctc_called").exists()
+
+
+def test_run_and_snapshot_hold_the_same_api_rule():
+    import importlib
+    run_mod = importlib.import_module("weekly.run")
+    snap = importlib.import_module("weekly.snapshot")
+    for base in ("https://api.qontinui.io", "https://api.qontinui.io/", "https://h:8443", "http://api.qontinui.io",
+                 "https://h/x", "https://u@h", "https://h?q", "https://h#f", "https://h:0", "https://h:99999",
+                 "ftp://h", "https://", "https://[::1"):
+        assert (run_mod.api_base_problem(base) is None) == (snap.coord_base_problem(base) is None), base
+
+
+def test_an_internal_fault_after_status_is_unknown_and_keeps_the_snapshot_plan(world):
+    """pins.json that is not UTF-8 JSON is an internal fault (exit 1), never a usage REFUSED (exit 2)."""
+    p = run(world, FAKE_PINS_GARBAGE="1")
+    assert p.returncode == 1, p.stdout + p.stderr
+    line = last_line(p)
+    assert line.startswith("RUN: UNKNOWN internal fault UnicodeDecodeError")
+    assert "publishable, table withheld" in line
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["outcome"]["exit"] == 1
+    assert report["publish"]["table_withheld"] is True and report["publish"]["table_line"] is None
+    assert not any("tables/" in f["path"] for f in report["publish"]["files"])
+    assert "PUBLISH" in p.stdout
+    assert_bearer_nowhere(world, p)
+    ctc_tmp_gone(world)
+
+
+def test_an_internal_fault_before_take_has_nothing_to_publish(world):
+    # take exits 0 and writes no manifest: reading it is an internal fault before status, so nothing is publishable.
+    (world["e"] / "weekly" / "snapshot.py").write_text("raise SystemExit(0)\n")
+    git("commit", "-qam", "take writes nothing", cwd=world["e"])
+    p = run(world)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: UNKNOWN internal fault FileNotFoundError")
+    assert last_line(p).endswith("; nothing to publish") and "PUBLISH" not in p.stdout
+    ctc_tmp_gone(world)
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_a_signal_mid_run_removes_ctc_tmp(world, sig):
+    import signal
+    import time
+    proc = subprocess.Popen(argv_of(world), env={**world["env"], "FAKE_SUITE_SLEEP": "60"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 60
+        while not (world["log"] / "suite-sleeping").exists():
+            assert proc.poll() is None and time.monotonic() < deadline, "the run never reached the suite"
+            time.sleep(0.1)
+        proc.send_signal(getattr(signal, sig))
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 1, out + err
+    assert out.strip().splitlines()[-1] == f"RUN: UNKNOWN interrupted by {sig}; nothing to publish"
+    assert json.loads((world["scratch"] / "run.json").read_text())["outcome"]["exit"] == 1
+    ctc_tmp_gone(world)
+
+
+def test_the_default_work_unit_is_printed_as_a_default_to_verify(world):
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    plan = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
+    assert (f"work unit 1313f4f9-1b53-4292-9065-9205dfc5ed41 (default; verify with coord_work_unit_list "
+            f"slug_prefix={plan})") in p.stdout
+    assert json.loads((world["scratch"] / "run.json").read_text())["gates"]["work_unit_source"] == "default"
+
+
+class _Parsed(Exception):
+    pass
+
+
+def test_every_child_argv_parses_under_the_real_parser(world, monkeypatch):
+    """The fakes accept any argv; the real parsers must accept the argv run.py actually builds."""
+    import argparse
+    import importlib
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    publish = report["monthly_page"]["command"]
+    assert publish[1:3] == ["-m", "horizon.publish"]
+    argvs = {
+        "take": ("weekly.snapshot", json.loads((world["log"] / "argv-take.json").read_text())),
+        "status": ("weekly.snapshot", json.loads((world["log"] / "argv-status.json").read_text())),
+        "pins": ("pins.ratified", json.loads((world["log"] / "argv-pins.json").read_text())),
+        "compute": ("horizon.compute", json.loads((world["log"] / "argv-compute.json").read_text())),
+        "publish": ("horizon.publish", publish[3:]),
+    }
+    original = argparse.ArgumentParser.parse_args
+    parsed = {}
+
+    def stop_after_parse(self, args=None, namespace=None):
+        parsed[current] = original(self, args, namespace)
+        raise _Parsed()
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", stop_after_parse)
+    for current, (module, argv) in argvs.items():
+        mod = importlib.import_module(module)
+        try:
+            if module == "weekly.snapshot":
+                monkeypatch.setattr(sys, "argv", ["snapshot.py", *argv])
+                mod.main()
+            else:
+                mod.main(argv)
+        except _Parsed:
+            pass
+        except SystemExit as exc:
+            pytest.fail(f"{current}: the real {module} parser refused {argv}: exit {exc.code}")
+        assert current in parsed, f"{current}: {module}.main returned before parsing"
+    assert parsed["take"].cmd == "take" and parsed["status"].cmd == "status"

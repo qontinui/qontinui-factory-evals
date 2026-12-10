@@ -57,19 +57,23 @@ jobs:
         # and at least MIN_TESTS ran in all, so a file that silently stops
         # being collected fails here instead of passing green.
         # tests/test_snapshot_suites.py (weekly/snapshot.py's two offline
-        # suites) and four provenance tests read git through
-        # qontinui-claude-config's pinned-read.sh, which this runner does not
-        # have: they are SKIPPED here, never counted as run. The weekly run
-        # runs both suites before every take.
+        # suites) and the provenance tests of tests/test_snapshot_sources.py
+        # read git through qontinui-claude-config's pinned-read.sh, which is
+        # private and absent here. SNAPTEST_PINNED_READ points them at
+        # ci/pinned-read.sh, a stand-in for the subset they use with the same
+        # exit states, named here so no local run silently prefers it. The
+        # weekly run itself uses the real reader (weekly/run.py --ccfg).
+        # MIN_TESTS is every test the suite holds: none is skipped here.
         env:
-          MIN_TESTS: "60"
+          MIN_TESTS: "220"
+          SNAPTEST_PINNED_READ: ${{ github.workspace }}/ci/pinned-read.sh
         run: |
           "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml
           python3 -I - <<'PY'
           import os
           import xml.etree.ElementTree as ET
           REQUIRED = ("tests.test_definitions", "tests.test_thresholds", "tests.test_seal",
-                      "tests.test_snapshot_sources")
+                      "tests.test_snapshot_sources", "tests.test_snapshot_suites")
           ran, failed = {}, 0
           for case in ET.parse("pytest.xml").getroot().iter("testcase"):
               module = case.get("classname", "")

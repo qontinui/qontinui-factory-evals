@@ -10,7 +10,9 @@ snapshot_fixes.py keeps under SNAPTEST_KEEP, as the weekly recipe in weekly/snap
 Both suites read git refs through qontinui-claude-config's scripts/lib/pinned-read.sh, which this repository does not
 carry: it is found through $SNAPTEST_PINNED_READ, else in a qontinui-claude-config checkout in a directory above this
 file. Where neither finds it the two tests are SKIPPED, naming why: that is UNKNOWN, never a pass, and CI's
-MIN_TESTS floor does not count a skipped test."""
+MIN_TESTS floor does not count a skipped test. CI, which cannot check out that private repository, sets
+SNAPTEST_PINNED_READ to ci/pinned-read.sh, a stand-in for the subset these suites use; nothing here looks for it
+unless named."""
 
 import os
 import re

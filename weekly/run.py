@@ -15,7 +15,8 @@ RECIPE (a Phase 4 session)
 
     cd E   # a clean qontinui-factory-evals checkout at the commit to run (origin's main, fetched)
     python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
-        [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--week <n>] \\
+        [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--api https://api.qontinui.io] \\
+        [--week <n>] \\
         [--work-unit-id <this plan's coord work unit>] [--finding-tenant <uuid>] [--until owner|pins]
 
 D is a qontinui-dev-notes checkout and C a qontinui-claude-config checkout
@@ -41,7 +42,11 @@ are used where they are, never vendored). The run:
     child's environment; CTC_TENANT is exported to every child as
     QONTINUI_TENANT_ID. The token is never printed, never on argv and never
     written outside CTC_TMP, which is deleted at exit; every child log is
-    scrubbed of it before it is kept.
+    scrubbed of it before it is kept; CTC_TMP is removed on SIGINT and
+    SIGTERM too. Every child's COORD_HTTP_URL is the coord the owner was
+    resolved against, and its PLAN_LIBRARY_API_URL is --api (https://host[:port]
+    only, default https://api.qontinui.io, recorded in run.json), whatever the
+    environment held: the bearer goes to no host this run did not name.
  3. fetches D (`git fetch origin main`, never pull or rebase), resolves R =
     refs/remotes/origin/main ONCE through pinned-read.sh, and reads
     ledgers/horizon/STATUS.md at R into the scratch directory. Every git it
@@ -81,7 +86,9 @@ pins after the pin check (no suite, no take): both are probes and exit 11.
 
 EXIT CODES (every exit path ends with one `RUN: ...` line)
     0  RUN: ok             snapshot, table and publish plan ready
-    1  RUN: UNKNOWN        an internal fault (an exception); nothing to publish
+    1  RUN: UNKNOWN        an internal fault (an exception, scrubbed of the bearer), SIGINT or SIGTERM. Nothing
+                           to publish, unless the line says the snapshot is publishable: a fault after status
+                           wrote STATUS.new.md prints the snapshot's publish plan with the table withheld
     2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty
     3  RUN: STOPPED owner-tenant <refuted|unknown>   finding posted (its id printed)
     4  RUN: STOPPED owner-tenant <refuted|unknown>   finding NOT posted: its body is printed for the caller
@@ -177,6 +184,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -187,9 +195,14 @@ import urllib.request
 from pathlib import Path
 
 PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
-PLAN_WORK_UNIT_ID = "1313f4f9-1b53-4292-9065-9205dfc5ed41"  # coord work unit of PLAN in tenant c231d9da (read 2026-12-10)
+# coord gate list read 2026-12-10: gates fdaa4c79-238f-45be-9b6e-d0ec01441add ("S0 dispatch: Phase 6") and
+# 6a9507c2-c4a2-498c-a663-a568d744d9df ("Phase 4 weekly work 1") are anchored on work_unit_id
+# 1313f4f9-1b53-4292-9065-9205dfc5ed41, with work_unit_slug = PLAN, in tenant c231d9da. A default, not a lookup: the
+# gate plan says so and names the read that checks it.
+PLAN_WORK_UNIT_ID = "1313f4f9-1b53-4292-9065-9205dfc5ed41"
 OWNER_REPO = "qontinui/qontinui-dev-notes"
 DEFAULT_COORD = "https://coord.qontinui.io"
+DEFAULT_API = "https://api.qontinui.io"
 STATUS_REL = "ledgers/horizon/STATUS.md"
 SNAP_REL = "ledgers/horizon/snapshots"
 TABLE_REL = "ledgers/horizon/tables"
@@ -266,6 +279,21 @@ def coord_base(url: str) -> str:
     return url.rstrip("/")
 
 
+def api_base_problem(base: str) -> str | None:
+    """Why a qontinui-web api base may not be used, or None: weekly/snapshot.py coord_base_problem's rule, the one
+    take applies to PLAN_LIBRARY_API_URL (https://host[:port] only; tests/test_run.py checks the two agree)."""
+    try:
+        parts = urllib.parse.urlsplit(base)
+        port_ok = parts.port is None or parts.port > 0
+    except ValueError as exc:
+        return f"{base!r} does not parse as a URL ({exc})"
+    if parts.scheme != "https" or not parts.hostname or not port_ok:
+        return f"{base!r} is not an https://host[:port] URL"
+    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username or parts.password:
+        return f"{base!r} carries a path, query, fragment or user part; only https://host[:port] is used"
+    return None
+
+
 def read_bearer(path: Path) -> str | None:
     """The token of the `Authorization: Bearer <token>` line of a header file, or None."""
     try:
@@ -299,6 +327,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# No proxy, whatever the environment names: a loopback-http coord would otherwise hand the bearer's header to an
+# http_proxy in cleartext. And no redirect: following one would carry the bearer elsewhere.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -324,8 +357,9 @@ class Run:
             "schema": "horizon-weekly-run/1", "plan": PLAN, "date": self.date, "phase": args.phase,
             "started_at": self.started.isoformat().replace("+00:00", "Z"), "python": platform.python_version(),
             "evals_root": str(self.evals), "dev_notes": str(self.dev_notes), "ccfg": str(self.ccfg),
-            "coord": None, "procedure_commit": None, "dev_notes_ref": None, "owner": None, "steps": [],
-            "findings": [], "publish": None, "gates": None, "monthly_page": None, "outcome": None}
+            "coord": None, "plan_library_api": None, "procedure_commit": None, "dev_notes_ref": None,
+            "owner": None, "steps": [], "findings": [], "publish": None, "gates": None, "monthly_page": None,
+            "outcome": None}
 
     # --- plumbing ---------------------------------------------------------------------------------------------
 
@@ -336,7 +370,9 @@ class Run:
         return text.replace(self._token, "[bearer withheld]") if self._token else text
 
     def child_env(self, *, credential: bool = False, extra: dict[str, str] | None = None) -> dict[str, str]:
-        """Every child's environment: no inherited device JWT unless this run hands it its own."""
+        """Every child's environment: no inherited device JWT unless this run hands it its own, and the hosts that
+        JWT may go to always this run's own -- the coord it resolved the owner against and the --api it was given
+        -- never an ambient COORD_HTTP_URL or PLAN_LIBRARY_API_URL."""
         env = git_env(dict(os.environ))
         env.update(extra or {})
         env.pop("COORD_DEVICE_JWT", None)
@@ -344,8 +380,8 @@ class Run:
             env["QONTINUI_TENANT_ID"] = self.tenant
         if credential and self._token:
             env["COORD_DEVICE_JWT"] = self._token
-        if self.args.coord:
-            env["COORD_HTTP_URL"] = self.report["coord"]
+        env["COORD_HTTP_URL"] = self.report["coord"]
+        env["PLAN_LIBRARY_API_URL"] = self.report["plan_library_api"]
         return env
 
     def run(self, name: str, argv: list[str], *, cwd: Path | None = None, credential: bool = False,
@@ -393,7 +429,8 @@ class Run:
     def resolve_owner(self) -> None:
         self.ctc_tmp = Path(tempfile.mkdtemp(prefix="horizon-run-ctc-"))
         os.chmod(self.ctc_tmp, 0o700)
-        env = dict(os.environ, CTC_TMP=str(self.ctc_tmp), CTC_COORD_URL=self.report["coord"])
+        env = dict(os.environ, CTC_TMP=str(self.ctc_tmp), CTC_COORD_URL=self.report["coord"],
+                   COORD_HTTP_URL=self.report["coord"])
         try:
             p = subprocess.run(["bash", "-c", OWNER_SH, "horizon-run", str(self.ctc_lib), OWNER_REPO, "post",
                                 self.args.finding_tenant or ""], env=env, capture_output=True, timeout=600,
@@ -463,7 +500,7 @@ class Run:
                                              "Authorization": f"Bearer {token}", "x-qontinui-transport": "remote_mcp",
                                              "x-qontinui-reporter": "factory-evals-weekly-run"})
             try:
-                with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as resp:
+                with _OPENER.open(req, timeout=60) as resp:
                     reply = json.loads(resp.read())
                 result = reply.get("result") if isinstance(reply, dict) else None
                 sc = (result or {}).get("structuredContent") or {}
@@ -687,8 +724,13 @@ class Run:
                                            "args": [PLAN, "Phase 4", *extra]}})
         self.report["gates"] = {"week": n, "week_source": "--week" if self.args.week is not None
                                 else "snapshot lines in STATUS.md at R", "register": gates}
+        self.report["gates"]["work_unit_source"] = "--work-unit-id" if self.args.work_unit_id else "default"
         self.log(f"\nGATES (not registered; coord_register_gate each, then coord_gate_inspect: will_dispatch true; "
                  f"give the check gate another target_device_id when two runner devices are online):")
+        if self.args.work_unit_id:
+            self.log(f"  work unit {unit} (--work-unit-id)")
+        else:
+            self.log(f"  work unit {unit} (default; verify with coord_work_unit_list slug_prefix={PLAN})")
         for g in gates:
             self.log("  " + json.dumps(g, sort_keys=True))
 
@@ -736,6 +778,29 @@ class Run:
                          f"{pins['result'].get('state')}\" drift={pins['result'].get('drift')} -- publish plan and "
                          f"gates printed; run.json at {self.scratch / 'run.json'}")
 
+    def salvage(self) -> str:
+        """After an internal fault: the snapshot part of the publish plan, when that is sound, as a suffix for the
+        final line. Sound only once take succeeded and status wrote STATUS.new.md (its chain checked) and no plan was
+        recorded yet: the plan is then printed with the table withheld, as exit 10 prints it. A fault after a plan
+        was recorded keeps that plan; one before status leaves nothing to publish."""
+        if self.report.get("publish") is not None:
+            return "; the publish plan printed above was recorded before the fault"
+        if getattr(self, "manifest_sha", None) is None or not getattr(self, "status_new", Path("")).is_file():
+            return "; nothing to publish"
+        try:
+            self.publish_plan(None, None)
+        except Exception as exc:  # noqa: BLE001 - the fault being reported is the first one
+            self.report["publish"] = None
+            return (f"; the snapshot's publish plan could not be written either ({type(exc).__name__}): "
+                    "nothing to publish")
+        return (f"; snapshot {self.manifest_sha} publishable, table withheld -- its publish plan is printed above")
+
+    def drop_credential(self) -> None:
+        """Remove CTC_TMP (it holds bearer.hdr) and forget the token. Idempotent; runs on every exit path."""
+        if self.ctc_tmp is not None:
+            shutil.rmtree(self.ctc_tmp, ignore_errors=True)
+        self._token = None
+
     def finish(self, code: int, line: str) -> int:
         self.report["outcome"] = {"exit": code, "line": line.splitlines()[0]}
         try:
@@ -743,9 +808,7 @@ class Run:
                 (self.scratch / "run.json").write_text(
                     self.scrub(json.dumps(self.report, indent=1, sort_keys=True)) + "\n", encoding="utf-8")
         finally:
-            if self.ctc_tmp is not None:
-                shutil.rmtree(self.ctc_tmp, ignore_errors=True)
-            self._token = None
+            self.drop_credential()
         print(line, flush=True)
         return code
 
@@ -762,6 +825,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--date", default=None, help="YYYY-MM-DD; default the UTC date now (take refuses any other)")
     ap.add_argument("--phase", type=int, default=4, choices=(4,))
     ap.add_argument("--coord", default=None, help=f"coord base (default {DEFAULT_COORD})")
+    ap.add_argument("--api", default=DEFAULT_API, help="the qontinui-web api take reads the plan library through, "
+                    f"https://host[:port] only (default {DEFAULT_API}); handed to take as PLAN_LIBRARY_API_URL")
     ap.add_argument("--week", type=int, default=None, help="this run's week n (default: snapshot lines at R)")
     ap.add_argument("--work-unit-id", default=None,
                     help=f"this plan's coord work unit, named in the printed gates (default {PLAN_WORK_UNIT_ID})")
@@ -772,6 +837,36 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+class Terminated(BaseException):
+    """SIGTERM, raised in the main thread so every `finally` runs (CTC_TMP, which holds the bearer, is removed)."""
+
+
+def _raise_terminated(signum, frame):  # noqa: ARG001 - the signal handler's signature
+    raise Terminated()
+
+
+def validate(run: Run, args: argparse.Namespace) -> None:
+    """Usage: every refusal is a Stop(EXIT_REFUSED). The only place a ValueError means usage."""
+    try:
+        run.report["coord"] = coord_base(args.coord or DEFAULT_COORD)
+    except ValueError as exc:
+        raise Stop(EXIT_REFUSED, f"RUN: REFUSED {exc}") from None
+    if (why := api_base_problem(args.api)) is not None:
+        raise Stop(EXIT_REFUSED, f"RUN: REFUSED --api {why}")
+    run.report["plan_library_api"] = args.api.rstrip("/")
+    if args.date and not DATE.match(args.date):
+        raise Stop(EXIT_REFUSED, f"RUN: REFUSED --date {args.date!r} is not YYYY-MM-DD")
+    for u in (args.finding_tenant, args.work_unit_id):
+        if u is not None and not UUID.match(u):
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED {u!r} is not a lowercase uuid")
+    for path, what in ((run.ctc_lib, "coord-tenant-credential.sh"), (run.pinned_read, "pinned-read.sh")):
+        if not path.is_file():
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --ccfg has no scripts/lib/{what}")
+    if run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
+        raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch} is not an empty or absent directory")
+    run.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse(argv)
@@ -779,32 +874,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"RUN: REFUSED usage", flush=True)
         return EXIT_REFUSED if exc.code else EXIT_OK
     run = Run(args)
+    previous = signal.signal(signal.SIGTERM, _raise_terminated)
     try:
-        run.report["coord"] = coord_base(args.coord or DEFAULT_COORD)
-        if args.date and not DATE.match(args.date):
-            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --date {args.date!r} is not YYYY-MM-DD")
-        for u in (args.finding_tenant, args.work_unit_id):
-            if u is not None and not UUID.match(u):
-                raise Stop(EXIT_REFUSED, f"RUN: REFUSED {u!r} is not a lowercase uuid")
-        for path, what in ((run.ctc_lib, "coord-tenant-credential.sh"), (run.pinned_read, "pinned-read.sh")):
-            if not path.is_file():
-                raise Stop(EXIT_REFUSED, f"RUN: REFUSED --ccfg has no scripts/lib/{what}")
-        if run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
-            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch} is not an empty or absent directory")
-        run.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-        code, line = run.execute()
-    except ValueError as exc:
-        code, line = EXIT_REFUSED, f"RUN: REFUSED {exc}"
-    except Stop as stop:
-        code, line = stop.code, stop.line
-        if stop.detail:
-            print(stop.detail, flush=True)
-    except Exception as exc:  # noqa: BLE001 - every exit path states its outcome
-        detail = run.scrub("".join(traceback.format_exception(exc)))
-        print(detail, file=sys.stderr)
-        code, line = EXIT_UNKNOWN, f"RUN: UNKNOWN internal fault {type(exc).__name__}: {run.scrub(str(exc))[:300]}"
-    return run.finish(code, line)
-
+        try:
+            validate(run, args)
+            code, line = run.execute()
+        except Stop as stop:
+            code, line = stop.code, stop.line
+            if stop.detail:
+                print(run.scrub(stop.detail), flush=True)
+        except (KeyboardInterrupt, Terminated) as exc:
+            what = "SIGTERM" if isinstance(exc, Terminated) else "SIGINT"
+            code, line = EXIT_UNKNOWN, f"RUN: UNKNOWN interrupted by {what}; nothing to publish"
+        except Exception as exc:  # noqa: BLE001 - every exit path states its outcome
+            detail = run.scrub("".join(traceback.format_exception(exc)))
+            print(detail, file=sys.stderr)
+            code, line = EXIT_UNKNOWN, (f"RUN: UNKNOWN internal fault {type(exc).__name__}: "
+                                        f"{run.scrub(str(exc))[:300]}{run.salvage()}")
+        return run.finish(code, line)
+    finally:
+        run.drop_credential()
+        signal.signal(signal.SIGTERM, previous)
 
 if __name__ == "__main__":
     sys.exit(main())

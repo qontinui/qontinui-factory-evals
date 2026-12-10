@@ -477,12 +477,9 @@ def test_h_fit_weights_reproduce_each_cell_rate(tmp_path):
     assert cohort["label"] == "verified"
     j = compute.judge(compute.chain(tmp_path, "2026-12-20"), {})
     units = [u for u in j["judged"] if u["cohort"] == "2026-09"]
-    cells_d = {}
-    for bk, c in cohort["cells"].items():
-        if c.get("d") == "applied":
-            V = [u for u in units if u["bucket"] == bk and compute.base_success(u, False) and u["sampled"]]
-            cells_d[bk] = {"A": c["A"], "sum_w": sum(1 / u["pi"] for u in V)}
+    cells_d = compute.d_weights(units, cohort["cells"], False)  # the helper build itself calls
     assert set(cells_d) == {"2", "4-5"}
+    assert cells_d["2"]["sum_w"] == pytest.approx(20 * 4) and cells_d["4-5"]["sum_w"] == pytest.approx(20)
     rows = compute.horizon_rows(units, cells_d, False)
     for bk, c in cohort["cells"].items():
         x = math.log2({"2": 2, "4-5": 4, "6-8": 6}[bk])
@@ -546,3 +543,35 @@ def test_unreadable_citations_at_the_judging_snapshot_leaves_c_unapplied(tmp_pat
                    extra=extra, prev=sha)
     cohort = compute.build(tmp_path, "2026-12-20", "f" * 40, PINS)["cohorts"]["2026-09"]
     assert cohort["c_input_unreadable_units"] == 12 and "c" not in cohort["conditions"]
+
+
+def test_successor_without_authored_at_means_the_unit_fails(tmp_path):
+    succ = unit(90, None, shipped="2026-09-05T00:00:00Z")
+    us = base_units() + [unit(60, "2026-09-01T00:00:00Z", status="superseded"), succ]
+    edges = [{"work_unit_id": us[-2]["id"], "successor_work_unit_id": succ["id"]}]
+    t = build(tmp_path, us, extra={"edges": edges})
+    assert t["unknown_units"] == [] and t["failures_with_no_recorded_successor"] == 1
+
+
+def test_comparison_c_counts_only_lands_within_28_days(tmp_path):
+    us = base_units()
+    cits = [citation(u, [(1000 + i, "2026-09-10T00:00:00Z")] + ([(2000 + i, "2026-10-15T00:00:00Z")] if i == 0 else []))
+            if u["first_shipped_at"] else citation(u) for i, u in enumerate(us)]
+    # Unit 0's second land (2026-10-15, after authored_at + 28 days) is reverted.
+    reverts = [{"repo": "o/r", "pr_number": 2000, "probed_at": "2026-10-20T00:00:00Z"}]
+    t = build(tmp_path, us, cits, extra={"reverts": reverts, "red-main": []})
+    assert sum(c["A"] for c in t["cohorts"]["2026-09"]["cells"].values()) == 5
+    assert sum(c["A"] for c in t["comparison"]["readings"]["2026-09"]["cells"].values()) == 6
+
+
+def test_non_ok_citation_row_at_the_judging_snapshot_leaves_c_unapplied(tmp_path):
+    us = base_units()
+    extra = {"reverts": [], "red-main": []}
+    cits = [citation(u) for u in us]
+    cits[0]["state"] = "UNKNOWN"
+    sha = write_snapshot(tmp_path, "2026-12-13", us, cits, [verdict_row(u) for u in us],
+                         extra=extra, taken="2026-12-13T00:00:00Z")
+    write_snapshot(tmp_path, "2026-12-20", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                   extra=extra, prev=sha)
+    cohort = compute.build(tmp_path, "2026-12-20", "f" * 40, PINS)["cohorts"]["2026-09"]
+    assert cohort["c_input_unreadable_units"] == 1

@@ -216,7 +216,7 @@ def first_rows(snaps: list[Snapshot]) -> dict[str, tuple[Snapshot, dict]]:
     """For each unit id, the first snapshot whose row carries an authored_at.
 
     A chain member whose work-units cannot be read freezes nothing; `build`
-    names every such member in the provenance and the drift.
+    names every such member in the provenance.
     """
     first: dict[str, tuple[Snapshot, dict]] = {}
     for s in snaps:
@@ -399,7 +399,8 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         # The judging snapshot's citations decide which lands were "recorded
         # when judged"; unreadable there, (c) cannot be read for the unit.
         c_door_ok = (cit is not None and cit.get("state") == "ok" and unreadable_lands == 0
-                     and jat.readable("citations"))
+                     and jat.readable("citations")
+                     and (jat.index("citations").get(uid) or {}).get("state") == "ok")
         vrow = verdict_rows.get(uid)
         d_door_ok = vrow is not None and vrow.get("state") == "ok"
         sshot = status_snapshot(snaps, authored)
@@ -451,9 +452,11 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
             for e in succ:
                 sid = e["successor_work_unit_id"]
                 srow2 = units.get(sid)
-                if sid not in first or srow2 is None or "first_shipped_at" not in srow2:
+                if srow2 is None or "first_shipped_at" not in srow2:
                     succ_unreadable = True  # never defaulted to "did not ship" (section 6.3)
                     continue
+                if sid not in first:
+                    continue  # read, but with no authored_at it has no cohort: not a same-cohort successor
                 s_auth = ts(first[sid][1]["authored_at"])  # frozen, as membership is
                 s_ship = ts(srow2.get("first_shipped_at"))
                 if s_auth.strftime("%Y-%m") == cohort and s_ship and s_ship <= s_auth + 28 * DAY:
@@ -579,6 +582,16 @@ def cell(units, c_applied, apply_d, conf):
                requested_first="UNKNOWN (no queue.jsonl in the snapshot)",
                completion="UNKNOWN (no queue.jsonl in the snapshot)")
     return res
+
+
+def d_weights(units, cells, c_applied) -> dict:
+    """Per (d)-applied cell, its A and the sum of 1/pi over its sampled successes."""
+    out = {}
+    for bk, c in cells.items():
+        if c.get("d") == "applied":
+            V = [u for u in units if u["bucket"] == bk and base_success(u, c_applied) and u["sampled"]]
+            out[bk] = {"A": c["A"], "sum_w": sum(1 / u["pi"] for u in V)}
+    return out
 
 
 def horizon_rows(units, cells_d, c_applied):
@@ -789,15 +802,13 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
         ds = d_state(units, floor_share, floor_n)
         apply_d = ds["apply_d"]
         cohort_apply[cohort] = (c_ok, apply_d)
-        cells, cells_d = {}, {}
+        cells = {}
         for bk in BUCKETS:
             cu = [u for u in units if u["bucket"] == bk]
             if not cu:
                 continue
             cells[bk] = cell(cu, c_ok, apply_d, conf)
-            if cells[bk].get("d") == "applied":
-                V = [u for u in cu if base_success(u, c_ok) and u["sampled"]]
-                cells_d[bk] = {"A": cells[bk]["A"], "sum_w": sum(1 / u["pi"] for u in V)}
+        cells_d = d_weights(units, cells, c_ok)
         cohorts[cohort] = {
             "units": len(units),
             "label": "(d) UNKNOWN" if ds["d_unknown"] else ("presence only" if ds["presence_only"] else "verified"),

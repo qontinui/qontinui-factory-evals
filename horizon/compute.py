@@ -1,0 +1,869 @@
+"""The horizon table: success per size bucket per monthly authoring cohort.
+
+    python -m horizon.compute <snapshots dir> <date> --out <dir> --script-commit <40-hex>
+                              [--pins <pins.json>]
+
+Reads the snapshot `<snapshots dir>/<date>/` of qontinui-dev-notes
+`ledgers/horizon/snapshots/` and every earlier snapshot its `prev` chain names,
+checks each link and each file against its manifest's sha256, and writes
+`table.json` and `table.md` into `--out`. It reads no network, no clock and no environment: the reading time is
+the end of the snapshot's own take (`manifest.json` `taken.ended`), and every
+random draw comes from `random.Random(int(<manifest sha256>, 16))`. So the
+same snapshot and the same commit give the same bytes (plan Phase 3's gate).
+
+DEFINITIONS.md governs every rule here; the section numbers below are its
+sections, and THRESHOLDS.toml supplies every number. The rules that read an
+input the snapshot does not carry apply nothing in its place:
+
+* (c) "its lands held" needs both `reverts.jsonl.gz` readable and every
+  red-main episode attributed to lands (a `traced_lands` list on each row).
+  Snapshot schema 8 carries neither, so (c) is not applied, and the table says
+  so (section 6.3).
+* An archived, obsolete or superseded unit is judged only from the
+  `supersedes` edges its status snapshot recorded in `edges.jsonl.gz`
+  (section 6.1). Without that file its outcome is UNKNOWN (out reason 5),
+  listed per unit, never a failure.
+* The requested-first draw and completion (section 6.2) read
+  `queue.jsonl.gz`. Without it both read UNKNOWN beside `f`.
+
+Two numerical conventions, stated because they decide outputs:
+
+* A fitted slope with `b1 > -1e-9` reads "no crossing" (section 7's
+  `b1 >= 0`): a fit whose outcomes do not vary with size lands at a slope of
+  about 1e-16 of either sign, which is zero.
+* The bootstrap resamples units with `rng.randrange(n)`, n times per draw,
+  over the cohort's units sorted by slug, cohort by cohort in month order from
+  one generator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import math
+import platform
+import random
+import sys
+import tomllib
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from horizon import stats
+
+SCHEMA = "horizon-table/1"
+ROOT = Path(__file__).resolve().parent.parent
+BUCKETS = ["1", "2", "3", "4-5", "6-8", "9+"]
+ENDED_STATUSES = {"archived", "obsolete", "superseded"}
+DRAW_SELECTIONS = {"sampled", "surge"}
+FAILING_VERDICTS = {"refuted", "unverifiable"}
+REPORT_WALK = 4335  # the report's walk of 2026-12-07 (DEFINITIONS.md section 3)
+E2_WINDOW = ("2026-10-05", "2026-11-03")  # ship weeks 10-05 to 11-02 (plan Phase 3a, vetted 2026-12-10)
+E2_REFERENCE = 162
+DAY = timedelta(days=1)
+
+
+# --- reading -----------------------------------------------------------------------
+
+def ts(value):
+    """Parse an RFC 3339 stamp; None stays None (UNKNOWN, never a date)."""
+    if value is None:
+        return None
+    text = str(value).replace("Z", "+00:00")
+    if "." in text:
+        head, _, tail = text.partition(".")
+        frac = "".join(ch for ch in tail if ch.isdigit())
+        zone = tail[len(frac):]
+        text = f"{head}.{frac[:6].ljust(6, '0')}{zone}"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def iso(dt):
+    return None if dt is None else dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def bucket(size: int) -> str:
+    if size <= 3:
+        return str(size)
+    if size <= 5:
+        return "4-5"
+    if size <= 8:
+        return "6-8"
+    return "9+"
+
+
+class Snapshot:
+    """One snapshot directory: its manifest and the files it lists."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        raw = (path / "manifest.json").read_bytes()
+        self.manifest_sha256 = hashlib.sha256(raw).hexdigest()
+        self.manifest = json.loads(raw)
+        self.date = self.manifest["date"]
+        self.taken = ts(self.manifest["taken"]["ended"])
+        self._cache: dict[str, object] = {}
+        self.verify()
+
+    def verify(self) -> None:
+        """Refuse a file whose bytes are not the ones its manifest hashed."""
+        for name, entry in self.manifest.get("files", {}).items():
+            p = self._file(name)
+            if p is None or not entry.get("sha256"):
+                continue
+            raw = p.read_bytes()
+            data = gzip.decompress(raw) if p.suffix == ".gz" else raw
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise SystemExit(f"{self.date}/{p.name}: sha256 differs from its manifest entry")
+
+    def state(self, name: str) -> str:
+        entry = self.manifest.get("files", {}).get(name)
+        if entry is None:
+            return "absent"
+        return entry.get("state") or "UNKNOWN"
+
+    def readable(self, name: str) -> bool:
+        return self.state(name) in ("ok", "partial") and self._file(name) is not None
+
+    def _file(self, name: str) -> Path | None:
+        for suffix in (".jsonl.gz", ".json.gz", ".jsonl", ".json"):
+            p = self.path / f"{name}{suffix}"
+            if p.exists():
+                return p
+        return None
+
+    def rows(self, name: str) -> list:
+        if name not in self._cache:
+            p = self._file(name)
+            if p is None:
+                self._cache[name] = []
+            else:
+                data = gzip.decompress(p.read_bytes()) if p.suffix == ".gz" else p.read_bytes()
+                text = data.decode("utf-8")
+                if ".jsonl" in p.name:
+                    self._cache[name] = [json.loads(l) for l in text.splitlines() if l.strip()]
+                else:
+                    self._cache[name] = [json.loads(text)]
+        return self._cache[name]  # type: ignore[return-value]
+
+    def index(self, name: str) -> dict:
+        """Rows of a per-unit file keyed by work-unit id."""
+        key = f"idx:{name}"
+        if key not in self._cache:
+            self._cache[key] = {r.get("work_unit_id") or r.get("id"): r for r in self.rows(name)}
+        return self._cache[key]  # type: ignore[return-value]
+
+
+def chain(snapshots_dir: Path, date: str) -> list[Snapshot]:
+    """The snapshot and every earlier one its `prev` links name, oldest first.
+
+    A `prev` that names no sibling directory is a broken chain: the script
+    refuses rather than freeze membership from the wrong first snapshot.
+    """
+    current = snapshots_dir / date
+    snaps = [Snapshot(current)]
+    siblings = {}
+    for d in sorted(snapshots_dir.iterdir()):
+        if d.is_dir() and (d / "manifest.json").exists() and d != current:
+            s = Snapshot(d)
+            siblings[s.manifest_sha256] = s
+    while snaps[0].manifest.get("prev"):
+        prev = snaps[0].manifest["prev"]
+        if prev not in siblings:
+            raise SystemExit(f"broken chain: {snaps[0].date} names prev {prev}, found in no sibling")
+        snaps.insert(0, siblings.pop(prev))
+    return snaps
+
+
+# --- judging -----------------------------------------------------------------------
+
+def lands_of(citation_row) -> tuple[list[datetime], int]:
+    """Coord land times of a unit's cited PRs, and the count whose time is unreadable.
+
+    A land time is coord's stamp where `merged_at_state` makes it a reading
+    (Phase 1's amendment); any other state is counted, never read as no land.
+    """
+    times, unreadable = [], 0
+    for c in (citation_row or {}).get("citations", []) or []:
+        card = c.get("coord_pr") or {}
+        state = card.get("merged_at_state")
+        if state == "reading" and card.get("merged_at"):
+            times.append(ts(card["merged_at"]))
+        elif state != "reading" and not (card.get("pr_state") == "open"):
+            unreadable += 1
+    return sorted(times), unreadable
+
+
+def first_rows(snaps: list[Snapshot]) -> dict[str, tuple[Snapshot, dict]]:
+    """For each unit id, the first snapshot whose row carries an authored_at."""
+    first: dict[str, tuple[Snapshot, dict]] = {}
+    for s in snaps:
+        for row in s.rows("work-units"):
+            if row.get("authored_at") and row["id"] not in first:
+                first[row["id"]] = (s, row)
+    return first
+
+
+def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
+    """The first snapshot at or after authored_at + 28 days; the first stands in."""
+    due = authored + 28 * DAY
+    for s in snaps:
+        if s.taken >= due:
+            return s
+    return snaps[-1]
+
+
+def judged_at(snaps: list[Snapshot], uid: str, authored: datetime) -> Snapshot | None:
+    """The first snapshot at which the unit was mature (section 3, out reason 4)."""
+    for s in snaps:
+        if s.taken < authored + 42 * DAY:
+            continue
+        cit = s.index("citations").get(uid)
+        lands, _ = lands_of(cit)
+        if all(s.taken - t >= 14 * DAY for t in lands):
+            return s
+    return None
+
+
+def pi_for(unit_verdicts, all_draws, first_shipped, cutoff):
+    """The unit's chance of being drawn (section 6.2), or None when unreadable."""
+    rates = []
+    if first_shipped is not None:
+        end = first_shipped + 28 * DAY
+        rates += [bp for (t, bp, _sel) in all_draws if first_shipped <= t <= end and t <= cutoff]
+    rates += [v.get("effective_rate_bp") for v in unit_verdicts if ts(v["created_at"]) <= cutoff]
+    if not rates or any(r is None for r in rates):
+        return None, False
+    best = max(rates)
+    if best <= 0:
+        return None, False
+    surge = any(sel == "surge" and bp == best for (t, bp, sel) in all_draws
+                if first_shipped is not None and first_shipped <= t <= first_shipped + 28 * DAY
+                and t <= cutoff) \
+        or any(v.get("selection") == "surge" and v.get("effective_rate_bp") == best for v in unit_verdicts)
+    return best / 10000.0, surge
+
+
+def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
+    cur = snaps[-1]
+    T = cur.taken
+    units = {r["id"]: r for r in cur.rows("work-units")}
+    first = first_rows(snaps)
+    verdict_rows = cur.index("verdicts")
+
+    c_applied, c_reason = False, None
+    if not cur.readable("reverts"):
+        c_reason = f"reverts {cur.state('reverts')}: no revert_probe reader in the snapshot"
+    elif not cur.readable("red-main"):
+        c_reason = f"red-main {cur.state('red-main')}"
+    elif any("traced_lands" not in r for r in cur.rows("red-main")):
+        c_reason = "red-main episodes carry no land attribution (no traced_lands)"
+    else:
+        c_applied = True
+    reverted, red_traced = defaultdict(list), defaultdict(list)
+    if c_applied:
+        for r in cur.rows("reverts"):
+            reverted[f"{r['repo']}#{r['pr_number']}"].append(ts(r["probed_at"]))
+        for r in cur.rows("red-main"):
+            for land in r["traced_lands"]:
+                red_traced[land].append(ts(r["first_seen_at"]))
+
+    edges_readable = cur.readable("edges")
+    edges = defaultdict(list)
+    if edges_readable:
+        for r in cur.rows("edges"):
+            edges[r["work_unit_id"]].append(r)
+
+    all_draws = []
+    for row in cur.rows("verdicts"):
+        for v in row.get("verdicts") or []:
+            if v.get("selection") in DRAW_SELECTIONS:
+                all_draws.append((ts(v["created_at"]), v.get("effective_rate_bp"), v["selection"]))
+
+    out = {k: [] for k in ("no_size", "pr_predates_authored", "counted_under_successor", "pending", "unknown")}
+    judged = []
+    not_authored = 0
+    unknown_rows = []
+    drift = Counter()
+    for uid in sorted(units, key=lambda u: units[u]["slug"]):
+        row = units[uid]
+        if uid not in first:
+            not_authored += 1
+            continue
+        s0, frow = first[uid]
+        authored = ts(frow["authored_at"])
+        slug = row["slug"]
+        phases = (frow.get("metadata") or {}).get("phases")
+        size = len(phases) if isinstance(phases, list) else 0
+        if row.get("authored_at") != frow.get("authored_at"):
+            drift["authored_at_moved_or_filled"] += 1
+        now_phases = (row.get("metadata") or {}).get("phases")
+        if isinstance(now_phases, list) and len(now_phases) != size:
+            drift["size_changed_since_first_snapshot"] += 1
+        cit = cur.index("citations").get(uid)
+        declared = ((cit or {}).get("delivery") or {}).get("phases_declared")
+        if declared is not None and declared != size:
+            drift["size_differs_from_delivery_phases_declared"] += 1
+        if size == 0:
+            out["no_size"].append(slug)
+            continue
+        lands, unreadable_lands = lands_of(cit)
+        if lands and lands[0] < authored:
+            out["pr_predates_authored"].append({"slug": slug, "judged_by": "earliest coord land time"})
+            continue
+        jat = judged_at(snaps, uid, authored)
+        if jat is None:
+            out["pending"].append(slug)
+            continue
+        cohort = authored.strftime("%Y-%m")
+        missing = []
+        if cit is None or cit.get("state") != "ok":
+            missing.append("citations")
+        vrow = verdict_rows.get(uid)
+        if vrow is None or vrow.get("state") != "ok":
+            missing.append("verdicts")
+        sshot = status_snapshot(snaps, authored)
+        srow = sshot.index("work-units").get(uid)
+        if srow is None:
+            missing.append(f"status (unit absent from status snapshot {sshot.date})")
+        status = (srow or {}).get("status")
+        ended = status in ENDED_STATUSES
+        if ended and not edges_readable:
+            missing.append("successor (edges.jsonl not in the status snapshot)")
+        if "first_shipped_at" not in row or "last_shipped_retracted_at" not in row:
+            missing.append("unit record")
+        if missing:
+            out["unknown"].append(slug)
+            unknown_rows.append({"slug": slug, "cohort": cohort, "inputs": missing})
+            continue
+        first_shipped = ts(row.get("first_shipped_at"))
+        a = first_shipped is not None and first_shipped <= authored + 28 * DAY
+        b = row.get("last_shipped_retracted_at") is None
+        c = cmp_c = None
+        if c_applied:
+            c = cmp_c = True
+            for cc in (cit.get("citations") or []):
+                key = f"{cc.get('repo')}#{cc.get('pr_number')}"
+                card = cc.get("coord_pr") or {}
+                if card.get("merged_at_state") != "reading" or not card.get("merged_at"):
+                    continue
+                land = ts(card["merged_at"])
+                hits = reverted.get(key, []) + red_traced.get(key, [])
+                failed = any(land <= h <= land + 14 * DAY for h in hits)
+                if failed and land <= authored + 28 * DAY:
+                    cmp_c = False  # section 6.4: lands within 28 days, each with its own 14
+                if land > jat.taken and T - land < 14 * DAY:
+                    continue  # recorded after judging, not yet 14 days old: pending
+                if failed:
+                    c = False
+        status_fail = False
+        if ended:
+            succ = [e for e in edges.get(uid, []) if e.get("successor_work_unit_id")]
+            ok_succ = False
+            for e in succ:
+                srow2 = units.get(e["successor_work_unit_id"])
+                if not srow2 or not srow2.get("authored_at"):
+                    continue
+                s_auth = ts(srow2["authored_at"])
+                s_ship = ts(srow2.get("first_shipped_at"))
+                if s_auth.strftime("%Y-%m") == cohort and s_ship and s_ship <= s_auth + 28 * DAY:
+                    ok_succ = True
+            if ok_succ:
+                out["counted_under_successor"].append(slug)
+                continue
+            status_fail = True
+        verdicts = vrow.get("verdicts") or []
+        draws = [v for v in verdicts if v.get("selection") in DRAW_SELECTIONS and ts(v["created_at"]) <= T]
+        other = [v for v in verdicts if v.get("selection") not in DRAW_SELECTIONS]
+        pi, surge = (None, False)
+        if draws:
+            pi, surge = pi_for(draws, all_draws, first_shipped, T)
+        cmp_cut = authored + 42 * DAY
+        cmp_snap = next((x for x in snaps if x.taken >= cmp_cut), snaps[0] if cmp_cut < snaps[0].taken else None)
+        cmp_row = cmp_snap.index("work-units").get(uid) if cmp_snap else None
+        cmp_draws = [v for v in draws if ts(v["created_at"]) <= cmp_cut]
+        cmp_pi, cmp_surge = (None, False)
+        if cmp_draws:
+            cmp_pi, cmp_surge = pi_for(cmp_draws, all_draws, first_shipped, cmp_cut)
+        judged.append({
+            "slug": slug, "id": uid, "cohort": cohort, "size": size, "bucket": bucket(size),
+            "a": a, "b": b, "c": c, "status": status, "status_fail": status_fail,
+            "status_snapshot": sshot.date, "stand_in": sshot.taken < authored + 28 * DAY,
+            "sampled": bool(draws), "d_fail": any(v.get("verdict") in FAILING_VERDICTS for v in draws),
+            "pi": pi, "pi_surge": surge, "other_verdicts": len(other),
+            "repos": sorted((frow.get("metadata") or {}).get("repos") or []),
+            "authored_at": authored, "first_shipped_at": first_shipped,
+            "unreadable_lands": unreadable_lands, "lands": lands,
+            "survived": None if not draws else
+            min(draws, key=lambda v: (ts(v["created_at"]), v.get("id") or ""))["verdict"] not in FAILING_VERDICTS,
+            "draws": [(ts(v["created_at"]), v.get("verdict")) for v in draws],
+            "retracted_at": ts(row.get("last_shipped_retracted_at")),
+            "cmp": None if cmp_row is None else {
+                "b": cmp_row.get("last_shipped_retracted_at") is None, "c": cmp_c,
+                "sampled": bool(cmp_draws),
+                "d_fail": any(v.get("verdict") in FAILING_VERDICTS for v in cmp_draws),
+                "pi": cmp_pi, "pi_surge": cmp_surge},
+        })
+    return {
+        "T": T, "units_walked": len(units), "not_authored": not_authored, "out": out,
+        "judged": judged, "unknown_rows": unknown_rows, "c_applied": c_applied, "c_reason": c_reason,
+        "edges_readable": edges_readable, "drift": dict(sorted(drift.items())),
+    }
+
+
+# --- the table ---------------------------------------------------------------------
+
+def rnd(x):
+    if x is None or isinstance(x, (str, bool, int)):
+        return x
+    if isinstance(x, float):
+        if math.isinf(x):
+            return "inf" if x > 0 else "-inf"
+        return round(x, 6)
+    if isinstance(x, (list, tuple)):
+        return [rnd(v) for v in x]
+    if isinstance(x, dict):
+        return {k: rnd(v) for k, v in x.items()}
+    return x
+
+
+def base_success(u, c_applied):
+    return u["a"] and u["b"] and (u["c"] if c_applied else True) and not u["status_fail"]
+
+
+def cell(units, c_applied, apply_d, conf):
+    N = len(units)
+    A_units = [u for u in units if base_success(u, c_applied)]
+    A = len(A_units)
+    res = {"N": N, "A": A}
+    if N == 0:
+        return res
+    if not apply_d:
+        res.update(rate=A / N, interval=stats.wilson(A, N, conf), d="not applied")
+        return res
+    V = [u for u in A_units if u["sampled"]]
+    if not V:
+        res.update(rate=A / N, interval=stats.wilson(A, N, conf), d="not applied (no sampled unit)")
+        return res
+    w = [1.0 / u["pi"] for u in V]
+    sw, sw2 = sum(w), sum(x * x for x in w)
+    f = sum(wi for wi, u in zip(w, V) if u["d_fail"]) / sw
+    n_eff = sw * sw / sw2
+    half = 1 - (1 - conf) / 2
+    i1 = stats.wilson(A, N, half)
+    i2 = stats.wilson(n_eff * (1 - f), n_eff, half)
+    surge_share = sum(wi for wi, u in zip(w, V) if u["pi_surge"]) / sw
+    res.update(rate=(A / N) * (1 - f), interval=(i1[0] * i2[0], i1[1] * i2[1]), d="applied",
+               f=f, V=len(V), n_eff=n_eff, surge_weight_share=surge_share,
+               requested_first="UNKNOWN (no queue.jsonl in the snapshot)",
+               completion="UNKNOWN (no queue.jsonl in the snapshot)")
+    return res
+
+
+def horizon(units, cells_d, c_applied, thresholds, rng):
+    """H50/H80 for one cohort with a percentile bootstrap (section 7)."""
+    conf = thresholds["intervals"]["confidence"]
+    B = thresholds["intervals"]["bootstrap_resamples"]
+    qs = thresholds["level"]["horizon_quantiles"]
+    weighted = []
+    for u in units:
+        y = 1 if base_success(u, c_applied) else 0
+        w = 1.0
+        info = cells_d.get(u["bucket"])
+        if info and y == 1:
+            if u["sampled"]:
+                w = (1.0 / u["pi"]) * info["A"] / info["sum_w"]
+                y = 0 if u["d_fail"] else 1
+            else:
+                w = 0.0
+        weighted.append((math.log2(u["size"]), y, w))
+    max_size = max(u["size"] for u in units)
+
+    def read(rows):
+        fit = stats.firth_logistic(rows)
+        if fit is None:
+            return None
+        b0, b1 = fit
+        if b1 > -1e-9:
+            return {q: math.inf for q in qs}
+        # Clamp the exponent: a crossing past 2^1000 phases is "> max" and one
+        # below 2^-1000 is "< 1"; both read the same as the exact value would.
+        return {q: 2.0 ** min(1000.0, max(-1000.0, (stats.logit(q) - b0) / b1)) for q in qs}
+
+    def agg(sample):
+        acc = Counter()
+        for x, y, w in sample:
+            acc[(x, y, w)] += 1
+        return [(x, y, w * k) for (x, y, w), k in sorted(acc.items())]
+
+    point = read(agg(weighted))
+    draws = {q: [] for q in qs}
+    failed = 0
+    n = len(weighted)
+    for _ in range(B):
+        sample = [weighted[rng.randrange(n)] for _ in range(n)]
+        r = read(agg(sample))
+        if r is None:
+            failed += 1
+            continue
+        for q in qs:
+            draws[q].append(r[q])
+    out = {}
+    for q in qs:
+        label = f"H{round(q * 100)}"
+        entry = {"point": label_h(point[q] if point else None, max_size)}
+        if failed:
+            entry["interval"] = f"UNKNOWN ({failed} of {B} bootstrap fits failed)"
+        else:
+            vals = sorted(draws[q])
+            lo = vals[math.ceil(B * (1 - conf) / 2) - 1]
+            hi = vals[math.ceil(B * (1 + conf) / 2) - 1]
+            entry["interval"] = [label_h(lo, max_size), label_h(hi, max_size)]
+        out[label] = entry
+    return out
+
+
+def label_h(value, max_size):
+    if value is None:
+        return "UNKNOWN (fit failed)"
+    if math.isinf(value):
+        return "no crossing"
+    if value < 1:
+        return "< 1 phase"
+    if value > max_size:
+        return f"> {max_size} phases"
+    return round(value, 6)
+
+
+def month_end(cohort: str) -> datetime:
+    y, m = (int(x) for x in cohort.split("-"))
+    return datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=timezone.utc)
+
+
+def tvd(p: dict, q: dict) -> float | None:
+    np_, nq = sum(p.values()), sum(q.values())
+    if not np_ or not nq:
+        return None
+    return 0.5 * sum(abs(p.get(k, 0) / np_ - q.get(k, 0) / nq) for k in BUCKETS)
+
+
+def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
+    """Section 6.4's comparison reading, for every cohort mature for comparison.
+
+    A cohort is mature once the first snapshot at or after the end of its month
+    plus 42 days exists (section 5), that is once the reading snapshot was
+    taken at or after that time. Each consecutive pair of mature cohorts gets
+    its size-shift distance and is void above `level.size_shift_tvd_max`.
+    """
+    conf = thresholds["intervals"]["confidence"]
+    floor_share = thresholds["verification"]["coverage_floor_share"]
+    floor_n = thresholds["verification"]["coverage_floor_min_verdicts"]
+    mature = [c for c in sorted(by_cohort) if T >= month_end(c) + 42 * DAY]
+    readings = {}
+    for cohort in mature:
+        units, unknown = [], 0
+        for u in by_cohort[cohort]:
+            if u["cmp"] is None:
+                unknown += 1
+                continue
+            v = dict(u)
+            v.update(b=u["cmp"]["b"], c=u["cmp"]["c"], sampled=u["cmp"]["sampled"],
+                     d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"])
+            units.append(v)
+        meet_a = [u for u in units if u["a"]]
+        sampled_a = [u for u in meet_a if u["sampled"]]
+        cov = len(sampled_a) / len(meet_a) if meet_a else None
+        presence = cov is None or cov < floor_share or len(sampled_a) < floor_n
+        d_unknown = any(u["sampled"] and u["pi"] is None for u in units)
+        apply_d = not presence and not d_unknown
+        readings[cohort] = {
+            "units": len(units), "unknown_comparison_input": unknown,
+            "conditions": ["a", "b"] + (["c"] if c_applied else []) + (["d"] if apply_d else []) + ["status"],
+            "coverage": cov, "size_distribution": {bk: sum(1 for u in units if u["bucket"] == bk) for bk in BUCKETS},
+            "cells": {bk: cell([u for u in units if u["bucket"] == bk], c_applied, apply_d, conf)
+                      for bk in BUCKETS if any(u["bucket"] == bk for u in units)},
+        }
+    pairs = []
+    limit = thresholds["level"]["size_shift_tvd_max"]
+    for early, late in zip(mature, mature[1:]):
+        d = tvd(readings[early]["size_distribution"], readings[late]["size_distribution"])
+        common = [k for k in readings[early]["conditions"] if k in readings[late]["conditions"]]
+        pairs.append({"early": early, "late": late, "size_shift_tvd": d,
+                      "void": d is None or d > limit, "conditions_used": common})
+    return {"mature_cohorts": mature, "readings": readings, "pairs": pairs,
+            "note": None if mature else "no cohort mature for comparison"}
+
+
+def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None) -> dict:
+    snaps = chain(snapshots_dir, date)
+    cur = snaps[-1]
+    thresholds = tomllib.loads((ROOT / "THRESHOLDS.toml").read_text(encoding="utf-8"))
+    conf = thresholds["intervals"]["confidence"]
+    j = judge(snaps, thresholds)
+    c_applied = j["c_applied"]
+    by_cohort = defaultdict(list)
+    for u in j["judged"]:
+        by_cohort[u["cohort"]].append(u)
+
+    rng = random.Random(int(cur.manifest_sha256, 16))
+    cohorts = {}
+    floor_share = thresholds["verification"]["coverage_floor_share"]
+    floor_n = thresholds["verification"]["coverage_floor_min_verdicts"]
+    for cohort in sorted(by_cohort):
+        units = by_cohort[cohort]
+        meet_a = [u for u in units if u["a"]]
+        sampled_a = [u for u in meet_a if u["sampled"]]
+        coverage = len(sampled_a) / len(meet_a) if meet_a else None
+        presence_only = coverage is None or coverage < floor_share or len(sampled_a) < floor_n
+        d_unknown = any(u["sampled"] and u["pi"] is None for u in units)
+        apply_d = not presence_only and not d_unknown
+        cells, cells_d = {}, {}
+        for bk in BUCKETS:
+            cu = [u for u in units if u["bucket"] == bk]
+            if not cu:
+                continue
+            cells[bk] = cell(cu, c_applied, apply_d, conf)
+            if cells[bk].get("d") == "applied":
+                V = [u for u in cu if base_success(u, c_applied) and u["sampled"]]
+                cells_d[bk] = {"A": cells[bk]["A"], "sum_w": sum(1 / u["pi"] for u in V)}
+        cohorts[cohort] = {
+            "units": len(units),
+            "label": "presence only" if presence_only else ("(d) UNKNOWN" if d_unknown else "verified"),
+            "coverage": {"share": coverage, "sampled_units_meeting_a": len(sampled_a),
+                         "units_meeting_a": len(meet_a)},
+            "size_distribution": {bk: sum(1 for u in units if u["bucket"] == bk) for bk in BUCKETS},
+            "cells": cells,
+            "status_stand_in_units": sum(1 for u in units if u["stand_in"]),
+            "requested_or_recheck_verdicts_beside": sum(u["other_verdicts"] for u in units),
+            "horizon": horizon(units, cells_d, c_applied, thresholds, rng),
+        }
+
+    comparison = comparison_readings(by_cohort, j["T"], c_applied, thresholds)
+    applied = ["a", "b"] + (["c"] if c_applied else []) + ["status"]
+    out = j["out"]
+    in_pop = len(j["judged"]) + sum(len(v) for v in out.values())
+
+    by_repo = defaultdict(lambda: defaultdict(list))
+    for u in j["judged"]:
+        for r in (u["repos"] or ["none"]):
+            by_repo[r][u["cohort"]].append(u)
+    strata_repo = {r: {c: cell(us, c_applied, False, conf) for c, us in sorted(cs.items())}
+                   for r, cs in sorted(by_repo.items())}
+    multi = sum(1 for u in j["judged"] if len(u["repos"]) > 1)
+    first_date = snaps[0].taken
+    intake = {}
+    for u in j["judged"]:
+        cls = "unclassified" if u["authored_at"] < first_date else ("no repository" if not u["repos"] else "unclassified")
+        intake.setdefault(cls, defaultdict(list))[u["cohort"]].append(u)
+    strata_intake = {k: {c: cell(us, c_applied, False, conf) for c, us in sorted(cs.items())}
+                     for k, cs in sorted(intake.items())}
+
+    # E2 (THRESHOLDS [validation]): success under (a) to (c) against survival.
+    lo, hi = (ts(E2_WINDOW[0] + "T00:00:00Z"), ts(E2_WINDOW[1] + "T00:00:00Z"))
+    e2_units = [u for u in j["judged"] if u["survived"] is not None and u["first_shipped_at"]
+                and lo <= u["first_shipped_at"] < hi]
+    tab = Counter()
+    for u in e2_units:
+        s = u["a"] and u["b"] and (u["c"] if c_applied else True)
+        tab[(s, u["survived"])] += 1
+    a_, b_, c_, d_ = tab[(True, True)], tab[(True, False)], tab[(False, True)], tab[(False, False)]
+    p = stats.fisher_exact_greater(a_, b_, c_, d_) if e2_units else None
+    alpha = thresholds["validation"]["success_survival_alpha"]
+    e2 = {
+        "window_first_shipped": list(E2_WINDOW), "reference_count": E2_REFERENCE,
+        "units_found": len(e2_units),
+        "note": None if len(e2_units) == E2_REFERENCE else
+        "the judged units with a lane draw in the window differ in number from the report's 162 "
+        "(units out of the population, pending or UNKNOWN are not judged)",
+        "conditions": ["a", "b"] + (["c"] if c_applied else []),
+        "table": {"success_survived": a_, "success_not": b_, "failure_survived": c_, "failure_not": d_},
+        "fisher_one_sided_p": p,
+        "flag": "UNKNOWN (no unit)" if p is None else ("validated" if p <= alpha else "presence only"),
+    }
+
+    # Guards (section 7), pooled over the judged units: the snapshot's guard
+    # sources are not split by cohort, so each is labelled as pooled.
+    land_times = sorted(t for u in j["judged"] for t in u["lands"])
+    red_guard = f"UNKNOWN (red-main {cur.state('red-main')})"
+    if cur.readable("red-main") and land_times:
+        lo_t, hi_t = land_times[0], land_times[-1]
+        eps = [r for r in cur.rows("red-main") if r.get("first_seen_at") and lo_t <= ts(r["first_seen_at"]) <= hi_t]
+        attributed = sum(1 for r in eps if r.get("traced_lands"))
+        red_guard = {"pooled": True, "window": [iso(lo_t), iso(hi_t)], "episodes": len(eps),
+                     "lands": len(land_times), "per_100_lands": 100.0 * len(eps) / len(land_times),
+                     "ambiguous_attribution_share": (1 - attributed / len(eps)) if eps else None}
+    slot_guard = f"UNKNOWN (slot-hours {cur.state('slot-hours')})"
+    successes = sum(1 for u in j["judged"] if base_success(u, c_applied))
+    if cur.readable("slot-hours") and successes:
+        doc = cur.rows("slot-hours")[0]
+        total = sum(g.get("slot_hours") or 0.0 for g in doc.get("groups", []))
+        slot_guard = {"pooled": True, "as_of": doc.get("as_of"), "slot_hours_total": total,
+                      "successful_units": successes, "per_successful_unit": total / successes,
+                      "note": "the file's total over every work type and its own window, not per cohort"}
+    guards = {
+        "revert_probe_per_100_lands": f"UNKNOWN (reverts {cur.state('reverts')})",
+        "red_main_episodes": red_guard,
+        "candidate_ci_minutes_per_land": "UNKNOWN (no door in the snapshot)",
+        "slot_hours_per_successful_unit": slot_guard,
+        "tokens_per_land": "UNKNOWN (no door serves them)",
+        "changed_lines_per_land": "UNKNOWN (the snapshot carries no additions or deletions per land)",
+    }
+    pins = pins or {"state": "pin UNKNOWN", "reasons": ["pin check not run"]}
+    snap_tenant = (cur.manifest.get("credential") or {}).get("tenant_id")
+    population_tenant = {
+        "snapshot_tenant": snap_tenant, "owner_tenant": pins.get("owner_tenant"),
+        "state": "proven" if snap_tenant and snap_tenant == pins.get("owner_tenant") else "UNKNOWN",
+    }
+    if population_tenant["state"] != "proven":
+        withheld = ("UNKNOWN: the snapshot's tenant is not the tenant pins.json proves owns "
+                    "qontinui/qontinui-dev-notes (DEFINITIONS.md section 3)")
+        cohorts, comparison = {"withheld": withheld}, {"withheld": withheld}
+    return {
+        "schema": SCHEMA,
+        "provenance": {
+            "script_commit": script_commit,
+            "python": platform.python_version(),
+            "snapshot": cur.date, "manifest_sha256": cur.manifest_sha256,
+            "chain": [{"date": s.date, "manifest_sha256": s.manifest_sha256} for s in snaps],
+            "snapshot_state": cur.manifest.get("state"),
+            "thresholds_sha256": hashlib.sha256((ROOT / "THRESHOLDS.toml").read_bytes()).hexdigest(),
+            "definitions_sha256": hashlib.sha256((ROOT / "DEFINITIONS.md").read_bytes()).hexdigest(),
+            "pins": pins,
+        },
+        "reading_time": iso(j["T"]),
+        "title": "task horizon, touch UNKNOWN",
+        "headline_conditions": applied,
+        "conditions": {
+            "a": "applied", "b": "applied",
+            "c": "applied" if c_applied else f"not applied: {j['c_reason']}",
+            "d": "per cohort (see each cohort's label)",
+            "successor": "read from edges.jsonl" if j["edges_readable"]
+            else "UNKNOWN: edges.jsonl not in the snapshot, so every ended unit's outcome is UNKNOWN",
+        },
+        "inputs": {name: cur.state(name) for name in sorted(cur.manifest.get("files", {}))},
+        "reconciliation": {
+            "units_walked": j["units_walked"], "report_walk_2026_12_07": REPORT_WALK,
+            "without_authored_at": j["not_authored"], "in_population": in_pop,
+            "judged": len(j["judged"]),
+            "out": {k: len(v) for k, v in out.items()},
+            "difference_from_report_walk": j["units_walked"] - REPORT_WALK,
+        },
+        "population_tenant": population_tenant,
+        "cohorts": cohorts,
+        "comparison": comparison,
+        "drift": j["drift"],
+        "failures_with_no_recorded_successor": sum(1 for u in j["judged"] if u["status_fail"]),
+        "strata": {"by_repository": strata_repo, "multi_repository_units": multi,
+                   "by_intake_class": strata_intake},
+        "h_build": "UNKNOWN (the snapshot's h-build source reads UNKNOWN)",
+        "operator_touch": "UNKNOWN until plan Phase 8",
+        "guards": guards,
+        "validation": {"e2_success_vs_survival": e2},
+        "out_lists": {k: v for k, v in out.items()},
+        "unknown_units": j["unknown_rows"],
+    }
+
+
+def render_md(t: dict) -> str:
+    p = t["provenance"]
+    lines = [
+        f"# Factory horizon table — snapshot {p['snapshot']}",
+        "",
+        f"**{t['title']}.** script `{p['script_commit']}`, manifest `{p['manifest_sha256']}`, "
+        f"pins: {p['pins']['state']}. Reading time {t['reading_time']}.",
+        "",
+        f"Conditions applied in the headline: {', '.join(t['headline_conditions'])}. "
+        f"(c): {t['conditions']['c']}. Successor: {t['conditions']['successor']}.",
+        "",
+        "## Reconciliation",
+        "",
+    ]
+    r = t["reconciliation"]
+    lines += [f"- units walked: {r['units_walked']} (report walk 2026-12-07: {r['report_walk_2026_12_07']}; "
+              f"difference {r['difference_from_report_walk']})",
+              f"- without authored_at: {r['without_authored_at']}",
+              f"- in population: {r['in_population']}, judged: {r['judged']}"]
+    lines += [f"- out, {k}: {v}" for k, v in r["out"].items()]
+    pt = t["population_tenant"]
+    lines += ["", f"Population tenant: {pt['state']} (snapshot {pt['snapshot_tenant']}, owner {pt['owner_tenant']}).",
+              f"Drift (published, not applied): {t['drift']}.",
+              f"Failures with no recorded successor: {t['failures_with_no_recorded_successor']}."]
+    if "withheld" in t["cohorts"]:
+        lines += ["", f"**Headline withheld.** {t['cohorts']['withheld']}"]
+        return "\n".join(lines) + "\n"
+    lines += ["", "## Headline: success rate per size bucket per cohort", "",
+              "| cohort | label | coverage | " + " | ".join(BUCKETS) + " | H50 | H80 |",
+              "|---|---|---|" + "---|" * len(BUCKETS) + "---|---|"]
+    for cohort, c in t["cohorts"].items():
+        cov = c["coverage"]["share"]
+        cols = []
+        for bk in BUCKETS:
+            cl = c["cells"].get(bk)
+            if not cl:
+                cols.append("–")
+            elif cl["N"] == 0:
+                cols.append("0")
+            else:
+                lo, hi = cl["interval"]
+                cols.append(f"{cl['rate']:.2f} [{lo:.2f}, {hi:.2f}] n={cl['N']}")
+        h = c["horizon"]
+        lines.append(f"| {cohort} | {c['label']} | {'UNKNOWN' if cov is None else f'{cov:.3f}'} | "
+                     + " | ".join(cols) + f" | {fmt_h(h['H50'])} | {fmt_h(h['H80'])} |")
+    cmpr = t["comparison"]
+    lines += ["", "## Comparison reading (section 6.4)", "",
+              f"Mature for comparison: {', '.join(cmpr['mature_cohorts']) or 'none'}."]
+    for pair in cmpr["pairs"]:
+        lines.append(f"- {pair['early']} vs {pair['late']}: size-shift TVD {pair['size_shift_tvd']}, "
+                     f"{'void' if pair['void'] else 'comparable'} on {', '.join(pair['conditions_used'])}")
+    e2 = t["validation"]["e2_success_vs_survival"]
+    lines += ["", "## Validation (report section 6.1 E2)", "",
+              f"- units with a lane draw, first shipped in {e2['window_first_shipped'][0]} to "
+              f"{e2['window_first_shipped'][1]}: {e2['units_found']} (reference {e2['reference_count']})",
+              f"- table: {e2['table']}", f"- one-sided Fisher p: {e2['fisher_one_sided_p']}",
+              f"- flag: {e2['flag']}"]
+    lines += ["", "## Beside the headline", "", f"- H-build: {t['h_build']}",
+              f"- operator touch: {t['operator_touch']}"]
+    lines += [f"- {k}: {v}" for k, v in t["guards"].items()]
+    lines += ["", f"## Units whose outcome is UNKNOWN ({len(t['unknown_units'])})", "",
+              "Each is listed in `table.json` `unknown_units` with the inputs that could not be read."]
+    counts = Counter(i for u in t["unknown_units"] for i in u["inputs"])
+    lines += [f"- {k}: {v}" for k, v in sorted(counts.items())]
+    return "\n".join(lines) + "\n"
+
+
+def fmt_h(h):
+    pt, iv = h["point"], h["interval"]
+    if isinstance(iv, list):
+        return f"{pt} [{iv[0]}, {iv[1]}]"
+    return f"{pt} ({iv})"
+
+
+def dumps(table: dict) -> str:
+    return json.dumps(rnd(table), sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("snapshots_dir", type=Path, help="qontinui-dev-notes ledgers/horizon/snapshots")
+    ap.add_argument("date", help="the reading snapshot's directory name, YYYY-MM-DD")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--script-commit", required=True,
+                    help="this repository's commit (40 hex); the weekly runner passes git rev-parse HEAD")
+    ap.add_argument("--pins", type=Path, help="pins/ratified.py --json output")
+    args = ap.parse_args(argv)
+    pins = json.loads(args.pins.read_text(encoding="utf-8")) if args.pins else None
+    table = build(args.snapshots_dir, args.date, args.script_commit, pins)
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "table.json").write_text(dumps(table), encoding="utf-8")
+    (args.out / "table.md").write_text(render_md(rnd(table)), encoding="utf-8")
+    print(f"wrote {args.out / 'table.json'} and {args.out / 'table.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

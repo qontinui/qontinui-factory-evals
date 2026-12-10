@@ -23,9 +23,13 @@ registrations or the results.
 | `tests/` | Checks that the three files are consistent and that the ratified body is embedded byte for byte. For the seal: verifies the recorded NIST pulse in full (certificate id, RSA signature, output value), and recomputes the drand chain hash, the round arithmetic and both example seeds. The drand round's BLS signature is checked by the seal client a later phase adds, not here. |
 | `ci/poetry-requirements.txt` | The versions and file hashes CI installs Poetry with. |
 | `design/power_sim.py` | The simulation behind the replay's design numbers in `THRESHOLDS.toml`. It reads no factory data, and it needs numpy, which the tests do not install. |
+| `horizon/census.py` | Runs before the table: units in and out by reason, cohort by size-bucket counts, coverage, and which conditions each cohort can apply. Exits 1 when there is nothing to compute. |
+| `horizon/compute.py` | The level: success per size bucket per monthly cohort (DEFINITIONS.md sections 3 to 7), H50 and H80, the comparison reading, the strata, the guards and the E2 validation, from a snapshot chain under qontinui-dev-notes `ledgers/horizon/snapshots/`. Standard library only, no clock and no network, so a re-run at the same commit on the same snapshot and `pins.json` reproduces `table.json` byte for byte. |
+| `pins/ratified.py` | The pin check: the drift since the ratified versions and one of the four pin states of DEFINITIONS.md section 2, written to `pins.json`, the only way the pin state enters a table. |
+| `horizon/publish.py` | Posts a month's page to the plan library as `investigation_report` `factory-horizon-<YYYY-MM>` and reads it back by digest. |
 
-Scripts that compute the level, run the replay and implement the seal are
-added by later phases of the plan. Results are written to qontinui-dev-notes
+The weekly runner, the replay and the seal client are added by later phases
+of the plan. Results are written to qontinui-dev-notes
 under `ledgers/horizon/`, never to this repository.
 
 ## What the replay can and cannot show

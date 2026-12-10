@@ -65,7 +65,7 @@ jobs:
         # weekly run itself uses the real reader (weekly/run.py --ccfg).
         # MIN_TESTS is every test the suite holds: none is skipped here.
         env:
-          MIN_TESTS: "220"
+          MIN_TESTS: "222"
           SNAPTEST_PINNED_READ: ${{ github.workspace }}/ci/pinned-read.sh
         run: |
           "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml

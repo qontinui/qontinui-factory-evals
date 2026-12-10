@@ -45,7 +45,6 @@ import json
 import math
 import platform
 import random
-import sys
 import tomllib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -194,7 +193,7 @@ def lands_of(citation_row) -> tuple[list[datetime], int]:
         state = card.get("merged_at_state")
         if state == "reading" and card.get("merged_at"):
             times.append(ts(card["merged_at"]))
-        elif state != "reading" and not (card.get("pr_state") == "open"):
+        elif state != "reading" and card.get("pr_state") != "open":
             unreadable += 1
     return sorted(times), unreadable
 
@@ -290,14 +289,36 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
     not_authored = 0
     unknown_rows = []
     drift = Counter()
+    e2 = []
+    e2_lo, e2_hi = ts(E2_WINDOW[0] + "T00:00:00Z"), ts(E2_WINDOW[1] + "T00:00:00Z")
     for uid in sorted(units, key=lambda u: units[u]["slug"]):
         row = units[uid]
         if uid not in first:
             not_authored += 1
             continue
-        s0, frow = first[uid]
+        _first_snapshot, frow = first[uid]
         authored = ts(frow["authored_at"])
         slug = row["slug"]
+        # E2 (plan Phase 3a): every authored unit first shipped in the window,
+        # scored by its earliest lane draw, whether or not it is judged.
+        fs = ts(row.get("first_shipped_at"))
+        vr = verdict_rows.get(uid) or {}
+        e2_draws = [v for v in vr.get("verdicts") or [] if v.get("selection") in DRAW_SELECTIONS]
+        if fs and e2_lo <= fs < e2_hi and e2_draws and vr.get("state") == "ok":
+            earliest = min(e2_draws, key=lambda v: (ts(v["created_at"]), v.get("id") or ""))
+            e2_c = True
+            if c_applied:
+                for cc in (cur.index("citations").get(uid) or {}).get("citations") or []:
+                    card = cc.get("coord_pr") or {}
+                    if card.get("merged_at_state") == "reading" and card.get("merged_at"):
+                        land = ts(card["merged_at"])
+                        key = f"{cc.get('repo')}#{cc.get('pr_number')}"
+                        if any(land <= h <= land + 14 * DAY for h in reverted.get(key, []) + red_traced.get(key, [])):
+                            e2_c = False
+            e2.append({"slug": slug,
+                       "success": fs <= authored + 28 * DAY and row.get("last_shipped_retracted_at") is None
+                       and (e2_c if c_applied else True),
+                       "survived": earliest.get("verdict") not in FAILING_VERDICTS})
         phases = (frow.get("metadata") or {}).get("phases")
         size = len(phases) if isinstance(phases, list) else 0
         if row.get("authored_at") != frow.get("authored_at"):
@@ -412,7 +433,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
     return {
         "T": T, "units_walked": len(units), "not_authored": not_authored, "out": out,
         "judged": judged, "unknown_rows": unknown_rows, "c_applied": c_applied, "c_reason": c_reason,
-        "edges_readable": edges_readable, "drift": dict(sorted(drift.items())),
+        "edges_readable": edges_readable, "drift": dict(sorted(drift.items())), "e2": e2,
     }
 
 
@@ -664,13 +685,8 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
                      for k, cs in sorted(intake.items())}
 
     # E2 (THRESHOLDS [validation]): success under (a) to (c) against survival.
-    lo, hi = (ts(E2_WINDOW[0] + "T00:00:00Z"), ts(E2_WINDOW[1] + "T00:00:00Z"))
-    e2_units = [u for u in j["judged"] if u["survived"] is not None and u["first_shipped_at"]
-                and lo <= u["first_shipped_at"] < hi]
-    tab = Counter()
-    for u in e2_units:
-        s = u["a"] and u["b"] and (u["c"] if c_applied else True)
-        tab[(s, u["survived"])] += 1
+    e2_units = j["e2"]
+    tab = Counter((u["success"], u["survived"]) for u in e2_units)
     a_, b_, c_, d_ = tab[(True, True)], tab[(True, False)], tab[(False, True)], tab[(False, False)]
     p = stats.fisher_exact_greater(a_, b_, c_, d_) if e2_units else None
     alpha = thresholds["validation"]["success_survival_alpha"]
@@ -678,8 +694,8 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
         "window_first_shipped": list(E2_WINDOW), "reference_count": E2_REFERENCE,
         "units_found": len(e2_units),
         "note": None if len(e2_units) == E2_REFERENCE else
-        "the judged units with a lane draw in the window differ in number from the report's 162 "
-        "(units out of the population, pending or UNKNOWN are not judged)",
+        "the report's 162 is its section 3.2 90-day count (142 survived, 20 refuted), a different "
+        "population from the units with an authored_at first shipped in the window",
         "conditions": ["a", "b"] + (["c"] if c_applied else []),
         "table": {"success_survived": a_, "success_not": b_, "failure_survived": c_, "failure_not": d_},
         "fisher_one_sided_p": p,

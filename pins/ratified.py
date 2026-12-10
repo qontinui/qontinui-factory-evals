@@ -40,6 +40,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 FIRST_QUESTION = "5610f541-18ab-40a0-ba00-da40c30ea939"
@@ -91,7 +92,7 @@ def door_proves_human(answered_by) -> bool | None:
     if answered_by is None:
         return None
     text = str(answered_by).lower()
-    return text.startswith("sso:") or text.startswith("user:")
+    return text.startswith(("sso:", "user:"))
 
 
 def decide(reads: dict) -> dict:
@@ -165,7 +166,7 @@ def call(coord_revive: str, tenant: str, tool: str, args: dict):
     env = dict(os.environ, QONTINUI_TENANT_ID=tenant)
     try:
         p = subprocess.run(["bash", coord_revive, "call", tool, json.dumps(args)], env=env,
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, timeout=120, check=False)
     except subprocess.TimeoutExpired:
         return None
     if p.returncode != 0:
@@ -181,8 +182,14 @@ def call(coord_revive: str, tenant: str, tool: str, args: dict):
 
 def owner_tenant(ctc_lib: str, repo: str) -> str | None:
     """ctc_owner_tenant, sourced and called directly in bash; CTC_STATE must read proven."""
-    script = f'. "$1" || exit 3; ctc_owner_tenant "$2" >/dev/null 2>&1; printf "%s %s\\n" "${{CTC_STATE:-}}" "${{CTC_TENANT:-}}"'
-    p = subprocess.run(["bash", "-c", script, "pins", ctc_lib, repo], capture_output=True, text=True, timeout=300)
+    script = '. "$1" || exit 3; ctc_owner_tenant "$2" >/dev/null 2>&1; printf "%s %s\\n" "${CTC_STATE:-}" "${CTC_TENANT:-}"'
+    # The function leaves a bearer at $CTC_TMP/bearer.hdr on `proven`. This
+    # check needs only the verdict, so it runs in a private directory that is
+    # removed, bearer and all, as soon as the verdict is read.
+    with tempfile.TemporaryDirectory(prefix="pins-ctc-") as tmp:
+        env = dict(os.environ, CTC_TMP=tmp)
+        p = subprocess.run(["bash", "-c", script, "pins", ctc_lib, repo], env=env,
+                           capture_output=True, text=True, timeout=300, check=False)
     parts = p.stdout.strip().split()
     if len(parts) == 2 and parts[0] == "proven":
         return parts[1]

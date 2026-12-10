@@ -294,3 +294,16 @@ def test_cli_writes_both_files(tmp_path):
                          "--script-commit", "f" * 40, "--pins", str(pins)]) == 0
     assert (tmp_path / "out" / "table.json").exists() and (tmp_path / "out" / "table.md").exists()
     assert census_main([str(snaps), "2026-12-20"]) == 0
+
+
+def test_e2_scores_every_authored_unit_shipped_in_the_window(tmp_path):
+    # Unit 70 is too young to be judged, but E2 still scores it by its earliest draw.
+    us = base_units() + [unit(70, "2026-11-01T00:00:00Z", shipped="2026-11-02T00:00:00Z"),
+                         unit(71, "2026-10-01T00:00:00Z", shipped="2026-11-03T00:00:00Z")]
+    verds = [verdict_row(u) for u in us]
+    verds[-2] = verdict_row(us[-2], [("2026-11-20T00:00:00Z", "sampled", "refuted", 5000),
+                                     ("2026-11-01T00:00:00Z", "surge", "survived", 10000)])
+    verds[-1] = verdict_row(us[-1], [("2026-11-20T00:00:00Z", "sampled", "survived", 5000)])
+    e2 = build(tmp_path, us, verds=verds)["validation"]["e2_success_vs_survival"]
+    assert e2["units_found"] == 1  # unit 71 shipped on the window's open end, so it is out
+    assert e2["table"]["success_survived"] == 1

@@ -8,6 +8,7 @@ the same Python, which is what lets `table.json` reproduce byte for byte
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from statistics import NormalDist
 
 
@@ -33,27 +34,19 @@ def wilson(successes: float, n: float, level: float) -> tuple[float, float] | No
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
-def _log_comb(n: int, k: int) -> float:
-    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
-
-
 def fisher_exact_greater(a: int, b: int, c: int, d: int) -> float:
     """One-sided Fisher exact p-value for a positive association.
 
     Table [[a, b], [c, d]] with rows (success, failure) and columns
     (survived, not survived). The alternative is that success and survival go
     together: the probability, under the hypergeometric null with the margins
-    fixed, of an `a` at least as large as the one observed.
+    fixed, of an `a` at least as large as the one observed. Summed in exact
+    integers, so the value does not depend on the platform's libm.
     """
     row1, col1, n = a + b, a + c, a + b + c + d
     lo, hi = max(0, row1 + col1 - n), min(row1, col1)
-    denom = _log_comb(n, col1)
-    total = 0.0
-    for x in range(a, hi + 1):
-        if x < lo:
-            continue
-        total += math.exp(_log_comb(row1, x) + _log_comb(n - row1, col1 - x) - denom)
-    return min(1.0, total)
+    num = sum(math.comb(row1, x) * math.comb(n - row1, col1 - x) for x in range(max(a, lo), hi + 1))
+    return float(Fraction(num, math.comb(n, col1)))
 
 
 # --- Firth's bias-reduced logistic regression, one covariate --------------------
@@ -101,13 +94,14 @@ def firth_logistic(rows: list[tuple[float, int, float]], max_iter: int = 200,
     how a fractional weight (DEFINITIONS.md section 7) enters. The Firth score
     is U = sum m (y - p) x + sum m h (1/2 - p) x, with
     h = p (1 - p) x' I^-1 x the leverage of one replicate and
-    I = sum m p (1 - p) x x'. Newton steps are halved until the penalised
-    likelihood rises. Returns (b0, b1), or None when the fit cannot be made
+    I = sum m p (1 - p) x x'. Scoring steps are halved until the penalised
+    likelihood strictly rises. Returns (b0, b1), or None when the fit cannot be made
     (fewer than two distinct x, or no convergence): None is UNKNOWN.
     """
     rows = [(float(x), int(y), float(m)) for x, y, m in rows if m > 0]
     if len({x for x, _, _ in rows}) < 2:
         return None
+    total = sum(m for _, _, m in rows)
     beta = [0.0, 0.0]
     state = _penalised(rows, beta)
     if state is None:
@@ -130,21 +124,36 @@ def firth_logistic(rows: list[tuple[float, int, float]], max_iter: int = 200,
         for _ in range(60):
             cand = [beta[0] + scale * step[0], beta[1] + scale * step[1]]
             new = _penalised(rows, cand)
-            if new is not None and new[0] >= pl - 1e-12:
+            if new is not None and new[0] > pl:
                 break
             scale /= 2
         else:
-            return None
+            # No step raises the penalised likelihood: beta is the optimum to
+            # machine precision if the score there is at round-off level.
+            return (beta[0], beta[1]) if _score_norm(rows, beta, info) < 1e-6 * total else None
         delta = max(abs(cand[0] - beta[0]), abs(cand[1] - beta[1]))
-        gain = new[0] - pl
         beta = cand
         pl, info = new
         # Scoring steps with the expected information can settle into a
-        # two-point cycle a few 1e-8 wide at the optimum, so stop on either a
-        # step or a penalised-likelihood change below tolerance.
-        if delta < tol or (delta < 1e-6 and abs(gain) < 1e-13):
+        # two-point cycle around the optimum, so the stop rule also reads the
+        # Firth score itself: a score at round-off level is the optimum.
+        if delta < tol or _score_norm(rows, beta, info) < 1e-9 * total:
             return (beta[0], beta[1])
     return None
+
+
+def _score_norm(rows, beta, info) -> float:
+    inv = _inv2(info)
+    if inv is None:
+        return math.inf
+    u0 = u1 = 0.0
+    for x, y, m in rows:
+        p = _sigmoid(beta[0] + beta[1] * x)
+        h = p * (1 - p) * (inv[0][0] + 2 * inv[0][1] * x + inv[1][1] * x * x)
+        r = m * (y - p) + m * h * (0.5 - p)
+        u0 += r
+        u1 += r * x
+    return max(abs(u0), abs(u1))
 
 
 def logit(p: float) -> float:

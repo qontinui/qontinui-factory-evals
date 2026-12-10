@@ -46,6 +46,7 @@ import math
 import platform
 import random
 import tomllib
+from fractions import Fraction
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,6 +60,7 @@ ENDED_STATUSES = {"archived", "obsolete", "superseded"}
 DRAW_SELECTIONS = {"sampled", "surge"}
 FAILING_VERDICTS = {"refuted", "unverifiable"}
 REPORT_WALK = 4335  # the report's walk of 2026-12-07 (DEFINITIONS.md section 3)
+SLOPE_ZERO = 1e-12
 E2_WINDOW = ("2026-10-05", "2026-11-03")  # ship weeks 10-05 to 11-02 (plan Phase 3a, vetted 2026-12-10)
 E2_REFERENCE = 162
 DAY = timedelta(days=1)
@@ -99,7 +101,7 @@ def bucket(size: int) -> str:
 class Snapshot:
     """One snapshot directory: its manifest and the files it lists."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, verify: bool = True):
         self.path = path
         raw = (path / "manifest.json").read_bytes()
         self.manifest_sha256 = hashlib.sha256(raw).hexdigest()
@@ -107,13 +109,22 @@ class Snapshot:
         self.date = self.manifest["date"]
         self.taken = ts(self.manifest["taken"]["ended"])
         self._cache: dict[str, object] = {}
-        self.verify()
+        if verify:
+            self.verify()
 
     def verify(self) -> None:
-        """Refuse a file whose bytes are not the ones its manifest hashed."""
+        """Refuse a file whose bytes are not the ones its manifest hashed.
+
+        A file the manifest lists as readable must carry a sha256; one with
+        none is refused, never read unchecked.
+        """
         for name, entry in self.manifest.get("files", {}).items():
             p = self._file(name)
-            if p is None or not entry.get("sha256"):
+            if p is None:
+                continue
+            if not entry.get("sha256"):
+                if self.readable(name):
+                    raise SystemExit(f"{self.date}/{p.name}: listed as readable with no sha256")
                 continue
             raw = p.read_bytes()
             data = gzip.decompress(raw) if p.suffix == ".gz" else raw
@@ -137,8 +148,9 @@ class Snapshot:
         return None
 
     def rows(self, name: str) -> list:
+        """Rows of a file the manifest lists as readable; a caller checks `readable` first."""
         if name not in self._cache:
-            p = self._file(name)
+            p = self._file(name) if self.readable(name) else None
             if p is None:
                 self._cache[name] = []
             else:
@@ -169,13 +181,15 @@ def chain(snapshots_dir: Path, date: str) -> list[Snapshot]:
     siblings = {}
     for d in sorted(snapshots_dir.iterdir()):
         if d.is_dir() and (d / "manifest.json").exists() and d != current:
-            s = Snapshot(d)
+            s = Snapshot(d, verify=False)  # only chain members are verified
             siblings[s.manifest_sha256] = s
     while snaps[0].manifest.get("prev"):
         prev = snaps[0].manifest["prev"]
         if prev not in siblings:
             raise SystemExit(f"broken chain: {snaps[0].date} names prev {prev}, found in no sibling")
-        snaps.insert(0, siblings.pop(prev))
+        member = siblings.pop(prev)
+        member.verify()
+        snaps.insert(0, member)
     return snaps
 
 
@@ -217,12 +231,31 @@ def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
     return snaps[-1]
 
 
+def edges_of(s: Snapshot) -> dict | None:
+    """`supersedes` edges a snapshot recorded, by unit id; None when it recorded none."""
+    if not s.readable("edges"):
+        return None
+    key = "edges:by_unit"
+    if key not in s._cache:
+        by_unit = defaultdict(list)
+        for r in s.rows("edges"):
+            by_unit[r["work_unit_id"]].append(r)
+        s._cache[key] = by_unit
+    return s._cache[key]  # type: ignore[return-value]
+
+
 def judged_at(snaps: list[Snapshot], uid: str, authored: datetime) -> Snapshot | None:
-    """The first snapshot at which the unit was mature (section 3, out reason 4)."""
+    """The first snapshot at which the unit was mature (section 3, out reason 4).
+
+    Lands are the (c) door's input. Where a snapshot's citations cannot be
+    read, or a land time is unreadable, the 14-day part of maturity cannot be
+    read either; it exists for (c), which is then not applied to the unit
+    (section 6.3), so maturity falls back to the 42 days and the readable lands.
+    """
     for s in snaps:
         if s.taken < authored + 42 * DAY:
             continue
-        cit = s.index("citations").get(uid)
+        cit = s.index("citations").get(uid) if s.readable("citations") else None
         lands, _ = lands_of(cit)
         if all(s.taken - t >= 14 * DAY for t in lands):
             return s
@@ -251,9 +284,12 @@ def pi_for(unit_verdicts, all_draws, first_shipped, cutoff):
 def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
     cur = snaps[-1]
     T = cur.taken
+    if not cur.readable("work-units"):
+        raise SystemExit(f"{cur.date}: work-units is {cur.state('work-units')}; nothing can be judged")
     units = {r["id"]: r for r in cur.rows("work-units")}
     first = first_rows(snaps)
-    verdict_rows = cur.index("verdicts")
+    verdict_rows = cur.index("verdicts") if cur.readable("verdicts") else {}
+    citation_rows = cur.index("citations") if cur.readable("citations") else {}
 
     c_applied, c_reason = False, None
     if not cur.readable("reverts"):
@@ -272,14 +308,8 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
             for land in r["traced_lands"]:
                 red_traced[land].append(ts(r["first_seen_at"]))
 
-    edges_readable = cur.readable("edges")
-    edges = defaultdict(list)
-    if edges_readable:
-        for r in cur.rows("edges"):
-            edges[r["work_unit_id"]].append(r)
-
     all_draws = []
-    for row in cur.rows("verdicts"):
+    for row in (cur.rows("verdicts") if cur.readable("verdicts") else []):
         for v in row.get("verdicts") or []:
             if v.get("selection") in DRAW_SELECTIONS:
                 all_draws.append((ts(v["created_at"]), v.get("effective_rate_bp"), v["selection"]))
@@ -290,25 +320,43 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
     unknown_rows = []
     drift = Counter()
     e2 = []
+    e2_verdicts_unreadable = 0
+    later_edges_not_applied = 0
     e2_lo, e2_hi = ts(E2_WINDOW[0] + "T00:00:00Z"), ts(E2_WINDOW[1] + "T00:00:00Z")
-    for uid in sorted(units, key=lambda u: units[u]["slug"]):
-        row = units[uid]
+    # Membership is frozen (section 3): every unit any snapshot in the chain
+    # froze in is walked, including one the reading snapshot no longer carries.
+    ids = set(units) | set(first)
+
+    def slug_of(u):
+        return (units.get(u) or first[u][1]).get("slug") or u
+
+    for uid in sorted(ids, key=lambda u: (slug_of(u), u)):
         if uid not in first:
             not_authored += 1
             continue
         _first_snapshot, frow = first[uid]
         authored = ts(frow["authored_at"])
-        slug = row["slug"]
+        slug = slug_of(uid)
+        row = units.get(uid)
+        if row is None:
+            out["unknown"].append(slug)
+            unknown_rows.append({"slug": slug, "cohort": authored.strftime("%Y-%m"),
+                                 "inputs": [f"unit record (absent from the reading snapshot {cur.date})"]})
+            continue
         # E2 (plan Phase 3a): every authored unit first shipped in the window,
         # scored by its earliest lane draw, whether or not it is judged.
         fs = ts(row.get("first_shipped_at"))
         vr = verdict_rows.get(uid) or {}
         e2_draws = [v for v in vr.get("verdicts") or [] if v.get("selection") in DRAW_SELECTIONS]
-        if fs and e2_lo <= fs < e2_hi and e2_draws and vr.get("state") == "ok":
+        if fs and e2_lo <= fs < e2_hi and vr.get("state") != "ok":
+            e2_verdicts_unreadable += 1
+        elif fs and e2_lo <= fs < e2_hi and e2_draws:
             earliest = min(e2_draws, key=lambda v: (ts(v["created_at"]), v.get("id") or ""))
-            e2_c = True
-            if c_applied:
-                for cc in (cur.index("citations").get(uid) or {}).get("citations") or []:
+            e2_cit = citation_rows.get(uid)
+            e2_c = None
+            if c_applied and e2_cit and e2_cit.get("state") == "ok" and not lands_of(e2_cit)[1]:
+                e2_c = True
+                for cc in e2_cit.get("citations") or []:
                     card = cc.get("coord_pr") or {}
                     if card.get("merged_at_state") == "reading" and card.get("merged_at"):
                         land = ts(card["merged_at"])
@@ -316,9 +364,8 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
                         if any(land <= h <= land + 14 * DAY for h in reverted.get(key, []) + red_traced.get(key, [])):
                             e2_c = False
             e2.append({"slug": slug,
-                       "success": fs <= authored + 28 * DAY and row.get("last_shipped_retracted_at") is None
-                       and (e2_c if c_applied else True),
-                       "survived": earliest.get("verdict") not in FAILING_VERDICTS})
+                       "ab": fs <= authored + 28 * DAY and row.get("last_shipped_retracted_at") is None,
+                       "c": e2_c, "survived": earliest.get("verdict") not in FAILING_VERDICTS})
         phases = (frow.get("metadata") or {}).get("phases")
         size = len(phases) if isinstance(phases, list) else 0
         if row.get("authored_at") != frow.get("authored_at"):
@@ -326,7 +373,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         now_phases = (row.get("metadata") or {}).get("phases")
         if isinstance(now_phases, list) and len(now_phases) != size:
             drift["size_changed_since_first_snapshot"] += 1
-        cit = cur.index("citations").get(uid)
+        cit = citation_rows.get(uid)
         declared = ((cit or {}).get("delivery") or {}).get("phases_declared")
         if declared is not None and declared != size:
             drift["size_differs_from_delivery_phases_declared"] += 1
@@ -343,19 +390,22 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
             continue
         cohort = authored.strftime("%Y-%m")
         missing = []
-        if cit is None or cit.get("state") != "ok":
-            missing.append("citations")
+        # Doors of (c) and (d) (section 6.3): an unreadable one leaves the unit
+        # judged and that condition not applied to it, never out reason 5.
+        c_door_ok = cit is not None and cit.get("state") == "ok" and unreadable_lands == 0
         vrow = verdict_rows.get(uid)
-        if vrow is None or vrow.get("state") != "ok":
-            missing.append("verdicts")
+        d_door_ok = vrow is not None and vrow.get("state") == "ok"
         sshot = status_snapshot(snaps, authored)
-        srow = sshot.index("work-units").get(uid)
+        srow = sshot.index("work-units").get(uid) if sshot.readable("work-units") else None
         if srow is None:
             missing.append(f"status (unit absent from status snapshot {sshot.date})")
+        elif "status" not in srow:
+            missing.append(f"status (no status in status snapshot {sshot.date})")
         status = (srow or {}).get("status")
         ended = status in ENDED_STATUSES
-        if ended and not edges_readable:
-            missing.append("successor (edges.jsonl not in the status snapshot)")
+        s_edges = edges_of(sshot)
+        if ended and s_edges is None:
+            missing.append(f"successor (status snapshot {sshot.date} recorded no edges)")
         if "first_shipped_at" not in row or "last_shipped_retracted_at" not in row:
             missing.append("unit record")
         if missing:
@@ -366,7 +416,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         a = first_shipped is not None and first_shipped <= authored + 28 * DAY
         b = row.get("last_shipped_retracted_at") is None
         c = cmp_c = None
-        if c_applied:
+        if c_applied and c_door_ok:
             c = cmp_c = True
             for cc in (cit.get("citations") or []):
                 key = f"{cc.get('repo')}#{cc.get('pr_number')}"
@@ -384,7 +434,11 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
                     c = False
         status_fail = False
         if ended:
-            succ = [e for e in edges.get(uid, []) if e.get("successor_work_unit_id")]
+            succ = [e for e in s_edges.get(uid, []) if e.get("successor_work_unit_id")]
+            cur_edges = edges_of(cur)
+            if cur_edges is not None and sorted(map(json.dumps, cur_edges.get(uid, []))) != \
+                    sorted(map(json.dumps, s_edges.get(uid, []))):
+                later_edges_not_applied += 1
             ok_succ = False
             for e in succ:
                 srow2 = units.get(e["successor_work_unit_id"])
@@ -398,7 +452,7 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
                 out["counted_under_successor"].append(slug)
                 continue
             status_fail = True
-        verdicts = vrow.get("verdicts") or []
+        verdicts = (vrow.get("verdicts") or []) if d_door_ok else []
         draws = [v for v in verdicts if v.get("selection") in DRAW_SELECTIONS and ts(v["created_at"]) <= T]
         other = [v for v in verdicts if v.get("selection") not in DRAW_SELECTIONS]
         pi, surge = (None, False)
@@ -414,7 +468,8 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
         judged.append({
             "slug": slug, "id": uid, "cohort": cohort, "size": size, "bucket": bucket(size),
             "a": a, "b": b, "c": c, "status": status, "status_fail": status_fail,
-            "status_snapshot": sshot.date, "stand_in": sshot.taken < authored + 28 * DAY,
+            "status_snapshot": sshot.date, "stand_in": authored + 28 * DAY < snaps[0].taken,
+            "c_input_unknown": c_applied and not c_door_ok, "d_input_unknown": not d_door_ok,
             "sampled": bool(draws), "d_fail": any(v.get("verdict") in FAILING_VERDICTS for v in draws),
             "pi": pi, "pi_surge": surge, "other_verdicts": len(other),
             "repos": sorted((frow.get("metadata") or {}).get("repos") or []),
@@ -433,7 +488,9 @@ def judge(snaps: list[Snapshot], thresholds: dict) -> dict:
     return {
         "T": T, "units_walked": len(units), "not_authored": not_authored, "out": out,
         "judged": judged, "unknown_rows": unknown_rows, "c_applied": c_applied, "c_reason": c_reason,
-        "edges_readable": edges_readable, "drift": dict(sorted(drift.items())), "e2": e2,
+        "edges_in_reading_snapshot": edges_of(cur) is not None, "drift": dict(sorted(drift.items())),
+        "e2": e2, "e2_verdicts_unreadable": e2_verdicts_unreadable,
+        "later_edges_not_applied": later_edges_not_applied,
     }
 
 
@@ -455,6 +512,28 @@ def rnd(x):
 
 def base_success(u, c_applied):
     return u["a"] and u["b"] and (u["c"] if c_applied else True) and not u["status_fail"]
+
+
+def conditions_for(units, c_global):
+    """Which of (c) and (d) one set of units can apply, and why not.
+
+    (c) applies only where every unit's (c) door was read; (d) needs the
+    coverage floor met and no sampled unit, or unit whose verdicts cannot be
+    read, leaving `pi` unknown (section 6.3).
+    """
+    c_ok = c_global and not any(u["c_input_unknown"] for u in units)
+    return c_ok, sum(1 for u in units if u["c_input_unknown"])
+
+
+def d_state(units, floor_share, floor_n):
+    meet_a = [u for u in units if u["a"]]
+    sampled_a = [u for u in meet_a if u["sampled"]]
+    coverage = len(sampled_a) / len(meet_a) if meet_a else None
+    presence_only = coverage is None or coverage < floor_share or len(sampled_a) < floor_n
+    d_unknown = any((u["sampled"] and u["pi"] is None) or u["d_input_unknown"] for u in units)
+    return {"coverage": coverage, "meet_a": len(meet_a), "sampled_a": len(sampled_a),
+            "presence_only": presence_only, "d_unknown": d_unknown,
+            "apply_d": not presence_only and not d_unknown}
 
 
 def cell(units, c_applied, apply_d, conf):
@@ -510,7 +589,10 @@ def horizon(units, cells_d, c_applied, thresholds, rng):
         if fit is None:
             return None
         b0, b1 = fit
-        if b1 > -1e-9:
+        # Section 7 reads b1 >= 0 as no crossing. A fit on data with no size
+        # effect returns a slope at round-off level (|b1| < 1e-12), which is
+        # zero, not a falling curve; table.json states this tolerance.
+        if b1 >= 0 or abs(b1) < SLOPE_ZERO:
             return {q: math.inf for q in qs}
         # Clamp the exponent: a crossing past 2^1000 phases is "> max" and one
         # below 2^-1000 is "< 1"; both read the same as the exact value would.
@@ -542,11 +624,17 @@ def horizon(units, cells_d, c_applied, thresholds, rng):
             entry["interval"] = f"UNKNOWN ({failed} of {B} bootstrap fits failed)"
         else:
             vals = sorted(draws[q])
-            lo = vals[math.ceil(B * (1 - conf) / 2) - 1]
-            hi = vals[math.ceil(B * (1 + conf) / 2) - 1]
+            lo_rank, hi_rank = bootstrap_ranks(B, conf)
+            lo, hi = vals[lo_rank - 1], vals[hi_rank - 1]
             entry["interval"] = [label_h(lo, max_size), label_h(hi, max_size)]
         out[label] = entry
     return out
+
+
+def bootstrap_ranks(B: int, conf: float) -> tuple[int, int]:
+    """Section 7's percentile ranks (1-based), computed exactly: 50 and 1950 at 2000 and 0.95."""
+    c = Fraction(str(conf))
+    return math.ceil(B * (1 - c) / 2), math.ceil(B * (1 + c) / 2)
 
 
 def label_h(value, max_size):
@@ -579,13 +667,15 @@ def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
     A cohort is mature once the first snapshot at or after the end of its month
     plus 42 days exists (section 5), that is once the reading snapshot was
     taken at or after that time. Each consecutive pair of mature cohorts gets
-    its size-shift distance and is void above `level.size_shift_tvd_max`.
+    its size-shift distance, is void above `level.size_shift_tvd_max`, and is
+    read on the conditions applied to both cohorts only (section 6.3): both
+    cohorts' cells are recomputed under that common set.
     """
     conf = thresholds["intervals"]["confidence"]
     floor_share = thresholds["verification"]["coverage_floor_share"]
     floor_n = thresholds["verification"]["coverage_floor_min_verdicts"]
     mature = [c for c in sorted(by_cohort) if T >= month_end(c) + 42 * DAY]
-    readings = {}
+    readings, cmp_units, cond = {}, {}, {}
     for cohort in mature:
         units, unknown = [], 0
         for u in by_cohort[cohort]:
@@ -596,28 +686,57 @@ def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
             v.update(b=u["cmp"]["b"], c=u["cmp"]["c"], sampled=u["cmp"]["sampled"],
                      d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"])
             units.append(v)
-        meet_a = [u for u in units if u["a"]]
-        sampled_a = [u for u in meet_a if u["sampled"]]
-        cov = len(sampled_a) / len(meet_a) if meet_a else None
-        presence = cov is None or cov < floor_share or len(sampled_a) < floor_n
-        d_unknown = any(u["sampled"] and u["pi"] is None for u in units)
-        apply_d = not presence and not d_unknown
+        c_ok, _ = conditions_for(units, c_applied)
+        ds = d_state(units, floor_share, floor_n)
+        cmp_units[cohort] = units
+        cond[cohort] = (c_ok, ds["apply_d"])
         readings[cohort] = {
             "units": len(units), "unknown_comparison_input": unknown,
-            "conditions": ["a", "b"] + (["c"] if c_applied else []) + (["d"] if apply_d else []) + ["status"],
-            "coverage": cov, "size_distribution": {bk: sum(1 for u in units if u["bucket"] == bk) for bk in BUCKETS},
-            "cells": {bk: cell([u for u in units if u["bucket"] == bk], c_applied, apply_d, conf)
+            "conditions": ["a", "b"] + (["c"] if c_ok else []) + (["d"] if ds["apply_d"] else []) + ["status"],
+            "coverage": ds["coverage"],
+            "size_distribution": {bk: sum(1 for u in units if u["bucket"] == bk) for bk in BUCKETS},
+            "cells": {bk: cell([u for u in units if u["bucket"] == bk], c_ok, ds["apply_d"], conf)
                       for bk in BUCKETS if any(u["bucket"] == bk for u in units)},
         }
     pairs = []
     limit = thresholds["level"]["size_shift_tvd_max"]
     for early, late in zip(mature, mature[1:]):
         d = tvd(readings[early]["size_distribution"], readings[late]["size_distribution"])
-        common = [k for k in readings[early]["conditions"] if k in readings[late]["conditions"]]
+        c_both = cond[early][0] and cond[late][0]
+        d_both = cond[early][1] and cond[late][1]
+        common = ["a", "b"] + (["c"] if c_both else []) + (["d"] if d_both else []) + ["status"]
+        cells = {k: {bk: cell([u for u in cmp_units[k] if u["bucket"] == bk], c_both, d_both, conf)
+                     for bk in BUCKETS if any(u["bucket"] == bk for u in cmp_units[k])}
+                 for k in (early, late)}
         pairs.append({"early": early, "late": late, "size_shift_tvd": d,
-                      "void": d is None or d > limit, "conditions_used": common})
+                      "void": d is None or d > limit, "conditions_used": common, "cells": cells})
     return {"mature_cohorts": mature, "readings": readings, "pairs": pairs,
             "note": None if mature else "no cohort mature for comparison"}
+
+
+def intake_class(snaps: list[Snapshot], u: dict) -> str:
+    """The unit's intake class (DEFINITIONS.md section 7), from the last snapshot at or before authored_at."""
+    if not u["repos"]:
+        return "no repository"
+    before = [s for s in snaps if s.taken <= u["authored_at"]]
+    if not before:
+        return "unclassified (authored before the first snapshot)"
+    s = before[-1]
+    if not s.readable("intake"):
+        return f"unclassified (intake {s.state('intake')} in snapshot {s.date})"
+    by_repo = {}
+    for r in s.rows("intake"):
+        name = str(r.get("repo") or "")
+        by_repo[name] = ((r.get("repo_intake") or {}).get("verdict") or "UNKNOWN")
+        by_repo.setdefault(name.rsplit("/", 1)[-1], by_repo[name])
+    readings = [by_repo.get(repo, by_repo.get(repo.rsplit("/", 1)[-1], "UNKNOWN")) for repo in u["repos"]]
+    if "HOLD" in readings:
+        # held vs drain-class needs the plan's earliest version from the plan
+        # library, which no snapshot carries.
+        return "unclassified (HOLD; the plan's earliest version is not in the snapshot)"
+    if all(r == "LAUNCH" for r in readings):
+        return "not held"
+    return "unclassified (a declared repository read UNKNOWN)"
 
 
 def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None) -> dict:
@@ -635,33 +754,35 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
     cohorts = {}
     floor_share = thresholds["verification"]["coverage_floor_share"]
     floor_n = thresholds["verification"]["coverage_floor_min_verdicts"]
+    cohort_apply = {}
     for cohort in sorted(by_cohort):
         units = by_cohort[cohort]
-        meet_a = [u for u in units if u["a"]]
-        sampled_a = [u for u in meet_a if u["sampled"]]
-        coverage = len(sampled_a) / len(meet_a) if meet_a else None
-        presence_only = coverage is None or coverage < floor_share or len(sampled_a) < floor_n
-        d_unknown = any(u["sampled"] and u["pi"] is None for u in units)
-        apply_d = not presence_only and not d_unknown
+        c_ok, c_unknown_units = conditions_for(units, c_applied)
+        ds = d_state(units, floor_share, floor_n)
+        apply_d = ds["apply_d"]
+        cohort_apply[cohort] = (c_ok, apply_d)
         cells, cells_d = {}, {}
         for bk in BUCKETS:
             cu = [u for u in units if u["bucket"] == bk]
             if not cu:
                 continue
-            cells[bk] = cell(cu, c_applied, apply_d, conf)
+            cells[bk] = cell(cu, c_ok, apply_d, conf)
             if cells[bk].get("d") == "applied":
-                V = [u for u in cu if base_success(u, c_applied) and u["sampled"]]
+                V = [u for u in cu if base_success(u, c_ok) and u["sampled"]]
                 cells_d[bk] = {"A": cells[bk]["A"], "sum_w": sum(1 / u["pi"] for u in V)}
         cohorts[cohort] = {
             "units": len(units),
-            "label": "presence only" if presence_only else ("(d) UNKNOWN" if d_unknown else "verified"),
-            "coverage": {"share": coverage, "sampled_units_meeting_a": len(sampled_a),
-                         "units_meeting_a": len(meet_a)},
+            "label": "(d) UNKNOWN" if ds["d_unknown"] else ("presence only" if ds["presence_only"] else "verified"),
+            "conditions": ["a", "b"] + (["c"] if c_ok else []) + (["d"] if apply_d else []) + ["status"],
+            "c_input_unreadable_units": c_unknown_units,
+            "d_input_unreadable_units": sum(1 for u in units if u["d_input_unknown"]),
+            "coverage": {"share": ds["coverage"], "sampled_units_meeting_a": ds["sampled_a"],
+                         "units_meeting_a": ds["meet_a"]},
             "size_distribution": {bk: sum(1 for u in units if u["bucket"] == bk) for bk in BUCKETS},
             "cells": cells,
             "status_stand_in_units": sum(1 for u in units if u["stand_in"]),
             "requested_or_recheck_verdicts_beside": sum(u["other_verdicts"] for u in units),
-            "horizon": horizon(units, cells_d, c_applied, thresholds, rng),
+            "horizon": horizon(units, cells_d, c_ok, thresholds, rng),
         }
 
     comparison = comparison_readings(by_cohort, j["T"], c_applied, thresholds)
@@ -669,24 +790,27 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
     out = j["out"]
     in_pop = len(j["judged"]) + sum(len(v) for v in out.values())
 
+    def strata_cell(us, cohort):
+        c_ok, apply_d = cohort_apply[cohort]
+        return cell(us, c_ok, apply_d, conf)
+
     by_repo = defaultdict(lambda: defaultdict(list))
     for u in j["judged"]:
         for r in (u["repos"] or ["none"]):
             by_repo[r][u["cohort"]].append(u)
-    strata_repo = {r: {c: cell(us, c_applied, False, conf) for c, us in sorted(cs.items())}
+    strata_repo = {r: {c: strata_cell(us, c) for c, us in sorted(cs.items())}
                    for r, cs in sorted(by_repo.items())}
     multi = sum(1 for u in j["judged"] if len(u["repos"]) > 1)
-    first_date = snaps[0].taken
     intake = {}
     for u in j["judged"]:
-        cls = "unclassified" if u["authored_at"] < first_date else ("no repository" if not u["repos"] else "unclassified")
-        intake.setdefault(cls, defaultdict(list))[u["cohort"]].append(u)
-    strata_intake = {k: {c: cell(us, c_applied, False, conf) for c, us in sorted(cs.items())}
+        intake.setdefault(intake_class(snaps, u), defaultdict(list))[u["cohort"]].append(u)
+    strata_intake = {k: {c: strata_cell(us, c) for c, us in sorted(cs.items())}
                      for k, cs in sorted(intake.items())}
 
     # E2 (THRESHOLDS [validation]): success under (a) to (c) against survival.
     e2_units = j["e2"]
-    tab = Counter((u["success"], u["survived"]) for u in e2_units)
+    e2_c = c_applied and all(u["c"] is not None for u in e2_units)
+    tab = Counter((u["ab"] and (u["c"] if e2_c else True), u["survived"]) for u in e2_units)
     a_, b_, c_, d_ = tab[(True, True)], tab[(True, False)], tab[(False, True)], tab[(False, False)]
     p = stats.fisher_exact_greater(a_, b_, c_, d_) if e2_units else None
     alpha = thresholds["validation"]["success_survival_alpha"]
@@ -696,7 +820,8 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
         "note": None if len(e2_units) == E2_REFERENCE else
         "the report's 162 is its section 3.2 90-day count (142 survived, 20 refuted), a different "
         "population from the units with an authored_at first shipped in the window",
-        "conditions": ["a", "b"] + (["c"] if c_applied else []),
+        "conditions": ["a", "b"] + (["c"] if e2_c else []),
+        "verdicts_unreadable_units_left_out": j["e2_verdicts_unreadable"],
         "table": {"success_survived": a_, "success_not": b_, "failure_survived": c_, "failure_not": d_},
         "fisher_one_sided_p": p,
         "flag": "UNKNOWN (no unit)" if p is None else ("validated" if p <= alpha else "presence only"),
@@ -714,13 +839,17 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
                      "lands": len(land_times), "per_100_lands": 100.0 * len(eps) / len(land_times),
                      "ambiguous_attribution_share": (1 - attributed / len(eps)) if eps else None}
     slot_guard = f"UNKNOWN (slot-hours {cur.state('slot-hours')})"
-    successes = sum(1 for u in j["judged"] if base_success(u, c_applied))
+    successes = sum(1 for u in j["judged"] if base_success(u, cohort_apply[u["cohort"]][0]))
     if cur.readable("slot-hours") and successes:
         doc = cur.rows("slot-hours")[0]
-        total = sum(g.get("slot_hours") or 0.0 for g in doc.get("groups", []))
-        slot_guard = {"pooled": True, "as_of": doc.get("as_of"), "slot_hours_total": total,
-                      "successful_units": successes, "per_successful_unit": total / successes,
-                      "note": "the file's total over every work type and its own window, not per cohort"}
+        groups = doc.get("groups", [])
+        if any(g.get("slot_hours") is None for g in groups):
+            slot_guard = "UNKNOWN (a slot-hours group has no reading)"
+        else:
+            total = sum(g["slot_hours"] for g in groups)
+            slot_guard = {"pooled": True, "as_of": doc.get("as_of"), "slot_hours_total": total,
+                          "successful_units": successes, "per_successful_unit": total / successes,
+                          "note": "the file's total over every work type and its own window, not per cohort"}
     guards = {
         "revert_probe_per_100_lands": f"UNKNOWN (reverts {cur.state('reverts')})",
         "red_main_episodes": red_guard,
@@ -758,8 +887,11 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
             "a": "applied", "b": "applied",
             "c": "applied" if c_applied else f"not applied: {j['c_reason']}",
             "d": "per cohort (see each cohort's label)",
-            "successor": "read from edges.jsonl" if j["edges_readable"]
-            else "UNKNOWN: edges.jsonl not in the snapshot, so every ended unit's outcome is UNKNOWN",
+            "successor": "read from each unit's status snapshot's edges"
+            if j["edges_in_reading_snapshot"]
+            else "UNKNOWN where the unit's status snapshot recorded no edges: that ended unit's outcome is UNKNOWN",
+            "later_edges_published_not_applied": j["later_edges_not_applied"],
+            "no_crossing_rule": f"b1 >= 0, or |b1| < {SLOPE_ZERO} (round-off zero)",
         },
         "inputs": {name: cur.state(name) for name in sorted(cur.manifest.get("files", {}))},
         "reconciliation": {

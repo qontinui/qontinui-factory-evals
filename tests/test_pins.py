@@ -33,8 +33,32 @@ def test_a_through_the_respond_door_is_not_proven():
 
 
 def test_a_through_sso_is_proven():
-    r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": "sso:operator@example"}))
+    # coord's respond-sso door records the operator's email.
+    r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": "op@example.com"}))
     assert r["state"] == ratified.PROVEN
+
+
+def test_a_from_a_machine_actor_is_not_proven():
+    r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": "agent:abc"}))
+    assert r["state"] == ratified.NOT_PROVEN
+
+
+def test_unrecognised_or_empty_door_record_is_unknown():
+    for who in ("", "sso:someone", "user:x"):
+        r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": who}))
+        assert r["state"] == ratified.UNKNOWN, who
+
+
+def test_withdrawn_question_is_unknown():
+    assert ratified.decide(reads({"status": "withdrawn"}))["state"] == ratified.UNKNOWN
+
+
+def test_unparseable_question_line_is_unknown():
+    qs = ratified.parse_status("ratification-question: 5610F541-18AB-40A0-BA00-DA40C30EA939 note\n")
+    assert qs[-1]["unparseable"]
+    r = ratified.decide({"documents": DOCS, "questions": [
+        {**qs[0], "answer": {"status": "pending"}}, {**qs[-1], "answer": None}]})
+    assert r["state"] == ratified.UNKNOWN
 
 
 def test_unreadable_answer_is_unknown():
@@ -102,3 +126,17 @@ def test_publish_payload_keeps_its_identity():
     import pytest
     with pytest.raises(ValueError):
         publish.payload("x", "2026-1")
+
+
+def test_publish_refuses_a_mismatching_read_back(tmp_path, monkeypatch, capsys):
+    from horizon import publish
+    md = tmp_path / "table.md"
+    md.write_text("body\n")
+    monkeypatch.setattr(publish, "post", lambda door, body: "id-1")
+    monkeypatch.setattr(publish, "read_back", lambda door, i: "0" * 64)
+    assert publish.main([str(md), "--month", "2026-12"]) == 1
+    sent = {}
+    monkeypatch.setattr(publish, "read_back", lambda door, i: sent["sha"])
+    monkeypatch.setattr(publish, "post", lambda door, body: sent.update(sha=body["content_sha256"]) or "id-2")
+    assert publish.main([str(md), "--month", "2026-12"]) == 0
+    assert "PUBLISHED id-2" in capsys.readouterr().out

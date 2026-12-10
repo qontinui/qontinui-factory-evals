@@ -71,6 +71,9 @@ def parse_status(text: str) -> list[dict]:
     for line in text.splitlines():
         m = LINE.match(line.strip())
         if not m:
+            if line.strip().startswith("ratification-question:"):
+                # A question line that cannot be read is a question not read.
+                out.append({"id": None, "set": None, "unparseable": line.strip()})
             continue
         qid, raw = m.group(1), m.group(2)
         qset = None
@@ -87,12 +90,28 @@ def parse_status(text: str) -> list[dict]:
     return out
 
 
+MACHINE_PREFIXES = ("agent:", "auto:", "policy:", "system:")
+
+
 def door_proves_human(answered_by) -> bool | None:
-    """True / False, or None when the door record cannot be read."""
+    """Whether coord's record of the answering door proves a human.
+
+    Read on coord's own vocabulary: `respond-sso` records the operator's
+    email, the general respond door records `unknown`, and machine answers
+    carry an `agent:`, `auto:`, `policy:` or `system:` prefix. An email is a
+    human; `unknown` or a machine prefix is not proven; anything else, or an
+    empty record, cannot be read (None, so pin UNKNOWN).
+    """
     if answered_by is None:
         return None
-    text = str(answered_by).lower()
-    return text.startswith(("sso:", "user:"))
+    text = str(answered_by).strip().lower()
+    if not text:
+        return None
+    if text == "unknown" or text.startswith(MACHINE_PREFIXES):
+        return False
+    if re.fullmatch(r"[^@\s:]+@[^@\s]+\.[^@\s]+", text):
+        return True
+    return None
 
 
 def decide(reads: dict) -> dict:
@@ -103,12 +122,17 @@ def decide(reads: dict) -> dict:
         return finish(UNKNOWN, None, reads, ["no ratification question was read"])
     newest_a = None
     for q in questions:
+        if q.get("unparseable"):
+            return finish(UNKNOWN, None, reads, [f"a STATUS.md question line cannot be read: {q['unparseable']!r}"])
         ans = q.get("answer")
         if ans is None:
             return finish(UNKNOWN, None, reads, [f"question {q['id']}: its answer could not be read"])
         status = ans.get("status")
-        if status in ("pending", "withdrawn"):
+        if status == "pending":
             continue
+        # Section 2 lets only a pending question or a "B" answer leave the
+        # in-session state; a withdrawn or retired one is a question whose
+        # answer cannot be read as either.
         if status != "answered":
             return finish(UNKNOWN, None, reads, [f"question {q['id']}: status {status!r}"])
         response = str(ans.get("response", "")).strip().upper()
@@ -210,6 +234,9 @@ def live_reads(status_path: Path, coord_revive: str, ctc_lib: str) -> dict:
             "version": d.get("current_version") or d.get("version"),
             "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
     for q in parse_status(status_path.read_text(encoding="utf-8")):
+        if q.get("unparseable"):
+            reads["questions"].append({**q, "answer": None})
+            continue
         ans = call(coord_revive, tenant, "coord_get_answer", {"question_id": q["id"]})
         reads["questions"].append({**q, "answer": ans})
     return reads

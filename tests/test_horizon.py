@@ -157,7 +157,7 @@ def test_ended_unit_without_edges_is_unknown(tmp_path):
     us = base_units() + [unit(60, "2026-09-01T00:00:00Z", status="superseded")]
     t = build(tmp_path, us)
     assert t["unknown_units"] == [{"slug": "2026-unit-0060", "cohort": "2026-09",
-                                   "inputs": ["successor (edges.jsonl not in the status snapshot)"]}]
+                                   "inputs": ["successor (status snapshot 2026-12-20 recorded no edges)"]}]
     assert t["reconciliation"]["out"]["unknown"] == 1
 
 
@@ -177,24 +177,70 @@ def test_ended_unit_with_no_successor_fails(tmp_path):
 
 def test_unreadable_unit_record_is_out_reason_5(tmp_path):
     us = base_units()
+    del us[0]["first_shipped_at"]
+    t = build(tmp_path, us)
+    assert t["unknown_units"][0]["inputs"] == ["unit record"]
+    assert t["reconciliation"]["out"]["unknown"] == 1
+
+
+def test_unit_without_status_is_out_reason_5(tmp_path):
+    us = base_units()
+    del us[0]["status"]
+    t = build(tmp_path, us)
+    assert t["unknown_units"][0]["inputs"] == ["status (no status in status snapshot 2026-12-20)"]
+
+
+def test_unreadable_verdicts_door_keeps_the_unit_and_makes_d_unknown(tmp_path):
+    us = base_units()
     verds = [verdict_row(u) for u in us]
     verds[0]["state"] = "UNKNOWN"
     t = build(tmp_path, us, verds=verds)
-    assert t["unknown_units"][0]["inputs"] == ["verdicts"]
+    cohort = t["cohorts"]["2026-09"]
+    assert t["unknown_units"] == []
+    assert sum(c["N"] for c in cohort["cells"].values()) == 12
+    assert cohort["label"] == "(d) UNKNOWN" and cohort["d_input_unreadable_units"] == 1
+
+
+def test_unreadable_citations_door_keeps_the_unit_and_leaves_c_unapplied(tmp_path):
+    us = base_units()
+    cits = [citation(u) for u in us]
+    cits[1]["state"] = "UNKNOWN"
+    t = build(tmp_path, us, cits, extra={"reverts": [], "red-main": []})
+    cohort = t["cohorts"]["2026-09"]
+    assert t["conditions"]["c"] == "applied"
+    assert "c" not in cohort["conditions"] and cohort["c_input_unreadable_units"] == 1
+    assert sum(c["N"] for c in cohort["cells"].values()) == 12
+
+
+def test_unreadable_land_time_leaves_c_unapplied(tmp_path):
+    us = base_units()
+    cits = [citation(u) for u in us]
+    cits[0]["citations"] = [{"repo": "o/r", "pr_number": 7, "document_citation": False,
+                             "coord_pr": {"merged_at": None, "merged_at_state": "UNKNOWN", "pr_state": "merged"}}]
+    t = build(tmp_path, us, cits, extra={"reverts": [], "red-main": []})
+    cohort = t["cohorts"]["2026-09"]
+    assert cohort["c_input_unreadable_units"] == 1 and "c" not in cohort["conditions"]
 
 
 def test_d_applied_with_hajek_and_kish(tmp_path):
-    # 40 units, all shipped in time and sampled at rate 0.5; 4 refuted.
-    us = [unit(i, "2026-09-01T00:00:00Z", phases=2, shipped="2026-09-10T00:00:00Z") for i in range(40)]
-    verds = [verdict_row(u, [("2026-09-20T00:00:00Z", "sampled", "refuted" if i < 4 else "survived", 5000)])
-             for i, u in enumerate(us)]
-    t = build(tmp_path, us, verds=verds)
+    # 20 units drawn at 2500 bp (weight 4), 2 of them refuted; 20 at 10000 bp
+    # (weight 1) by surge. Their ship windows do not overlap, so each group's
+    # pi is its own rate.
+    a = [unit(i, "2026-09-01T00:00:00Z", phases=2, shipped="2026-09-02T00:00:00Z") for i in range(20)]
+    b = [unit(20 + i, "2026-09-01T00:00:00Z", phases=2, shipped="2026-09-28T00:00:00Z") for i in range(20)]
+    verds = [verdict_row(u, [("2026-09-02T12:00:00Z", "sampled", "refuted" if i < 2 else "survived", 2500)])
+             for i, u in enumerate(a)]
+    verds += [verdict_row(u, [("2026-10-25T00:00:00Z", "surge", "survived", 10000)]) for u in b]
+    t = build(tmp_path, a + b, verds=verds)
     c = t["cohorts"]["2026-09"]["cells"]["2"]
     assert c["d"] == "applied" and c["V"] == 40
-    assert c["f"] == pytest.approx(0.1) and c["n_eff"] == pytest.approx(40.0)
-    assert c["rate"] == pytest.approx(0.9)
+    assert c["f"] == pytest.approx(8 / 100)
+    assert c["n_eff"] == pytest.approx(100 ** 2 / (20 * 16 + 20))
+    assert c["surge_weight_share"] == pytest.approx(20 / 100)
+    assert c["rate"] == pytest.approx(1 - 8 / 100)
     lo1, hi1 = stats.wilson(40, 40, 0.975)
-    lo2, hi2 = stats.wilson(36, 40, 0.975)
+    n_eff = 100 ** 2 / 340
+    lo2, hi2 = stats.wilson(n_eff * 0.92, n_eff, 0.975)
     assert c["interval"] == pytest.approx([lo1 * lo2, hi1 * hi2])
 
 
@@ -307,3 +353,125 @@ def test_e2_scores_every_authored_unit_shipped_in_the_window(tmp_path):
     e2 = build(tmp_path, us, verds=verds)["validation"]["e2_success_vs_survival"]
     assert e2["units_found"] == 1  # unit 71 shipped on the window's open end, so it is out
     assert e2["table"]["success_survived"] == 1
+
+
+def test_bootstrap_ranks_are_exact():
+    assert compute.bootstrap_ranks(2000, 0.95) == (50, 1950)
+
+
+def test_firth_converges_with_fractional_weights():
+    b0, b1 = stats.firth_logistic([(0.0, 1, 0.5), (1.0, 0, 0.5)])
+    # Exact Firth solution for one row each side: p = (m + 1/2) / (m + 1) = 2/3.
+    assert b0 == pytest.approx(math.log(2), abs=1e-6) and b1 == pytest.approx(-2 * math.log(2), abs=1e-6)
+
+
+def test_successor_edges_are_read_from_the_status_snapshot(tmp_path):
+    us = base_units() + [unit(61, "2026-11-10T00:00:00Z", status="superseded")]
+    sha = write_snapshot(tmp_path, "2026-12-13", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                         taken="2026-12-13T00:00:00Z")
+    edges = [{"work_unit_id": us[-1]["id"], "successor_work_unit_id": us[0]["id"]}]
+    write_snapshot(tmp_path, "2027-01-30", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                   extra={"edges": edges}, prev=sha, taken="2027-01-30T00:00:00Z")
+    t = compute.build(tmp_path, "2027-01-30", "f" * 40, PINS)
+    row = [r for r in t["unknown_units"] if r["slug"] == "2026-unit-0061"]
+    assert row and row[0]["inputs"] == ["successor (status snapshot 2026-12-13 recorded no edges)"]
+
+
+def test_stand_in_is_flagged_only_before_the_first_snapshot(tmp_path):
+    us = base_units() + [unit(62, "2026-11-20T00:00:00Z", shipped="2026-11-25T00:00:00Z")]
+    sha = write_snapshot(tmp_path, "2026-12-13", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                         taken="2026-12-13T00:00:00Z")
+    write_snapshot(tmp_path, "2027-01-30", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                   prev=sha, taken="2027-01-30T00:00:00Z")
+    t = compute.build(tmp_path, "2027-01-30", "f" * 40, PINS)
+    assert t["cohorts"]["2026-09"]["status_stand_in_units"] == 12
+    assert t["cohorts"]["2026-11"]["status_stand_in_units"] == 0
+
+
+def test_unit_absent_from_the_reading_snapshot_is_never_dropped(tmp_path):
+    us = base_units()
+    sha = write_snapshot(tmp_path, "2026-12-13", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                         taken="2026-12-13T00:00:00Z")
+    later = us[1:]
+    write_snapshot(tmp_path, "2026-12-20", later, [citation(u) for u in later],
+                   [verdict_row(u) for u in later], prev=sha)
+    t = compute.build(tmp_path, "2026-12-20", "f" * 40, PINS)
+    assert t["unknown_units"] == [{"slug": "2026-unit-0000", "cohort": "2026-09",
+                                   "inputs": ["unit record (absent from the reading snapshot 2026-12-20)"]}]
+
+
+def test_comparison_pair_uses_only_the_common_conditions(tmp_path):
+    sep = [unit(i, "2026-09-01T00:00:00Z", phases=2, shipped="2026-09-10T00:00:00Z") for i in range(40)]
+    aug = [unit(100 + i, "2026-08-01T00:00:00Z", phases=2, shipped="2026-08-05T00:00:00Z") for i in range(12)]
+    verds = [verdict_row(u, [("2026-09-20T00:00:00Z", "sampled", "refuted" if i < 4 else "survived", 5000)])
+             for i, u in enumerate(sep)] + [verdict_row(u) for u in aug]
+    t = build(tmp_path, sep + aug, verds=verds)
+    readings, pair = t["comparison"]["readings"], t["comparison"]["pairs"][0]
+    assert "d" in readings["2026-09"]["conditions"] and "d" not in readings["2026-08"]["conditions"]
+    assert "d" not in pair["conditions_used"]
+    assert pair["cells"]["2026-09"]["2"]["d"] == "not applied"
+    assert pair["cells"]["2026-09"]["2"]["rate"] == pytest.approx(1.0)
+
+
+def test_null_slot_hours_reads_unknown(tmp_path):
+    t = build(tmp_path, base_units(), extra={"slot-hours": [{"as_of": "x", "groups": [{"slot_hours": None}]}]})
+    assert t["guards"]["slot_hours_per_successful_unit"].startswith("UNKNOWN")
+
+
+def test_readable_file_with_no_sha_is_refused(tmp_path):
+    us = base_units()
+    write_snapshot(tmp_path, "2026-12-20", us, [citation(u) for u in us], [verdict_row(u) for u in us])
+    mp = tmp_path / "2026-12-20" / "manifest.json"
+    m = json.loads(mp.read_text())
+    m["files"]["verdicts"]["sha256"] = None
+    mp.write_text(json.dumps(m))
+    with pytest.raises(SystemExit, match="no sha256"):
+        compute.build(tmp_path, "2026-12-20", "f" * 40, PINS)
+
+
+def test_unlisted_file_is_not_read_and_corrupt_non_member_is_ignored(tmp_path):
+    us = base_units() + [unit(60, "2026-09-01T00:00:00Z", status="superseded")]
+    write_snapshot(tmp_path, "2026-12-20", us, [citation(u) for u in us], [verdict_row(u) for u in us])
+    edges = [{"work_unit_id": us[-1]["id"], "successor_work_unit_id": us[0]["id"]}]
+    (tmp_path / "2026-12-20" / "edges.jsonl").write_text(json.dumps(edges[0]) + "\n")
+    write_snapshot(tmp_path, "2026-11-01", us, [], [])
+    (tmp_path / "2026-11-01" / "verdicts.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
+    t = compute.build(tmp_path, "2026-12-20", "f" * 40, PINS)
+    assert t["out_lists"]["counted_under_successor"] == []
+    assert t["reconciliation"]["out"]["unknown"] == 1
+
+
+def test_intake_class_from_the_last_snapshot_before_authored(tmp_path):
+    us = [unit(80, "2026-12-14T00:00:00Z", shipped="2026-12-15T00:00:00Z", repos=["r"]),
+          unit(81, "2026-12-14T00:00:00Z", shipped="2026-12-15T00:00:00Z", repos=["x"]),
+          unit(82, "2026-12-14T00:00:00Z", shipped="2026-12-15T00:00:00Z", repos=["y"])]
+    intake = [{"repo": "o/r", "repo_intake": {"verdict": "LAUNCH"}},
+              {"repo": "o/x", "repo_intake": {"verdict": "HOLD"}},
+              {"repo": "o/y", "repo_intake": {"verdict": "UNKNOWN"}}]
+    sha = write_snapshot(tmp_path, "2026-12-13", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                         extra={"intake": intake}, taken="2026-12-13T00:00:00Z")
+    write_snapshot(tmp_path, "2027-01-30", us, [citation(u) for u in us], [verdict_row(u) for u in us],
+                   prev=sha, taken="2027-01-30T00:00:00Z")
+    strata = compute.build(tmp_path, "2027-01-30", "f" * 40, PINS)["strata"]["by_intake_class"]
+    assert set(strata) == {"not held", "unclassified (HOLD; the plan's earliest version is not in the snapshot)",
+                           "unclassified (a declared repository read UNKNOWN)"}
+
+
+def test_table_reproduces_across_processes(tmp_path):
+    import os
+    import subprocess
+    import sys
+    us = base_units()
+    snaps = tmp_path / "snaps"
+    write_snapshot(snaps, "2026-12-20", us, [citation(u) for u in us], [verdict_row(u) for u in us])
+    pins = tmp_path / "pins.json"
+    pins.write_text(json.dumps(PINS))
+    root = Path(compute.__file__).resolve().parent.parent
+    outs = []
+    for seed in ("1", "2"):
+        out = tmp_path / f"out{seed}"
+        subprocess.run([sys.executable, "-m", "horizon.compute", str(snaps), "2026-12-20", "--out", str(out),
+                        "--script-commit", "f" * 40, "--pins", str(pins)], cwd=root, check=True,
+                       env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True)
+        outs.append((out / "table.json").read_bytes())
+    assert outs[0] == outs[1]

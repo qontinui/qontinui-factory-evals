@@ -27,9 +27,10 @@ registrations or the results.
 | `horizon/compute.py` | The level: success per size bucket per monthly cohort (DEFINITIONS.md sections 3 to 7), H50 and H80, the comparison reading, the strata, the guards and the E2 validation, from a snapshot chain under qontinui-dev-notes `ledgers/horizon/snapshots/`. Standard library only, no clock and no network, so a re-run at the same commit on the same snapshot and `pins.json` reproduces `table.json` byte for byte. |
 | `pins/ratified.py` | The pin check: the drift since the ratified versions and one of the four pin states of DEFINITIONS.md section 2, written to `pins.json`, the only way the pin state enters a table. |
 | `weekly/snapshot.py` | The weekly snapshot procedure (plan Phases 1, 3b and 4): takes a snapshot of coord's and the plan library's records into qontinui-dev-notes `ledgers/horizon/snapshots/<date>/`, chains it into `STATUS.md`, and verifies a published one. A snapshot's manifest names this repository, the commit and this path, and `verify` reads the procedure there. Its offline suites are `tests/snapshot_fixes.py` and `tests/snapshot_ledger.py`, run by `tests/test_snapshot_suites.py`. |
+| `weekly/run.py` | The weekly horizon run (plan Phase 3b, run by Phase 4): owner tenant, snapshot, pin check and table, then prints the publish plan to `<scratch>/run.json`. It reads and computes; it publishes nothing and registers no gate. Its recipe is in its docstring. Offline suite: `tests/test_run.py`. |
 | `horizon/publish.py` | Posts a month's page to the plan library as `investigation_report` `factory-horizon-<YYYY-MM>` and reads it back by digest. |
 
-The weekly runner, the replay and the seal client are added by later phases
+The replay and the seal client are added by later phases
 of the plan. Results are written to qontinui-dev-notes
 under `ledgers/horizon/`, never to this repository.
 

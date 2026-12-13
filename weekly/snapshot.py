@@ -2586,7 +2586,7 @@ def read_queue(coord: Coord) -> Source:
     if first is None:
         src.unknown(stop or "no page was read")
         return src.finish()
-    ids = [r.get("work_unit_id") for r in src.rows]
+    ids = [str(r.get("work_unit_id")) for r in src.rows]
     if stop is None and len(set(ids)) != len(ids):
         # Counts can reconcile over a repeated row that hides an omitted one: the joined list must be distinct.
         stop = f"the {pages} page(s) list {len(ids) - len(set(ids))} work unit(s) more than once"
@@ -3572,7 +3572,10 @@ def state_floors(name: str, entry: dict, rows: list) -> list[tuple[str, str]]:
     elif name == "queue":
         if (why := queue_problem(entry)) is not None:
             floors.append(("UNKNOWN", why))
-        ids = [r.get("work_unit_id") for r in rows if isinstance(r, dict)]
+        # Deliberately for every schema, /9 included: coord pages strictly after (arm, work_unit_id), so a unit
+        # listed twice is a list that cannot be trusted whole whichever procedure read it. str(): a tampered id
+        # that is not hashable must read as a FAIL, never crash status or verify.
+        ids = [str(r.get("work_unit_id")) for r in rows if isinstance(r, dict)]
         if len(set(ids)) != len(ids):
             floors.append(("UNKNOWN", f"the file lists {len(ids) - len(set(ids))} work unit(s) more than once"))
     elif name == "edges" and count_of(entry, "detail_successors_unknown"):

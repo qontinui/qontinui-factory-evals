@@ -214,6 +214,8 @@ def test_a_row_repeated_across_pages_is_unknown_even_when_counts_reconcile():
     # status and verify recompute it from the file: an entry rewritten to read ok and whole is below its floor.
     forged = {**entry_of(src), "state": "ok", "reasons": [], "detail_walk_complete": True, "detail_truncated": False}
     assert any("at least UNKNOWN" in p and "more than once" in p for p in snap.recount("queue", forged, src.rows))
+    odd = [{**r, "work_unit_id": ["not", "hashable"]} for r in src.rows[:1]] + src.rows[1:]
+    assert snap.state_floors("queue", forged, odd) is not None  # an unhashable id reads, never raises
 
 
 def test_a_page_refused_mid_walk_is_not_counted():

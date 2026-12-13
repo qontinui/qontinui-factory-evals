@@ -2543,7 +2543,6 @@ def read_queue(coord: Coord) -> Source:
         if not isinstance(doc.get("selected"), list) or not isinstance(doc.get("recheck"), list):
             stop = f"page {pages + 1}: the answer carries no selected and recheck lists"
             break
-        pages += 1
         if first is None:
             first = doc
             sel0, rec0 = count(doc.get("selected_total")), count(doc.get("recheck_total"))
@@ -2552,11 +2551,12 @@ def read_queue(coord: Coord) -> Source:
         else:
             for key in ("selection_digest", "selected_total", "recheck_total"):
                 if doc.get(key) != first.get(key):
-                    stop = (f"page {pages}: {key} {str(doc.get(key))[:70]} is not page 1's "
+                    stop = (f"page {pages + 1}: {key} {str(doc.get(key))[:70]} is not page 1's "
                             f"{str(first.get(key))[:70]}: coord's selection moved mid-walk")
                     break
             if stop is not None:
                 break
+        pages += 1  # counted once its rows are joined: a page refused above holds no row in the file
         if not isinstance(doc.get("selection_digest"), str) or not doc.get("selection_digest"):
             stop = f"page {pages}: the answer carries no selection_digest, so the pages cannot be joined"
             break
@@ -2586,6 +2586,11 @@ def read_queue(coord: Coord) -> Source:
     if first is None:
         src.unknown(stop or "no page was read")
         return src.finish()
+    ids = [r.get("work_unit_id") for r in src.rows]
+    if stop is None and len(set(ids)) != len(ids):
+        # Counts can reconcile over a repeated row that hides an omitted one: the joined list must be distinct.
+        stop = f"the {pages} page(s) list {len(ids) - len(set(ids))} work unit(s) more than once"
+        complete = False
     src.extra = {"window_requested": QUEUE_WINDOW, "window": first.get("window"),
                  "generated_at": first.get("generated_at"), "population_query_id": first.get("population_query_id"),
                  "effective_rate_bp": first.get("effective_rate_bp"),

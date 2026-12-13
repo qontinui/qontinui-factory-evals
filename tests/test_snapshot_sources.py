@@ -195,6 +195,29 @@ def test_failed_page_mid_walk_is_unknown_never_partial():
     assert len(src.rows) == 200 and src.extra["walk_complete"] is False
 
 
+def test_a_row_repeated_across_pages_is_unknown_even_when_counts_reconcile():
+    # Page 2 repeats a row of page 1 and omits one: the counts still add up, the list is not whole.
+    inner = paged_queue(150)
+    first_page = {}
+
+    def answer(params):
+        status, doc = inner.answers["/coord/verification/queue"](params)
+        if "cursor" not in params:
+            first_page["row"] = doc["selected"][0]
+        else:
+            doc["selected"][0] = first_page["row"]
+        return status, doc
+
+    src = snap.read_queue(FakeCoord({"/coord/verification/queue": answer}))
+    assert src.state == "UNKNOWN" and src.extra["walk_complete"] is False and src.extra["truncated"] is True
+    assert any("more than once" in r for r in src.reasons), src.reasons
+
+
+def test_a_page_refused_mid_walk_is_not_counted():
+    src = snap.read_queue(paged_queue(250, digest_at=2))
+    assert src.extra["pages"] == 1 and len(src.rows) == 100
+
+
 def test_walk_longer_than_the_totals_allow_stops():
     loop = FakeCoord({"/coord/verification/queue": lambda params: (200, queue_doc(
         next_cursor="vq:again", walk_complete=None, truncated=True))})
@@ -485,8 +508,8 @@ def queue_rows(selected_ids):
             for uid in selected_ids]
 
 
-def build_with_queue(tmp_path, us, verds, rows, *, truncated=False, window_from="2025-12-20T00:00:00Z"):
-    th.build(tmp_path, us, verds=verds, extra={"queue": rows})
+def build_with_queue(tmp_path, us, verds, rows, *, truncated=False, window_from="2025-12-20T00:00:00Z", schema=None):
+    th.build(tmp_path, us, verds=verds, extra={"queue": rows}, **({"schema": schema} if schema else {}))
     manifest_path = tmp_path / "2026-12-20" / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["files"]["queue"].update(detail_truncated=truncated,
@@ -502,6 +525,16 @@ def test_completion_counts_drawn_units_not_yet_verified(tmp_path):
     assert c["d"] == "applied"
     assert c["completion"] == {"verified": 30, "drawn_not_verified": 5, "share": pytest.approx(30 / 35)}
     assert c["requested_first"] == {"units": 0, "listed_as_drawn": 0, "not_listed": 0, "draw_unknown": 0}
+
+
+def test_a_schema_10_snapshot_reads_completion_as_a_number(tmp_path):
+    # The plan's done-when: a whole paged walk (truncated false) in a horizon-snapshot/10 snapshot gives section
+    # 6.2's completion a number for a (d)-applied cohort, and compute reads its edges per unit, not per edge.
+    us, verds = d_applied_units()
+    t = build_with_queue(tmp_path, us, verds, queue_rows([u["id"] for u in us[30:35]]), schema="horizon-snapshot/10")
+    c = t["cohorts"]["2026-09"]["cells"]["2"]
+    assert c["d"] == "applied"
+    assert c["completion"] == {"verified": 30, "drawn_not_verified": 5, "share": pytest.approx(30 / 35)}
 
 
 def test_truncated_queue_makes_completion_unknown(tmp_path):

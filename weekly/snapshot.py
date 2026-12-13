@@ -2556,10 +2556,10 @@ def read_queue(coord: Coord) -> Source:
                     break
             if stop is not None:
                 break
-        pages += 1  # counted once its rows are joined: a page refused above holds no row in the file
         if not isinstance(doc.get("selection_digest"), str) or not doc.get("selection_digest"):
-            stop = f"page {pages}: the answer carries no selection_digest, so the pages cannot be joined"
+            stop = f"page {pages + 1}: the answer carries no selection_digest, so the pages cannot be joined"
             break
+        pages += 1  # counted once its rows are joined: a page refused above holds no row in the file
         for lst in ("recheck", "selected"):
             for item in doc[lst]:
                 src.rows.append({**item, "list": lst} if isinstance(item, dict) else {"list": lst, "item": item})
@@ -3572,6 +3572,9 @@ def state_floors(name: str, entry: dict, rows: list) -> list[tuple[str, str]]:
     elif name == "queue":
         if (why := queue_problem(entry)) is not None:
             floors.append(("UNKNOWN", why))
+        ids = [r.get("work_unit_id") for r in rows if isinstance(r, dict)]
+        if len(set(ids)) != len(ids):
+            floors.append(("UNKNOWN", f"the file lists {len(ids) - len(set(ids))} work unit(s) more than once"))
     elif name == "edges" and count_of(entry, "detail_successors_unknown"):
         floors.append(("partial", f"{entry['detail_successors_unknown']} supersedes edges whose successor is UNKNOWN"))
     elif name in DOCUMENT_SOURCES and rows and isinstance(rows[0], dict) and rows[0].get("degraded") is True:

@@ -211,11 +211,16 @@ def test_a_row_repeated_across_pages_is_unknown_even_when_counts_reconcile():
     src = snap.read_queue(FakeCoord({"/coord/verification/queue": answer}))
     assert src.state == "UNKNOWN" and src.extra["walk_complete"] is False and src.extra["truncated"] is True
     assert any("more than once" in r for r in src.reasons), src.reasons
+    # status and verify recompute it from the file: an entry rewritten to read ok and whole is below its floor.
+    forged = {**entry_of(src), "state": "ok", "reasons": [], "detail_walk_complete": True, "detail_truncated": False}
+    assert any("at least UNKNOWN" in p and "more than once" in p for p in snap.recount("queue", forged, src.rows))
 
 
 def test_a_page_refused_mid_walk_is_not_counted():
     src = snap.read_queue(paged_queue(250, digest_at=2))
     assert src.extra["pages"] == 1 and len(src.rows) == 100
+    no_digest = snap.read_queue(FakeCoord({"/coord/verification/queue": (200, queue_doc(selection_digest=None))}))
+    assert no_digest.state == "UNKNOWN" and no_digest.extra["pages"] == 0 and no_digest.rows == []
 
 
 def test_walk_longer_than_the_totals_allow_stops():

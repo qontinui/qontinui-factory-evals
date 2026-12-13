@@ -43,8 +43,10 @@ checkout holding the commit: a public repository, so any clone fetched past it) 
 compares its sha256: without --evals-root that check is UNREADABLE. A
 horizon-snapshot/8 snapshot, taken before the move, verifies as it did: its procedure
 is ledgers/horizon/snapshot.py read off qontinui-dev-notes at the commit that last
-added or modified its manifest. take chains onto either schema, status writes and
-accepts horizon-snapshot/9 only, and verify judges both.
+added or modified its manifest. A horizon-snapshot/9 snapshot was taken here too, with
+an unpaged queue read (see queue below); its procedure is read the same way as a
+horizon-snapshot/10 one. take chains onto any of the three schemas, status writes and
+accepts horizon-snapshot/10 only, and verify judges all three.
 
 The snapshot directory is named by its date, and take refuses an --out whose last
 component is not --date: status writes the STATUS line from the manifest's date
@@ -267,13 +269,12 @@ it with verdicts, so it is core too); at least half of the ten other sources
 every source plan Phase 1 lists but the core; and queue and edges, which plan Phase 3b
 added) are `ok` or `partial`, the plan's S0 stop rule ("fewer than half of the other
 snapshot sources readable" stops), kept as the plan words it. Its margin is thinner than
-ten suggests: reverts and h-build are UNKNOWN in every snapshot (no served door), and queue
-is UNKNOWN by structure whenever coord's selected_total (with recheck_total) exceeds the
-door's 100-row limit, which takes no cursor. While that holds, 3 of the 10 are out before
-any read fails, so at least 5 of the other 7 (tips, interventions, red-main, intake,
-slot-hours, held-rows, edges) must read: at most 2 of those 7 may fail, the same margin of
-2 a horizon-snapshot/8 manifest had (4 of its 8, with 2 out by structure). queue counts in
-the denominator all the same; edges holds exactly one row per
+ten suggests: reverts and h-build are UNKNOWN in every snapshot (no served door), so 2 of
+the 10 are out before any read fails and at least 5 of the other 8 must read. In a
+horizon-snapshot/9 snapshot queue was also UNKNOWN by structure whenever coord's
+selected_total (with recheck_total) exceeded the door's 100-row limit, since that read
+took no cursor; from horizon-snapshot/10 the queue read walks every page, so it is out
+only when a page fails or the walk breaks. queue counts in the denominator all the same; edges holds exactly one row per
 walked unit whose status is archived, obsolete or superseded; and tips holds at least 5 distinct ok finding ids and work-units 5
 slugs, the pool verify samples. A stamp coord serves
 with confidence withheld (`merged_at_state` `uncorroborated`) is counted apart
@@ -443,17 +444,22 @@ through the MCP tools (Phase 3's weekly/run.py) reads those three over HTTP:
     reverts         UNKNOWN: no revert_probe read door is served (qontinui-coord#3502). The run
                     reads that PR's coord land stamp and records it with the UNKNOWN.
     queue           GET /coord/verification/queue?window=365d&limit=100 (coord_verification_queue,
-                    DeviceAgent): the candidates coord's verification lane draws from, one row
-                    per candidate it lists (rechecks first, then the selected), each as served
-                    (work_unit_id, slug, first_ever_shipped_at, selection, bucket,
-                    refuted_verdict_id, claim) with `list` naming its array. The entry records
-                    effective_rate_bp, the window coord answered, population, selected_total,
-                    recheck_total, limit, truncated, and the counts of claims coord could not
-                    read and of units that are not a claim. The door's limit is at most 100 and
-                    it takes no cursor, so the list is whole only when coord answers truncated
-                    false, no claim unreadable, and as many rows as its totals once the
-                    not-a-claim units are out; anything else, a degraded answer or a failed
-                    read is UNKNOWN, and DEFINITIONS section 6.2's requested-first draws and
+                    DeviceAgent), then the same with &cursor=<next_cursor> verbatim until coord
+                    answers next_cursor null: the candidates coord's verification lane draws
+                    from, one row per candidate it lists (rechecks first, then the selected,
+                    each arm in work_unit_id order), each as served (work_unit_id, slug,
+                    first_ever_shipped_at, selection, bucket, refuted_verdict_id, claim) with
+                    `list` naming its array. The entry records page 1's effective_rate_bp,
+                    window, population, selected_total, recheck_total, limit and
+                    selection_digest, the pages walked, walk_complete, truncated (false only
+                    for a whole walk), and the claims coord could not read and the units that
+                    are not a claim, summed over the pages (coord counts a recheck it could
+                    not judge on every page, so that sum is a ceiling; whole needs it 0). The list is whole only when every
+                    page answered 200 under page 1's selection_digest and totals, the last page
+                    said walk_complete true, no claim was unreadable, and the rows match the
+                    totals once the not-a-claim units are out; a failed page, a digest or
+                    total that changes mid-walk, a degraded answer or an early stop is UNKNOWN,
+                    never partial, and DEFINITIONS section 6.2's requested-first draws and
                     completion then read UNKNOWN from it.
     edges           for every walked unit whose status is archived, obsolete or superseded: its
                     plan artifacts, GET /api/v1/plan-library?kind=plan&work_unit_slug=<stem>,
@@ -491,7 +497,7 @@ not be made (a read that failed, a shallow clone, no credential for the sample,
 a coord other than the one the snapshot was read from, a manifest of another
 schema). It resolves the ref to one commit, prints it, and reads STATUS.md, every
 chained manifest and the snapshot's files at that commit; the procedure of a
-horizon-snapshot/9 snapshot at the qontinui-factory-evals commit its manifest names, in
+horizon-snapshot/9 or /10 snapshot at the qontinui-factory-evals commit its manifest names, in
 --evals-root, and of a horizon-snapshot/8 one (ledgers/horizon/snapshot.py) at the
 qontinui-dev-notes commit that last added or modified the snapshot's manifest. It re-hashes every
 chained manifest up to this snapshot's, checks every prev link, the lines' date
@@ -553,27 +559,32 @@ from typing import NamedTuple, TypeGuard
 PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
 # The manifest contract this procedure writes and checks. Bump it whenever an entry's fields or their
 # meaning change: status and verify refuse a manifest of another schema rather than misjudge it.
-SCHEMA = "horizon-snapshot/9"
+SCHEMA = "horizon-snapshot/10"
+# The schema before SCHEMA, taken by this file in the evaluator repo too: the same sources, but its queue entry is one
+# unpaged read of at most QUEUE_LIMIT candidates (whole only when coord answered truncated false). verify judges it.
+EVALS_PREV_SCHEMA = "horizon-snapshot/9"
+# The schemas whose procedure lives in the evaluator repo, read at the commit the manifest names.
+EVALS_SCHEMAS = (SCHEMA, EVALS_PREV_SCHEMA)
 # The contract of the snapshots qontinui-dev-notes' copy of this procedure (ledgers/horizon/snapshot.py) took
 # before it moved here: their sources are SOURCES_BY_SCHEMA's, and their procedure is read off the
 # qontinui-dev-notes commit that added their manifest. verify judges both; take and status write and accept SCHEMA.
 LEGACY_SCHEMA = "horizon-snapshot/8"
-JUDGED_SCHEMAS = (SCHEMA, LEGACY_SCHEMA)
+JUDGED_SCHEMAS = (SCHEMA, EVALS_PREV_SCHEMA, LEGACY_SCHEMA)
 # The plan phases that take a snapshot: Phase 1's baseline and Phase 4's weekly run.
 TAKE_PHASES = (1, 4)
-PREV_SCHEMAS = (SCHEMA, LEGACY_SCHEMA)  # the schemas take reads a previous snapshot's ids and tenant from
+PREV_SCHEMAS = (SCHEMA, EVALS_PREV_SCHEMA, LEGACY_SCHEMA)  # the schemas take reads a previous snapshot's ids and tenant from
 COORD = os.environ.get("COORD_HTTP_URL", "https://coord.qontinui.io").rstrip("/")
 # The qontinui-web api the plan library is read through (the edges source). Like COORD_HTTP_URL, another may be
 # named, but only as https://host[:port].
 PLAN_LIBRARY_API = os.environ.get("PLAN_LIBRARY_API_URL", "https://api.qontinui.io").rstrip("/")
 PLAN_LIBRARY_PATH = "/api/v1/plan-library"
-# Where this procedure lives, and where it lived for LEGACY_SCHEMA snapshots: a SCHEMA manifest records the repo, the
+# Where this procedure lives, and where it lived for LEGACY_SCHEMA snapshots: an EVALS_SCHEMAS manifest records the repo, the
 # commit and the path, and verify reads the file there; a LEGACY_SCHEMA one was read off qontinui-dev-notes.
 EVALS_REPO = "qontinui/qontinui-factory-evals"
 PROCEDURE_PATH = "weekly/snapshot.py"
 LEGACY_PROCEDURE_PATH = "ledgers/horizon/snapshot.py"
 QUEUE_WINDOW = "365d"  # coord_verification_queue's window: a year, so every candidate a weekly run can see is in it
-QUEUE_LIMIT = 100  # the door's maximum (MAX_QUEUE_LIMIT); it takes no cursor
+QUEUE_LIMIT = 100  # the door's per-page maximum (MAX_QUEUE_LIMIT); the walk pages with next_cursor until it is null
 ENDED_STATUSES = ("archived", "obsolete", "superseded")  # the unit statuses whose successor DEFINITIONS 6.1 reads
 JWT_FILE = os.path.expanduser("~/.qontinui/coord-device-jwt")
 # The five patterns that follow, like SNAPSHOT_LINE_RE, TS_RE and verify's chain-line pattern, are matched (re.match)
@@ -2442,25 +2453,39 @@ def queue_counts(rows: list) -> dict:
 
 
 def queue_problem(entry: dict) -> str | None:
-    """Why a queue entry does not record coord's candidate list whole, or None. coord serves at most `limit`
-    candidates and no cursor, and says truncated when recheck_total + selected_total exceed it; it also drops a
-    drawn candidate whose claim it could not read (claims_unreadable). So the list is whole only when the entry
-    records truncated false, totals that do not exceed the limit, a count of unreadable claims of 0, and as many
-    selected rows as selected_total (and recheck rows as recheck_total) once the claims coord could not make are
-    taken out. Read from the entry's detail_ fields, which recount checks against the file, so status and verify
-    recompute it."""
+    """Why a queue entry does not record coord's candidate list whole, or None. Read from the entry's detail_
+    fields, which recount checks against the file, so status and verify recompute it.
+
+    A SCHEMA entry is a paged walk (it records detail_pages): coord serves at most `limit` candidates a page and a
+    next_cursor until the last, so the list is whole only when the walk reached coord's last page
+    (walk_complete true, which take records only when every page answered 200 under one selection_digest and the
+    same totals), truncated false, no claim coord could not read on any page, and as many selected and recheck
+    rows as coord's totals once the not-a-claim units are out. An EVALS_PREV_SCHEMA entry is one unpaged read of
+    at most `limit` candidates: whole only when coord answered truncated false over totals within the limit, with
+    the same claim and count checks."""
     sel, rec, limit = (entry.get("detail_selected_total"), entry.get("detail_recheck_total"),
                        entry.get("detail_limit"))
     truncated, unreadable, not_claim = (entry.get("detail_truncated"), entry.get("detail_claims_unreadable"),
                                         entry.get("detail_not_a_claim"))
     if not (is_count(sel) and is_count(rec) and is_count(limit)):
         return "the entry records no selected_total, recheck_total and limit counts"
-    if truncated is not False:
-        return (f"coord answered truncated {str(truncated)[:20]}: {sel} selected and {rec} recheck candidates over "
-                f"the door's limit {limit}, and the door takes no cursor, so the candidates past the limit are not "
-                "listed")
-    if sel + rec > limit:
-        return f"the entry records truncated false over {sel} + {rec} candidates, more than its limit {limit}"
+    paged = "detail_pages" in entry
+    if paged:
+        pages, complete = entry.get("detail_pages"), entry.get("detail_walk_complete")
+        if not is_count(pages) or not pages:
+            return f"the entry records a paged walk of {str(pages)[:20]} pages"
+        if complete is not True:
+            return (f"the walk did not reach coord's last page (walk_complete {str(complete)[:20]} after {pages} "
+                    f"page(s) of at most {limit}), so the candidates past it are not listed")
+        if truncated is not False:
+            return f"the walk records truncated {str(truncated)[:20]} beside walk_complete true"
+    else:
+        if truncated is not False:
+            return (f"coord answered truncated {str(truncated)[:20]}: {sel} selected and {rec} recheck candidates "
+                    f"over the door's limit {limit}, and this read did not page, so the candidates past the limit "
+                    "are not listed")
+        if sel + rec > limit:
+            return f"the entry records truncated false over {sel} + {rec} candidates, more than its limit {limit}"
     if not is_count(unreadable) or unreadable:
         return f"coord could not read {unreadable} drawn candidates' claims and left them out of the list"
     listed = entry.get("detail_listed_by_list")
@@ -2473,49 +2498,112 @@ def queue_problem(entry: dict) -> str | None:
 
 def read_queue(coord: Coord) -> Source:
     """coord's verification queue: the candidates its lane draws from, as coord_verification_queue's HTTP twin
-    serves them (DeviceAgent; work_unit_verification.rs queue_response). One row per candidate listed, in coord's
-    order (rechecks first), each as served with `list` naming the array it came in."""
+    serves them (DeviceAgent; work_unit_verification.rs queue_response), walked page by page. Each page carries
+    `limit` candidates at most (rechecks first, then the selected, each arm in work_unit_id order) and a
+    next_cursor, passed back verbatim until it is null. One row per candidate listed, in coord's order, each as
+    served with `list` naming the array it came in.
+
+    The walk is whole only when every page answers 200, not degraded, under the selection_digest and totals of the
+    first page, and the last page says walk_complete true: a page that fails, a digest or total that changes
+    mid-walk (coord's selection moved, and joining the pages would mix two selections), a cursor coord refuses, or
+    a walk longer than the totals allow stops it, and the entry records walk_complete false and the source is
+    UNKNOWN, never partial: DEFINITIONS section 6.2 needs the whole draw or nothing."""
     src = Source("queue", f"GET /coord/verification/queue (coord_verification_queue) window={QUEUE_WINDOW} "
-                          f"limit={QUEUE_LIMIT}, the door's maximum; it takes no cursor")
-    src.query = {"window": QUEUE_WINDOW, "limit": QUEUE_LIMIT}
-    status, doc = coord.get("/coord/verification/queue", {"window": QUEUE_WINDOW, "limit": str(QUEUE_LIMIT)},
-                            door="verification-queue")
-    if status != 200 or not isinstance(doc, dict):
-        src.unknown(f"http {status}: {str(doc)[:300]}")
-        return src.finish()
-    if doc.get("degraded") is not False:
-        # coord could not look (selected null): never an empty queue.
-        src.unknown(f"coord answered degraded {str(doc.get('degraded'))[:20]}: {str(doc.get('reason'))[:300]}")
-        return src.finish()
-    if not isinstance(doc.get("selected"), list) or not isinstance(doc.get("recheck"), list):
-        src.unknown("the answer carries no selected and recheck lists")
-        return src.finish()
-    for lst in ("recheck", "selected"):
-        for item in doc[lst]:
-            src.rows.append({**item, "list": lst} if isinstance(item, dict) else {"list": lst, "item": item})
+                          f"limit={QUEUE_LIMIT} a page, next_cursor passed back verbatim until null")
+    src.query = {"window": QUEUE_WINDOW, "limit": QUEUE_LIMIT, "paged": "cursor"}
 
     def count(value: object) -> int | None:
         return value if is_count(value) else None
 
-    def claims(key: str) -> int | None:
-        block = doc.get(key)
+    def claims(page: dict, key: str) -> int | None:
+        block = page.get(key)
         return count(block.get("count")) if isinstance(block, dict) else None
 
-    src.extra = {"window_requested": QUEUE_WINDOW, "window": doc.get("window"),
-                 "generated_at": doc.get("generated_at"), "population_query_id": doc.get("population_query_id"),
-                 "effective_rate_bp": doc.get("effective_rate_bp"), "configured_rate_bp": doc.get("configured_rate_bp"),
-                 "rate_source": doc.get("rate_source"), "surge_reason": doc.get("surge_reason"),
-                 "population": doc.get("population"), "already_verdicted": doc.get("already_verdicted"),
-                 "selected_total": count(doc.get("selected_total")), "recheck_total": count(doc.get("recheck_total")),
-                 "limit": count(doc.get("limit")), "truncated": doc.get("truncated"),
-                 "claims_unreadable": claims("claims_unreadable"), "not_a_claim": claims("not_a_claim"),
+    first: dict | None = None
+    pages = 0
+    cursor: str | None = None
+    complete = False
+    stop: str | None = None
+    unreadable_sum: int | None = 0
+    not_claim_sum: int | None = 0
+    max_pages: int | None = None
+    while True:
+        params = {"window": QUEUE_WINDOW, "limit": str(QUEUE_LIMIT)}
+        if cursor is not None:
+            params["cursor"] = cursor
+        status, doc = coord.get("/coord/verification/queue", params, door="verification-queue")
+        if status != 200 or not isinstance(doc, dict):
+            stop = f"page {pages + 1}: http {status}: {str(doc)[:300]}"
+            break
+        if doc.get("degraded") is not False:
+            # coord could not look (selected null): never an empty queue.
+            stop = (f"page {pages + 1}: coord answered degraded {str(doc.get('degraded'))[:20]}: "
+                    f"{str(doc.get('reason'))[:300]}")
+            break
+        if not isinstance(doc.get("selected"), list) or not isinstance(doc.get("recheck"), list):
+            stop = f"page {pages + 1}: the answer carries no selected and recheck lists"
+            break
+        pages += 1
+        if first is None:
+            first = doc
+            sel0, rec0 = count(doc.get("selected_total")), count(doc.get("recheck_total"))
+            if sel0 is not None and rec0 is not None:
+                max_pages = (sel0 + rec0) // QUEUE_LIMIT + 1
+        else:
+            for key in ("selection_digest", "selected_total", "recheck_total"):
+                if doc.get(key) != first.get(key):
+                    stop = (f"page {pages}: {key} {str(doc.get(key))[:70]} is not page 1's "
+                            f"{str(first.get(key))[:70]}: coord's selection moved mid-walk")
+                    break
+            if stop is not None:
+                break
+        if not isinstance(doc.get("selection_digest"), str) or not doc.get("selection_digest"):
+            stop = f"page {pages}: the answer carries no selection_digest, so the pages cannot be joined"
+            break
+        for lst in ("recheck", "selected"):
+            for item in doc[lst]:
+                src.rows.append({**item, "list": lst} if isinstance(item, dict) else {"list": lst, "item": item})
+        u, n = claims(doc, "claims_unreadable"), claims(doc, "not_a_claim")
+        unreadable_sum = None if u is None or unreadable_sum is None else unreadable_sum + u
+        not_claim_sum = None if n is None or not_claim_sum is None else not_claim_sum + n
+        nxt = doc.get("next_cursor")
+        if nxt is None:
+            if doc.get("walk_complete") is not True or doc.get("truncated") is not False:
+                stop = (f"page {pages}: next_cursor null beside walk_complete {str(doc.get('walk_complete'))[:20]} "
+                        f"and truncated {str(doc.get('truncated'))[:20]}")
+            else:
+                complete = True
+            break
+        if not isinstance(nxt, str) or not nxt:
+            stop = f"page {pages}: next_cursor {str(nxt)[:40]} is not a cursor"
+            break
+        if max_pages is None or pages >= max_pages:
+            stop = (f"page {pages}: coord served another next_cursor past the {max_pages} page(s) its totals "
+                    "allow, so the walk stopped rather than loop")
+            break
+        cursor = nxt
+
+    if first is None:
+        src.unknown(stop or "no page was read")
+        return src.finish()
+    src.extra = {"window_requested": QUEUE_WINDOW, "window": first.get("window"),
+                 "generated_at": first.get("generated_at"), "population_query_id": first.get("population_query_id"),
+                 "effective_rate_bp": first.get("effective_rate_bp"),
+                 "configured_rate_bp": first.get("configured_rate_bp"),
+                 "rate_source": first.get("rate_source"), "surge_reason": first.get("surge_reason"),
+                 "population": first.get("population"), "already_verdicted": first.get("already_verdicted"),
+                 "selected_total": count(first.get("selected_total")),
+                 "recheck_total": count(first.get("recheck_total")),
+                 "limit": count(first.get("limit")), "truncated": False if complete else True,
+                 "pages": pages, "walk_complete": complete, "selection_digest": first.get("selection_digest"),
+                 "claims_unreadable": unreadable_sum, "not_a_claim": not_claim_sum,
                  **queue_counts(src.rows)}
-    why = queue_problem({f"detail_{k}": v for k, v in src.extra.items()})
+    why = stop if stop is not None else queue_problem({f"detail_{k}": v for k, v in src.extra.items()})
     if why is not None:
         src.unknown(f"{why}: the candidate list is not whole, so DEFINITIONS section 6.2's requested-first draws "
                     "and completion read UNKNOWN from it")
-    log(f"queue: {len(src.rows)} candidates listed; selected_total {src.extra['selected_total']}, recheck_total "
-        f"{src.extra['recheck_total']}, limit {src.extra['limit']}, truncated {src.extra['truncated']}")
+    log(f"queue: {len(src.rows)} candidates listed over {pages} page(s); selected_total "
+        f"{src.extra['selected_total']}, recheck_total {src.extra['recheck_total']}, walk_complete {complete}")
     return src.finish()
 
 
@@ -2859,14 +2947,15 @@ def load_prev(dirs: list[str]) -> Prev:
 
 
 # The S0 stop rule's other snapshot sources: every source plan Phase 1 lists but the core, and the two plan Phase 3b
-# added (the verification queue and the supersedes edges of the ended units). queue sits in the denominator even while
-# it is UNKNOWN by structure (selected_total + recheck_total over the door's 100-row limit): with reverts and h-build
-# never read, 5 of the remaining 7 must then read. The margin arithmetic is in the module docstring's completeness rule.
+# added (the verification queue and the supersedes edges of the ended units). queue walks every page from
+# horizon-snapshot/10, so it is out only when the walk breaks; with reverts and h-build never read, 5 of the remaining
+# 8 must read. The margin arithmetic is in the module docstring's completeness rule.
 LEGACY_OTHER_SOURCES = ("tips", "interventions", "reverts", "red-main", "intake", "slot-hours", "h-build", "held-rows")
 OTHER_SOURCES = (*LEGACY_OTHER_SOURCES, "queue", "edges")
 SOURCES = (*CORE_ENTRIES, *OTHER_SOURCES)  # the entries a manifest's files holds: each one, and no other
 # Each judged schema's other sources and sources: a LEGACY_SCHEMA manifest holds the eight, and no queue or edges.
-OTHER_SOURCES_BY_SCHEMA = {SCHEMA: OTHER_SOURCES, LEGACY_SCHEMA: LEGACY_OTHER_SOURCES}
+OTHER_SOURCES_BY_SCHEMA = {SCHEMA: OTHER_SOURCES, EVALS_PREV_SCHEMA: OTHER_SOURCES,
+                           LEGACY_SCHEMA: LEGACY_OTHER_SOURCES}
 SOURCES_BY_SCHEMA = {schema: (*CORE_ENTRIES, *others) for schema, others in OTHER_SOURCES_BY_SCHEMA.items()}
 # The sources no served door lets this procedure read: take writes each as an UNKNOWN entry with no file.
 UNREAD_SOURCES = ("reverts", "h-build")
@@ -4220,8 +4309,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if sha is None:
         return report([("UNREADABLE", why)])
     pinned: str = sha
-    print(f"ref {args.ref} = {pinned}; every file below is read at that commit; the procedure of a {SCHEMA} snapshot "
-          f"at the {EVALS_REPO} commit its manifest names, in --evals-root, and that of a {LEGACY_SCHEMA} one "
+    print(f"ref {args.ref} = {pinned}; every file below is read at that commit; the procedure of a {' or '.join(EVALS_SCHEMAS)} "
+          f"snapshot at the {EVALS_REPO} commit its manifest names, in --evals-root, and that of a {LEGACY_SCHEMA} one "
           f"({LEGACY_PROCEDURE_PATH}) at the commit that last added or modified the snapshot's manifest")
     results: list[tuple[str, str]] = []
 
@@ -4242,7 +4331,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         parsed = parse_manifest(manifest_bytes) if manifest_bytes is not None else None
         script_bytes = None
         published = ""
-        if parsed is not None and parsed.get("schema") == SCHEMA:
+        if parsed is not None and parsed.get("schema") in EVALS_SCHEMAS:
             # The procedure lives in the evaluator repo: read at the commit the manifest names, which pins its bytes
             # whatever any later commit or this ref holds.
             procedure = parsed.get("procedure")

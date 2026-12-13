@@ -27,10 +27,12 @@ input the snapshot does not carry apply nothing in its place:
   row whose state is not ok, an ended unit with no row there, or an edge
   whose successor could not be read leaves that unit's successor UNKNOWN.
 * The requested-first draw and completion (section 6.2) read
-  `queue.jsonl.gz` (snapshot schema 9). Without it, in every snapshot of the
-  chain for requested-first and in the reading snapshot for completion, both
-  read UNKNOWN beside `f`. A queue read is whole only when its entry is ok
-  and records `truncated` false; one that is not makes completion UNKNOWN,
+  `queue.jsonl.gz` (snapshot schema 9 or later; from schema 10 the read walks
+  every page of the door and records `truncated` false only for a whole walk).
+  Without it, in every snapshot of the chain for requested-first and in the
+  reading snapshot for completion, both read UNKNOWN beside `f`. A queue read
+  is whole only when its entry is ok and records `truncated` false; one that
+  is not makes completion UNKNOWN,
   and gives no reading of a requested-first unit's draw.
 
 Two numerical conventions, stated because they decide outputs:
@@ -242,7 +244,7 @@ def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
     return snaps[-1]
 
 
-PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9",)  # one edges row per ended unit
+PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9", "horizon-snapshot/10")  # one edges row per ended unit
 PER_EDGE_SCHEMAS = (None, "horizon-snapshot/8")  # one row per edge (no manifest schema: a hand-built fixture)
 
 

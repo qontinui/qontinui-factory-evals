@@ -875,7 +875,7 @@ class Universe:
         return 404, {"error": f"unexpected {path}"}
 
     def queue_answer(self):
-        """coord's verification queue over the six units: two selected, none truncated."""
+        """coord's verification queue over the six units: two selected, on one page (the last)."""
         items = [{"work_unit_id": u["id"], "slug": u["slug"], "first_ever_shipped_at": u["created_at"],
                   "selection": "random", "bucket": "S", "refuted_verdict_id": None, "claim": {"slug": u["slug"]}}
                  for u in self.units[:2]]
@@ -884,8 +884,8 @@ class Universe:
                 "population_query_id": "q", "effective_rate_bp": 1000, "configured_rate_bp": 1000,
                 "rate_source": "default", "surge_reason": None, "population": 6, "already_verdicted": 0,
                 "selected_total": 2, "recheck_total": 0, "selected": items, "recheck": [], "limit": 100,
-                "truncated": False, "claims_unreadable": {"count": 0, "first": []},
-                "not_a_claim": {"count": 0, "first": []}}
+                "truncated": False, "next_cursor": None, "walk_complete": True, "selection_digest": "d" * 64,
+                "claims_unreadable": {"count": 0, "first": []}, "not_a_claim": {"count": 0, "first": []}}
 
     def tool(self, name, arguments):
         if name == "coord_pr_status":
@@ -3475,8 +3475,10 @@ check(snap.recount("tips", whole_tip, tip_rows[:1]) == []
       "R6-1/A1 a tips entry reading ok beside a chain gap, a union gap, or no union record fails")
 
 # R6-2: the contract change is a schema bump, and take chains onto this schema only
-check(snap.SCHEMA == "horizon-snapshot/9" and snap.LEGACY_SCHEMA == "horizon-snapshot/8"
-      and snap.PREV_SCHEMAS == (snap.SCHEMA, snap.LEGACY_SCHEMA) and snap.JUDGED_SCHEMAS == snap.PREV_SCHEMAS
+check(snap.SCHEMA == "horizon-snapshot/10" and snap.EVALS_PREV_SCHEMA == "horizon-snapshot/9"
+      and snap.LEGACY_SCHEMA == "horizon-snapshot/8"
+      and snap.PREV_SCHEMAS == (snap.SCHEMA, snap.EVALS_PREV_SCHEMA, snap.LEGACY_SCHEMA)
+      and snap.JUDGED_SCHEMAS == snap.PREV_SCHEMAS
       and snap.TAKE_PHASES == (1, 4),
       "R6-2/R7/R9/R11/R12/R13 the manifest contract is horizon-snapshot/8. /7 made a card whose pr_state coord does "
       "not document UNKNOWN, took the phase from take's --phase, required state_reasons to be exactly the recomputed "
@@ -3488,7 +3490,8 @@ check(snap.SCHEMA == "horizon-snapshot/9" and snap.LEGACY_SCHEMA == "horizon-sna
       "longer than 10 is a NOTE, reads an empty by-id page whose superseded_by is absent or not a finding uuid as "
       "malformed, and gives a journal held id that is not a uuid the cause id_not_uuid. /9 (plan Phase 3b) records the "
       "procedure's evaluator repo, commit and path, and reads the queue and edges sources; take chains onto /8 and "
-      "verify judges it")
+      "verify judges it. /10 (plan 2026-12-10 Phase 2) walks every page of the queue door by next_cursor and records "
+      "pages, walk_complete and selection_digest; take chains onto /9 and /8 and verify judges both")
 v3 = os.path.join(TMP, "v3", "2026-12-07")
 rewrite_manifest(s1, v3, lambda m: m.update(schema="horizon-snapshot/3"))
 try:

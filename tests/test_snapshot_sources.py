@@ -63,7 +63,8 @@ def queue_doc(**over):
            "window": {"days": 365, "from": "2025-12-10T00:00:00Z", "to": "2026-12-10T00:00:00Z"},
            "population_query_id": "q", "effective_rate_bp": 1500, "configured_rate_bp": 1000, "rate_source": "x",
            "surge_reason": None, "population": 40, "already_verdicted": 3, "selected_total": 1, "recheck_total": 0,
-           "selected": [item], "recheck": [], "limit": 100, "truncated": False,
+           "selected": [item], "recheck": [], "limit": 100, "truncated": False, "next_cursor": None,
+           "walk_complete": True, "selection_digest": "d" * 64,
            "claims_unreadable": {"count": 0, "first": []}, "not_a_claim": {"count": 0, "first": []}}
     doc.update(over)
     return doc
@@ -89,7 +90,8 @@ def test_whole_queue_reads_ok_with_its_recorded_fields():
 
 
 def test_truncated_queue_is_unknown_and_recount_holds_it_there():
-    doc = queue_doc(selected_total=1989, truncated=True, limit=100)
+    # A last page (no next_cursor) that still says truncated: the walk is not whole.
+    doc = queue_doc(selected_total=1989, truncated=True, walk_complete=None, limit=100)
     src = snap.read_queue(FakeCoord({"/coord/verification/queue": (200, doc)}))
     assert src.state == "UNKNOWN"
     assert any("truncated" in r and "requested-first" in r and "completion" in r for r in src.reasons)
@@ -115,6 +117,102 @@ def test_not_a_claim_units_are_counted_out_of_a_whole_list():
     doc = queue_doc(selected_total=2, not_a_claim={"count": 1, "first": ["b (no_citations)"]})
     src = snap.read_queue(FakeCoord({"/coord/verification/queue": (200, doc)}))
     assert src.state == "ok", src.reasons
+
+
+def paged_queue(n_selected: int, n_recheck: int = 0, limit: int = 100, *, digest_at=None, fail_at=None,
+                stop_at=None, total_at=None):
+    """A fake coord serving a queue of n_recheck + n_selected candidates in pages of `limit`, the way
+    queue_response does: rechecks first, a next_cursor on every page but the last, one selection_digest. digest_at,
+    fail_at, stop_at and total_at name a 1-based page that answers with a moved digest, an http 503, a null
+    next_cursor that is not the last page, or a moved selected_total."""
+    ids = [("recheck", f"00000000-0000-4000-8000-{i:012x}") for i in range(n_recheck)]
+    ids += [("selected", f"00000000-0000-4000-9000-{i:012x}") for i in range(n_selected)]
+    pages = [ids[i:i + limit] for i in range(0, len(ids), limit)] or [[]]
+
+    def answer(params):
+        index = int(params["cursor"].split(":")[1]) if "cursor" in params else 0
+        page_no = index + 1
+        if fail_at == page_no:
+            return 503, {"error": "store_unavailable"}
+        last = index == len(pages) - 1 or stop_at == page_no
+        items = {"recheck": [], "selected": []}
+        for lst, uid in pages[index]:
+            items[lst].append({"work_unit_id": uid, "slug": uid[-4:], "first_ever_shipped_at": "2026-12-01T00:00:00Z",
+                               "selection": "recheck" if lst == "recheck" else "sampled", "bucket": "S",
+                               "refuted_verdict_id": None, "claim": {"slug": uid[-4:]}})
+        doc = queue_doc(selected=items["selected"], recheck=items["recheck"], selected_total=n_selected,
+                        recheck_total=n_recheck, limit=limit, truncated=not last,
+                        next_cursor=None if last else f"vq:{index + 1}",
+                        walk_complete=True if last and stop_at is None else None,
+                        selection_digest=("e" if digest_at == page_no else "d") * 64)
+        if total_at == page_no:
+            doc["selected_total"] = n_selected + 1
+        return 200, doc
+
+    return FakeCoord({"/coord/verification/queue": answer})
+
+
+def test_paged_queue_walks_every_page_and_reads_ok():
+    coord = paged_queue(250, 3)
+    src = snap.read_queue(coord)
+    assert src.state == "ok", src.reasons
+    assert [p.get("cursor") for _, p in coord.asked] == [None, "vq:1", "vq:2"]
+    assert all(p["limit"] == "100" and p["window"] == "365d" for _, p in coord.asked)
+    assert len(src.rows) == 253 and len({r["work_unit_id"] for r in src.rows}) == 253
+    assert src.extra["pages"] == 3 and src.extra["walk_complete"] is True and src.extra["truncated"] is False
+    assert src.extra["selection_digest"] == "d" * 64
+    assert src.extra["listed_by_list"] == {"recheck": 3, "selected": 250}
+    entry = entry_of(src)
+    assert snap.queue_problem(entry) is None and snap.recount("queue", entry, src.rows) == []
+
+
+def test_digest_change_mid_walk_is_unknown_never_partial():
+    src = snap.read_queue(paged_queue(250, digest_at=2))
+    assert src.state == "UNKNOWN"
+    assert any("selection_digest" in r and "moved mid-walk" in r for r in src.reasons), src.reasons
+    assert src.extra["walk_complete"] is False and src.extra["truncated"] is True
+    entry = entry_of(src)
+    assert snap.queue_problem(entry) is not None and snap.recount("queue", entry, src.rows) == []
+    forged = {**entry, "state": "ok", "reasons": []}
+    assert any("at least UNKNOWN" in p for p in snap.recount("queue", forged, src.rows))
+
+
+def test_total_change_mid_walk_is_unknown():
+    src = snap.read_queue(paged_queue(250, total_at=3))
+    assert src.state == "UNKNOWN" and any("selected_total" in r for r in src.reasons), src.reasons
+
+
+def test_early_stop_is_unknown_never_partial():
+    # coord answers a null next_cursor on page 2 of 3 without walk_complete: the walk stopped early.
+    src = snap.read_queue(paged_queue(250, stop_at=2))
+    assert src.state == "UNKNOWN" and src.extra["walk_complete"] is False, src.reasons
+    assert any("walk_complete" in r for r in src.reasons), src.reasons
+
+
+def test_failed_page_mid_walk_is_unknown_never_partial():
+    src = snap.read_queue(paged_queue(250, fail_at=3))
+    assert src.state == "UNKNOWN" and any("page 3: http 503" in r for r in src.reasons), src.reasons
+    assert len(src.rows) == 200 and src.extra["walk_complete"] is False
+
+
+def test_walk_longer_than_the_totals_allow_stops():
+    loop = FakeCoord({"/coord/verification/queue": lambda params: (200, queue_doc(
+        next_cursor="vq:again", walk_complete=None, truncated=True))})
+    src = snap.read_queue(loop)
+    assert src.state == "UNKNOWN" and len(loop.asked) == 1, (len(loop.asked), src.reasons)
+    assert any("past the 1 page(s)" in r for r in src.reasons), src.reasons
+
+
+def test_a_schema_9_unpaged_entry_is_judged_by_its_own_rule():
+    # A horizon-snapshot/9 entry records no pages: whole only when coord answered truncated false within the limit.
+    whole = {"detail_selected_total": 1, "detail_recheck_total": 0, "detail_limit": 100, "detail_truncated": False,
+             "detail_claims_unreadable": 0, "detail_not_a_claim": 0, "detail_listed_by_list": {"selected": 1}}
+    assert snap.queue_problem(whole) is None
+    assert "did not page" in snap.queue_problem({**whole, "detail_truncated": True, "detail_selected_total": 150})
+
+
+def test_compute_reads_a_schema_10_snapshot():
+    assert "horizon-snapshot/10" in compute.PER_UNIT_EDGES_SCHEMAS
 
 
 # --- the edges source ------------------------------------------------------------------
@@ -244,7 +342,8 @@ def test_a_reader_that_raises_leaves_an_unknown_entry_with_its_reason():
 
 def test_schema_sources_and_legacy_schema_differ_only_by_queue_and_edges():
     assert snap.SOURCES_BY_SCHEMA[snap.SCHEMA] == (*snap.SOURCES_BY_SCHEMA[snap.LEGACY_SCHEMA], "queue", "edges")
-    assert snap.PREV_SCHEMAS == ("horizon-snapshot/9", "horizon-snapshot/8")
+    assert snap.SOURCES_BY_SCHEMA[snap.EVALS_PREV_SCHEMA] == snap.SOURCES_BY_SCHEMA[snap.SCHEMA]
+    assert snap.PREV_SCHEMAS == ("horizon-snapshot/10", "horizon-snapshot/9", "horizon-snapshot/8")
 
 
 # --- procedure provenance --------------------------------------------------------------

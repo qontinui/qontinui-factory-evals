@@ -17,7 +17,7 @@ RECIPE (a Phase 4 session)
     python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
         [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--api https://api.qontinui.io] \\
         [--week <n>] \\
-        [--work-unit-id <this plan's coord work unit>] [--finding-tenant <uuid>] [--until owner|pins]
+        [--work-unit-id <this plan's coord work unit>] [--finding-tenant <uuid>] [--until owner|pins | --resume]
 
 D is a qontinui-dev-notes checkout and C a qontinui-claude-config checkout
 (its scripts/lib/coord-tenant-credential.sh and scripts/lib/pinned-read.sh
@@ -83,22 +83,68 @@ The week number n is the count of `snapshot:` lines in STATUS.md at R (the
 Phase 1 baseline is one, so the first weekly run is week 1 and registers the
 `... 2` pair); --week overrides it. --until owner stops after step 2, --until
 pins after the pin check (no suite, no take): both are probes and exit 11.
+Each gate's `since` is the snapshot manifest's `taken.started`, on every run,
+so a resumed run prints the same pair an uninterrupted one would; run.json
+records it as gates.since_source.
+
+RESUMING AN INTERRUPTED RUN (--resume)
+======================================
+
+If a run dies after take (killed, the session lost), re-run the SAME command
+with `--resume` on the SAME --scratch, from E at the commit the manifest names
+as procedure.commit; never start a fresh scratch, because a second take costs
+about 30 minutes and reads a later, different coord. Plan
+2026-12-15-horizon-weekly-run-resumes-an-interrupted-run. --resume refuses
+(exit 2) unless the scratch holds one snapshots/<date>/manifest.json, STATUS.md
+and its STATUS.md.pin sidecar (which names R), and unless E's HEAD is the
+manifest's procedure.commit; --until is not allowed with it. --date defaults
+to the scratch's single snapshot, not to today. No suite and no take run. The
+resume restores R from the sidecar and re-checks that STATUS.md hashes to its
+blob at R, then fetches D:
+
+  * the snapshot's manifest is at origin/main: `snapshot.py verify` re-reads it
+    (a failure is exit 12). With its table there too, only the gate pair is
+    printed (`RUN: ok <date> resumed: already published`). Without it, the
+    table is computed and a TABLE-ONLY plan is printed: STATUS.md based on its
+    blob at the fresh origin/main with the `table:` line appended, and the
+    three table files `new`.
+  * otherwise `status` re-checks every snapshot file into STATUS.resume-check.md
+    (a refusal is exit 8: start a fresh scratch, the snapshot is not sound).
+    STATUS.new.md is reused when it equals that check on every line but
+    `chain:`, else the check output replaces it. pins.json is reused when it
+    parses and its door answered, with no coord read at all; else the owner is
+    resolved and the pin check runs. ledger/ is rebuilt and the table computed
+    into tables/<date>.resume: a complete tables/<date> must equal it byte for
+    byte (else exit 10, `resume table differs`), a partial or absent one is
+    replaced by it. Then the same publish plan and gate pair as an
+    uninterrupted run.
+
+run.json's `resume` block says, per artifact, reused | verified | recomputed |
+rebuilt. Before registering the printed gate pair, read coord_gate_list for
+this work unit: the interrupted session may already have registered it, and a
+second registration is a duplicate dispatch. Re-running a printed publish plan
+that was already pushed answers UNCHANGED (plumbing-push.sh), never CONFLICT.
 
 EXIT CODES (every exit path ends with one `RUN: ...` line)
     0  RUN: ok             snapshot, table and publish plan ready
     1  RUN: UNKNOWN        an internal fault (an exception, scrubbed of the bearer), SIGINT or SIGTERM. Nothing
                            to publish, unless the line says the snapshot is publishable: a fault after status
                            wrote STATUS.new.md prints the snapshot's publish plan with the table withheld
-    2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty
+    2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty; under --resume a scratch dir
+                           with no snapshot manifest or no STATUS.md.pin, or E's HEAD not the procedure commit
     3  RUN: STOPPED owner-tenant <refuted|unknown>   finding posted (its id printed)
     4  RUN: STOPPED owner-tenant <refuted|unknown>   finding NOT posted: its body is printed for the caller
     5  RUN: STOPPED dev-notes   the fetch or the read at R failed (a stale R would read an old tip)
     6  RUN: STOPPED suite failed   an offline suite failed; no take
     7  RUN: UNKNOWN take    take exited nonzero (3: an UNKNOWN or SMOKE snapshot; 2: refused)
-    8  RUN: STOPPED status refused   status refused the snapshot or the STATUS chain
+    8  RUN: STOPPED status refused   status refused the snapshot or the STATUS chain (under --resume: the scratch
+                           snapshot is not sound, a fresh scratch and take are needed)
     9  RUN: PARTIAL pins no door answered   snapshot publishable, table withheld, reason posted or printed
-   10  RUN: PARTIAL table   the pin check or compute.py failed; snapshot publishable, table withheld
+   10  RUN: PARTIAL table   the pin check or compute.py failed, or (--resume) a complete table in the scratch dir
+                           differs from the recomputed one; snapshot publishable, table withheld
    11  RUN: ok until=<stage>   a probe run stopped where --until asked
+   12  RUN: UNKNOWN resume verify   --resume found the snapshot at origin/main and `snapshot.py verify` did not pass
+                           it; nothing is printed to publish
 
 EACH CALL WHOSE COORD DOOR WRITES WHEN READ
 ===========================================
@@ -178,6 +224,7 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -193,6 +240,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+def _load_resume():
+    """weekly/resume.py, beside this file. Loaded by path: under `python3 -I` the script's own directory is not on
+    sys.path, and weekly/ is no package."""
+    spec = importlib.util.spec_from_file_location("horizon_weekly_resume", Path(__file__).resolve().parent / "resume.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+resume = _load_resume()
 
 PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
 # coord gate list read 2026-12-10: gates fdaa4c79-238f-45be-9b6e-d0ec01441add ("S0 dispatch: Phase 6") and
@@ -219,6 +279,7 @@ CHECK_SECS = 9 * 86400
 EXIT_OK, EXIT_UNKNOWN, EXIT_REFUSED = 0, 1, 2
 EXIT_OWNER_POSTED, EXIT_OWNER_UNPOSTED, EXIT_DEV_NOTES = 3, 4, 5
 EXIT_SUITE, EXIT_TAKE, EXIT_STATUS, EXIT_NO_DOOR, EXIT_TABLE, EXIT_UNTIL = 6, 7, 8, 9, 10, 11
+EXIT_RESUME_VERIFY = 12
 
 # The owner resolution. ctc_owner_tenant is called directly (never inside $(...), whose subshell would lose
 # CTC_STATE). Fields are NUL-delimited: a note may hold any character but NUL. When the owner is not proven and
@@ -548,11 +609,15 @@ class Run:
         self.status_blob = str(blob.stdout).strip()
         if blob.returncode != 0 or self.status_blob != str(at_ref.stdout).strip():
             raise Stop(EXIT_DEV_NOTES, "RUN: STOPPED dev-notes the STATUS.md read does not hash to its blob at R")
+        self.read_status_lines()
+        self.log(f"run: dev-notes R={self.ref}; STATUS.md blob {self.status_blob}, "
+                 f"{len(self.snapshot_lines)} snapshot line(s)")
+
+    def read_status_lines(self) -> None:
+        """The `snapshot:` and `table:` lines of the STATUS.md read at R (the week number and the month's page)."""
         lines = self.status_in.read_text(encoding="utf-8").splitlines()
         self.snapshot_lines = [m.groups() for m in (SNAPSHOT_LINE.match(ln.rstrip("\r")) for ln in lines) if m]
         self.table_dates = [m.group(1) for m in (TABLE_LINE.match(ln.rstrip("\r")) for ln in lines) if m]
-        self.log(f"run: dev-notes R={self.ref}; STATUS.md blob {self.status_blob}, "
-                 f"{len(self.snapshot_lines)} snapshot line(s)")
 
     def pin_check(self) -> dict:
         pins = self.scratch / "pins.json"
@@ -608,8 +673,8 @@ class Run:
         self.manifest_sha = sha256_file(self.manifest_path)
         self.log(f"run: take complete, manifest {self.manifest_sha}")
 
-    def status(self) -> None:
-        self.status_new = self.scratch / "STATUS.new.md"
+    def status(self, out_name: str = "STATUS.new.md") -> None:
+        self.status_new = self.scratch / out_name
         p = self.run("status", [self.py, "-I", str(self.evals / "weekly/snapshot.py"), "status", "--status-in",
                                 str(self.status_in), "--status-out", str(self.status_new), "--snapshot-dir",
                                 str(self.snap_dir), "--root", str(self.dev_notes), "--ref", self.ref,
@@ -640,25 +705,32 @@ class Run:
         shutil.copytree(self.snap_dir, root / self.date)
         return root
 
-    def compute(self, pins: Path) -> Path | None:
-        out = self.scratch / "tables" / self.date
+    def compute(self, pins: Path, out: Path | None = None) -> Path | None:
+        """The table, written into <out>.partial and renamed to <out> only once whole: a run killed mid-compute
+        never leaves a partial <out> (horizon.compute writes table.json, then table.md, non-atomically)."""
+        out = out or self.scratch / "tables" / self.date
+        partial = out.with_name(out.name + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
         try:
             root = self.ledger()
         except RuntimeError as exc:
             self.report["table_error"] = str(exc)
             return None
         p = self.run("compute", [self.py, "-s", "-E", "-m", "horizon.compute", str(root), self.date, "--out",
-                                 str(out), "--script-commit", self.commit, "--pins", str(pins)], cwd=self.evals)
-        if p.returncode != 0 or not (out / "table.json").is_file():
+                                 str(partial), "--script-commit", self.commit, "--pins", str(pins)], cwd=self.evals)
+        if p.returncode != 0 or not (partial / "table.json").is_file():
             self.report["table_error"] = f"horizon.compute exited {p.returncode}"
             self.log("run: compute failed\n" + self.tail(p))
             return None
-        shutil.copyfile(pins, out / "pins.json")
+        shutil.copyfile(pins, partial / "pins.json")
+        partial.rename(out)
         return out
 
     # --- the plan -----------------------------------------------------------------------------------------------
 
-    def publish_plan(self, table_dir: Path | None, pins: dict | None) -> None:
+    def publish_plan(self, table_dir: Path | None, pins: dict | None, *, snapshot: bool = True) -> None:
+        """The plumbing-push.sh command. `snapshot=False` (a resume whose snapshot is already at origin/main) leaves
+        the snapshot's files out: STATUS.md, then based on its blob at the fresh origin/main, and the table."""
         publish = self.scratch / "publish"
         publish.mkdir(exist_ok=True)
         status_out = publish / "STATUS.md"
@@ -674,14 +746,15 @@ class Run:
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         names = ["manifest.json"] + sorted(e["path"] for e in (manifest.get("files") or {}).values()
                                            if isinstance(e, dict) and e.get("path"))
-        for name in names:
+        for name in names if snapshot else []:
             puts.append((f"{SNAP_REL}/{self.date}/{name}", self.snap_dir / name, "new"))
         if table_dir is not None:
             for name in ("table.md", "table.json", "pins.json"):
                 puts.append((f"{TABLE_REL}/{self.date}/{name}", table_dir / name, "new"))
         msg = self.scratch / "commit-msg.txt"
-        msg.write_text(f"chore: horizon weekly snapshot {self.date}"
-                       f"{' and table' if table_dir is not None else ''}\n\n"
+        msg.write_text((f"chore: horizon weekly snapshot {self.date}"
+                        f"{' and table' if table_dir is not None else ''}" if snapshot
+                        else f"chore: horizon weekly table {self.date}") + "\n\n"
                        f"Plan {PLAN}, Phase 4. Taken by qontinui/qontinui-factory-evals weekly/run.py at "
                        f"{self.commit}; manifest sha256 {self.manifest_sha}; read at qontinui-dev-notes {self.ref}.\n",
                        encoding="utf-8")
@@ -714,7 +787,7 @@ class Run:
 
     def gate_plan(self) -> None:
         n = self.args.week if self.args.week is not None else len(self.snapshot_lines)
-        since = self.started.isoformat().replace("+00:00", "Z")
+        since, since_source = self.gate_since()
         unit = self.args.work_unit_id or PLAN_WORK_UNIT_ID
         gates = []
         for label, secs, extra in (("work", WEEK_SECS, []), ("check", CHECK_SECS, [f"check {n + 1}"])):
@@ -723,7 +796,8 @@ class Run:
                           "continuation": {"action": "run_skill", "skill": "implement-phase",
                                            "args": [PLAN, "Phase 4", *extra]}})
         self.report["gates"] = {"week": n, "week_source": "--week" if self.args.week is not None
-                                else "snapshot lines in STATUS.md at R", "register": gates}
+                                else "snapshot lines in STATUS.md at R", "register": gates,
+                                "since_source": since_source}
         self.report["gates"]["work_unit_source"] = "--work-unit-id" if self.args.work_unit_id else "default"
         self.log(f"\nGATES (not registered; coord_register_gate each, then coord_gate_inspect: will_dispatch true; "
                  f"give the check gate another target_device_id when two runner devices are online):")
@@ -734,9 +808,26 @@ class Run:
         for g in gates:
             self.log("  " + json.dumps(g, sort_keys=True))
 
+    def gate_since(self) -> tuple[str, str]:
+        """The gates' `since`: the snapshot manifest's taken.started, whole seconds, on every run, so a resumed run
+        and an uninterrupted one print the same pair. A manifest without a readable one falls back to this run's
+        start, and says so in since_source."""
+        try:
+            started = json.loads(self.manifest_path.read_text(encoding="utf-8"))["taken"]["started"]
+            when = dt.datetime.fromisoformat(str(started).replace("Z", "+00:00"))
+            if when.tzinfo is None:
+                raise ValueError("no timezone")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return (self.started.isoformat().replace("+00:00", "Z"),
+                    f"run.started (the manifest's taken.started is unreadable: {type(exc).__name__})")
+        return (when.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "manifest.taken.started")
+
     # --- the whole run ------------------------------------------------------------------------------------------
 
     def execute(self) -> tuple[int, str]:
+        if self.args.resume:
+            return self.execute_resume()
         self.check_evals()
         self.resolve_owner()
         if self.args.until == "owner":
@@ -757,6 +848,10 @@ class Run:
         pins = self.pin_check()
         table_dir = self.compute(pins["path"]) if pins["ok"] else None
         self.publish_plan(table_dir, pins.get("result") if table_dir is not None else None)
+        return self.conclude(pins, table_dir)
+
+    def conclude(self, pins: dict, table_dir: Path | None, suffix: str = "") -> tuple[int, str]:
+        """The final line once the plan is printed: a pin check no door answered, a withheld table, or ok."""
         if pins.get("no_door"):
             title = (f"Horizon weekly run {self.date}: no door answered the pin check, so this week's table is "
                      f"withheld (snapshot {self.manifest_sha[:12]} is publishable)")
@@ -773,10 +868,175 @@ class Run:
         if table_dir is None:
             why = pins.get("why") if not pins["ok"] else self.report.get("table_error")
             return EXIT_TABLE, (f"RUN: PARTIAL table -- {why}; snapshot {self.manifest_sha} publishable, "
-                                "table withheld")
+                                "table withheld" + suffix)
         return EXIT_OK, (f"RUN: ok {self.date} snapshot manifest={self.manifest_sha} pins=\""
                          f"{pins['result'].get('state')}\" drift={pins['result'].get('drift')} -- publish plan and "
-                         f"gates printed; run.json at {self.scratch / 'run.json'}")
+                         f"gates printed; run.json at {self.scratch / 'run.json'}" + suffix)
+
+    # --- --resume -----------------------------------------------------------------------------------------------
+
+    def execute_resume(self) -> tuple[int, str]:
+        """Resume an interrupted run on its own scratch dir: no suite and no take; every reused artifact re-checked."""
+        st = self.resume_state
+        artifacts: dict[str, str] = {}
+        self.report["resume"] = {"artifacts": artifacts, "path": None, "notes": list(st.notes)}
+        # 0. Restore the run's state: its date (not today's), R from the sidecar, STATUS.md re-checked at R.
+        self.date = self.report["date"] = st.date
+        self.ref = self.report["dev_notes_ref"] = st.pin["sha"]
+        self.status_in = st.status_md
+        blob = self.run("hash-status", ["git", "-C", str(self.dev_notes), "hash-object", "--no-filters",
+                                        str(self.status_in)], capture=True)
+        at_ref = self.run("blob-at-r", ["git", "-C", str(self.dev_notes), "rev-parse", f"{self.ref}:{STATUS_REL}"],
+                          capture=True)
+        self.status_blob = str(blob.stdout).strip()
+        if blob.returncode != 0 or self.status_blob != str(at_ref.stdout).strip() or self.status_blob != st.pin["blob"]:
+            raise Stop(EXIT_DEV_NOTES, f"RUN: STOPPED dev-notes the scratch STATUS.md does not hash to its blob at R "
+                                       f"{self.ref} (nor to the blob its .pin sidecar names); start a fresh scratch")
+        self.read_status_lines()
+        artifacts["STATUS.md"] = "verified"
+        self.log(f"run: resume {self.date}: R={self.ref} (from STATUS.md.pin); STATUS.md blob {self.status_blob}")
+        # 1. P must be the commit the snapshot was taken at.
+        self.check_evals()
+        taken_at = (st.manifest.get("procedure") or {}).get("commit") if isinstance(st.manifest, dict) else None
+        if self.commit != taken_at:
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: the evaluator HEAD {self.commit} is not the snapshot's "
+                                     f"procedure.commit {taken_at}; resume from a clean E checkout at that commit")
+        self.snap_dir, self.manifest_path, self.manifest_sha = st.snap_dir, st.manifest_path, st.manifest_sha
+        # 2. Already published? A fresh fetch of D decides.
+        f = self.run("fetch-dev-notes", ["git", "-C", str(self.dev_notes), "fetch", "origin", "main"])
+        r = self.run("resolve-fresh", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "sha",
+                                       "refs/remotes/origin/main"], capture=True)
+        fresh = str(r.stdout).strip().splitlines()[-1:] if f.returncode == 0 and r.returncode == 0 else []
+        if not fresh or not HEX40.match(fresh[0]):
+            raise Stop(EXIT_DEV_NOTES, "RUN: STOPPED dev-notes the fetch or refs/remotes/origin/main failed; whether "
+                                       "the snapshot is already published is unknown",
+                       self.tail(r if f.returncode == 0 else f))
+        fresh_ref = fresh[0]
+        self.report["resume"]["fresh_ref"] = fresh_ref
+        snap_rel = f"{SNAP_REL}/{self.date}/manifest.json"
+        if self.blob_at(fresh_ref, snap_rel) == self.blob_of(self.manifest_path):
+            return self.resume_published(fresh_ref, artifacts)
+        self.report["resume"]["path"] = "unpublished"
+        # 3. The snapshot, re-checked offline; STATUS.new.md reused only when it is what status writes.
+        self.status("STATUS.resume-check.md")
+        check = self.status_new
+        new = self.scratch / "STATUS.new.md"
+        if st.status_new is not None and resume.same_but_chain(new, check):
+            artifacts["STATUS.new.md"] = "reused"
+        else:
+            shutil.copyfile(check, new)
+            artifacts["STATUS.new.md"] = "recomputed"
+        self.status_new = new
+        artifacts["snapshot"] = "verified"
+        self.log(f"run: resume: snapshot {self.manifest_sha} re-checked by status; STATUS.new.md "
+                 f"{artifacts['STATUS.new.md']}")
+        pins, table_dir, compute_word = self.resume_table(st, artifacts)
+        self.publish_plan(table_dir, pins.get("result") if table_dir is not None else None)
+        artifacts["publish"] = "rebuilt"
+        return self.conclude(pins, table_dir, f"; resumed (take skipped; compute {compute_word})")
+
+    def blob_at(self, ref: str, rel: str) -> str | None:
+        p = subprocess.run(["git", "-C", str(self.dev_notes), "rev-parse", "--verify", "-q", f"{ref}:{rel}"],
+                           capture_output=True, text=True, env=git_env(dict(os.environ)), check=False)
+        return p.stdout.strip() if p.returncode == 0 and HEX40.match(p.stdout.strip()) else None
+
+    def blob_of(self, path: Path) -> str | None:
+        p = subprocess.run(["git", "-C", str(self.dev_notes), "hash-object", "--no-filters", str(path)],
+                           capture_output=True, text=True, env=git_env(dict(os.environ)), check=False)
+        return p.stdout.strip() if p.returncode == 0 and HEX40.match(p.stdout.strip()) else None
+
+    def resume_table(self, st, artifacts: dict[str, str]) -> tuple[dict, Path | None, str]:
+        """Steps 4-5: pins.json reused when its door answered (no coord read), else the pin check; then the table
+        recomputed into tables/<date>.resume and kept, compared or adopted. Returns (pins, table dir, compute word)."""
+        self.status_for_pins = self.status_new
+        if st.pins_answered:
+            result = st.pins
+            self.report["pins"] = {"state": result.get("state"), "drift": result.get("drift"),
+                                   "door_answered": True, "door_reason": result["door"].get("reason"),
+                                   "sha256": resume.sha256_file(st.pins_path)}
+            pins = {"ok": True, "path": st.pins_path, "result": result}
+            artifacts["pins.json"] = "reused"
+            self.log(f"run: resume: pins.json reused (door answered): {result.get('state')} drift={result.get('drift')}")
+        else:
+            self.resolve_owner()
+            pins = self.pin_check()
+            artifacts["pins.json"] = "recomputed"
+        if not pins["ok"]:
+            return pins, None, "not run"
+        shutil.rmtree(self.scratch / "ledger", ignore_errors=True)
+        artifacts["ledger"] = "rebuilt"
+        final = self.scratch / "tables" / self.date
+        fresh_dir = final.with_name(self.date + ".resume")
+        shutil.rmtree(fresh_dir, ignore_errors=True)
+        made = self.compute(pins["path"], fresh_dir)
+        if made is None:
+            return pins, None, "failed"
+        state = resume.table_state(final, pins["path"])
+        self.report["resume"]["table_found"] = state
+        if state == "complete":
+            differs = resume.compare_tables(final, made)
+            if differs is not None:
+                self.report["table_error"] = f"resume table differs ({differs})"
+                self.log(f"run: resume: the scratch table and the recomputed one differ in {differs}; both kept "
+                         f"({final}, {made})")
+                artifacts["table"] = "differs"
+                return pins, None, "differs"
+            shutil.rmtree(made)
+            artifacts["table"] = "verified"
+            return pins, final, "verified"
+        shutil.rmtree(final, ignore_errors=True)
+        made.rename(final)
+        artifacts["table"] = "rebuilt"
+        return pins, final, "ran"
+
+    def resume_published(self, fresh_ref: str, artifacts: dict[str, str]) -> tuple[int, str]:
+        """The snapshot's manifest is at origin/main: verify it there, then the gate pair alone, or a table-only plan
+        when its table never landed."""
+        self.snapshot_published = True
+        v = self.run("verify", [self.py, "-I", str(self.evals / "weekly/snapshot.py"), "verify", "--root",
+                                str(self.dev_notes), "--date", self.date, "--ref", fresh_ref, "--pinned-read",
+                                str(self.pinned_read), "--evals-root", str(self.evals)])
+        if v.returncode != 0:
+            raise Stop(EXIT_RESUME_VERIFY, f"RUN: UNKNOWN resume verify -- snapshot {self.date} is at origin/main "
+                                           f"{fresh_ref} but snapshot.py verify exited {v.returncode}; nothing to "
+                                           "publish, read its log", self.tail(v))
+        artifacts["snapshot"] = "verified"
+        if self.blob_at(fresh_ref, f"{TABLE_REL}/{self.date}/table.json") is not None:
+            self.report["resume"]["path"] = "already_published"
+            self.gate_plan()
+            return EXIT_OK, (f"RUN: ok {self.date} resumed: already published -- snapshot manifest={self.manifest_sha} "
+                             f"and its table are at origin/main {fresh_ref}; gates printed (check coord_gate_list "
+                             f"first); run.json at {self.scratch / 'run.json'}")
+        # The snapshot landed and its table did not: the table, then a table-only plan on the fresh tip.
+        self.report["resume"]["path"] = "table_only"
+        published = self.scratch / "STATUS.published.md"
+        c = self.run("read-status-fresh", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat",
+                                           fresh_ref, STATUS_REL, "--save", str(published)])
+        blob = self.blob_of(published) if c.returncode == 0 and published.is_file() else None
+        if blob is None or blob != self.blob_at(fresh_ref, STATUS_REL):
+            raise Stop(EXIT_DEV_NOTES, f"RUN: STOPPED dev-notes {STATUS_REL} could not be read at origin/main "
+                                       f"{fresh_ref}; the table-only plan needs its blob", self.tail(c))
+        self.status_new = self.status_in = published
+        week_lines = self.snapshot_lines  # the week is the count at R, as the interrupted run counted it
+        self.read_status_lines()
+        self.snapshot_lines = week_lines
+        artifacts["STATUS.md"] = "recomputed"
+        pins, table_dir, compute_word = self.resume_table(self.resume_state, artifacts)
+        if table_dir is None:
+            self.gate_plan()
+            if pins.get("no_door"):
+                return EXIT_NO_DOOR, (f"RUN: PARTIAL pins no door answered -- {pins.get('why')}; snapshot "
+                                      f"{self.manifest_sha} already published, its table withheld")
+            why = pins.get("why") if not pins["ok"] else self.report.get("table_error")
+            return EXIT_TABLE, (f"RUN: PARTIAL table -- {why}; snapshot {self.manifest_sha} already published, "
+                                "table withheld")
+        self.status_blob = blob
+        self.publish_plan(table_dir, pins["result"], snapshot=False)
+        artifacts["publish"] = "rebuilt"
+        return EXIT_OK, (f"RUN: ok {self.date} table-only publish plan and gates printed -- snapshot "
+                         f"manifest={self.manifest_sha} is at origin/main {fresh_ref}, its table is not; pins=\""
+                         f"{pins['result'].get('state')}\" drift={pins['result'].get('drift')}; run.json at "
+                         f"{self.scratch / 'run.json'}; resumed (take skipped; compute {compute_word})")
 
     def salvage(self) -> str:
         """After an internal fault: the snapshot part of the publish plan, when that is sound, as a suffix for the
@@ -785,6 +1045,8 @@ class Run:
         was recorded keeps that plan; one before status leaves nothing to publish."""
         if self.report.get("publish") is not None:
             return "; the publish plan printed above was recorded before the fault"
+        if getattr(self, "snapshot_published", False):
+            return "; the snapshot is already at origin/main, so nothing to publish for it"
         if getattr(self, "manifest_sha", None) is None or not getattr(self, "status_new", Path("")).is_file():
             return "; nothing to publish"
         try:
@@ -834,6 +1096,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
                     "is not proven (default $QONTINUI_TENANT_ID, else the device's sole binding)")
     ap.add_argument("--until", choices=("owner", "pins"), default=None,
                     help="stop after the owner resolution, or after the pin check (no suite, no take)")
+    ap.add_argument("--resume", action="store_true",
+                    help="resume an interrupted run on its own --scratch: reuse its snapshot, re-check every "
+                    "artifact, re-emit the publish plan (no suite, no take)")
     return ap.parse_args(argv)
 
 
@@ -862,7 +1127,15 @@ def validate(run: Run, args: argparse.Namespace) -> None:
     for path, what in ((run.ctc_lib, "coord-tenant-credential.sh"), (run.pinned_read, "pinned-read.sh")):
         if not path.is_file():
             raise Stop(EXIT_REFUSED, f"RUN: REFUSED --ccfg has no scripts/lib/{what}")
-    if run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
+    if args.resume:
+        if args.until is not None:
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume and --until {args.until} do not go together: a probe "
+                                     "takes no snapshot to resume")
+        state = resume.inspect(run.scratch, args.date)
+        if state.problem is not None:
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: {state.problem}")
+        run.resume_state = state
+    elif run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
         raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch} is not an empty or absent directory")
     run.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
 

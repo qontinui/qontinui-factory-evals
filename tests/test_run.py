@@ -24,6 +24,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_PY = ROOT / "weekly" / "run.py"
+RESUME_PY = ROOT / "weekly" / "resume.py"
+TAKEN_STARTED = "2027-01-04T06:00:01.250000Z"
 TENANT = "c231d9da-1111-4222-8333-444455556666"
 POST_TENANT = "abcdef01-1111-4222-8333-444455556666"
 FINDING_ID = "0f1e2d3c-4b5a-4968-8776-655443322110"
@@ -81,7 +83,13 @@ case "$1" in
   cat)
     t=$(git -C "$root" cat-file -t "$2:$3" 2>/dev/null) || exit 1
     [ "$t" = blob ] || exit 1
-    if [ "${4:-}" = --save ]; then git -C "$root" cat-file blob "$2:$3" > "$5"; else git -C "$root" cat-file blob "$2:$3"; fi ;;
+    if [ "${4:-}" = --save ]; then
+      git -C "$root" cat-file blob "$2:$3" > "$5"
+      # the sidecar in pinned-read.sh's real format: the pin: line, then blob= root= ref= path= raw
+      sha=$(git -C "$root" rev-parse --verify "$2^{commit}"); oid=$(git -C "$root" rev-parse "$2:$3")
+      printf 'pin: ref=%s sha=%s path=%s state=FOUND type=blob measured=2027-01-04T00:00:00Z\nblob=%s\nroot=%s\nref=%s\npath=%s\n' \
+        "$2" "$sha" "$3" "$oid" "$(cd "$root" && pwd)" "$2" "$3" > "$5.pin"
+    else git -C "$root" cat-file blob "$2:$3"; fi ;;
   *) exit 2 ;;
 esac
 '''
@@ -101,13 +109,21 @@ if cmd == "take":
         "procedure_commit": opt["--procedure-commit"], "phase": opt["--phase"],
         "coord_http_url": os.environ.get("COORD_HTTP_URL"),
         "plan_library_api_url": os.environ.get("PLAN_LIBRARY_API_URL")}))
+    with open(log / "takes", "a") as takes:
+        takes.write(opt["--out"] + "\n")
     code = int(os.environ.get("FAKE_TAKE_EXIT", "0"))
     out = Path(opt["--out"]); out.mkdir(parents=True)
     (out / "work-units.jsonl.gz").write_bytes(b"rows")
     prev = hashlib.sha256(Path(os.environ["FAKE_PREV_MANIFEST"]).read_bytes()).hexdigest()
-    (out / "manifest.json").write_text(json.dumps({"date": opt["--date"], "prev": prev, "files": {
-        "work-units": {"path": "work-units.jsonl.gz"}, "reverts": {"path": None}}}) + "\n")
+    (out / "manifest.json").write_text(json.dumps({"date": opt["--date"], "prev": prev,
+        "procedure": {"commit": opt["--procedure-commit"]}, "taken": {"started": os.environ["FAKE_TAKEN_STARTED"]},
+        "files": {"work-units": {"path": "work-units.jsonl.gz"}, "reverts": {"path": None}}}) + "\n")
     sys.exit(code)
+if cmd == "verify":
+    import subprocess
+    rel = f"ledgers/horizon/snapshots/{opt['--date']}/manifest.json"
+    ok = subprocess.run(["git", "-C", opt["--root"], "cat-file", "-e", f"{opt['--ref']}:{rel}"]).returncode == 0
+    sys.exit(int(os.environ.get("FAKE_VERIFY_EXIT", "0")) if ok else 1)
 if cmd == "status":
     snap = Path(opt["--snapshot-dir"])
     sha = hashlib.sha256((snap / "manifest.json").read_bytes()).hexdigest()
@@ -167,7 +183,17 @@ root = Path(a.snapshots_dir)
 assert (root / "2026-12-09" / "manifest.json").is_file(), "published snapshot missing"
 assert (root / a.date / "manifest.json").is_file(), "new snapshot missing"
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+kill = os.environ.get("FAKE_KILL_PARENT_ONCE")
+once = Path(os.environ["FAKE_LOG"]) / "killed-parent"
+def die_here(where):
+    if kill == where and not once.exists():
+        import signal
+        once.write_text(where)
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(9)
+die_here("start")
 (out / "table.json").write_text(json.dumps({"script": a.script_commit}) + "\n")
+die_here("after-table-json")
 (out / "table.md").write_text("# table\n")
 '''
 
@@ -210,6 +236,7 @@ def world(tmp_path):
     write(e / ".gitignore", "__pycache__/\n")
     (e / "weekly").mkdir(parents=True)
     shutil.copyfile(RUN_PY, e / "weekly" / "run.py")
+    shutil.copyfile(RESUME_PY, e / "weekly" / "resume.py")
     write(e / "weekly" / "snapshot.py", SNAPSHOT)
     write(e / "tests" / "snapshot_fixes.py", SUITE)
     write(e / "tests" / "snapshot_ledger.py", SUITE)
@@ -249,7 +276,7 @@ def world(tmp_path):
     stub = McpStub()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FAKE_", "QONTINUI_", "COORD_", "CTC_"))}
     env.update(FAKE_LOG=str(log), FAKE_TOKEN=TOKEN, FAKE_TENANT=TENANT, FAKE_CTC_STATE="proven",
-               FAKE_PREV_MANIFEST=str(prev_manifest))
+               FAKE_PREV_MANIFEST=str(prev_manifest), FAKE_TAKEN_STARTED=TAKEN_STARTED)
     w = {"e": e, "c": c, "d": d, "origin": origin, "log": log, "stub": stub, "env": env,
          "scratch": tmp_path / "scratch", "tmp": tmp_path}
     yield w

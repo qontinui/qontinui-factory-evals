@@ -25,7 +25,18 @@ and 9 build them, and runs the comparison of section 8 on them:
 
 It needs numpy, which the tests do not install:
 
-    python design/power_sim.py [--trials N] [--seed S]
+    python design/power_sim.py [--trials N] [--seed S] [--tasks N]
+
+`--tasks` sets the number of tasks per run (default 30, the registered
+`replay.tasks_per_run`). The planted truths are fixed as shares of the tasks,
+so a different size keeps their meaning: the calibration's planted gain is
+`replay.planted_regression_task_share` of the tasks (15 of 30), the half-size
+second gain is half of it rounded down (7 of 30), the smaller first gain is a
+third of the tasks, rounded (10 of 30), and the larger second gain twice that
+(20 of 30). The first gain is capped at half the tasks and the larger second
+gain at the tasks left, so the two always fit in the run. At 30 tasks these are the counts the registered figures used, and
+the output is unchanged. Plan Phase 10 runs it at the design size its census
+names.
 
 The output is fixed for a seed. Each distribution draws from numpy's legacy
 RandomState(seed + its index), whose streams numpy keeps unchanged across
@@ -38,16 +49,20 @@ from __future__ import annotations
 import argparse
 import multiprocessing
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError:  # scenarios() is used by the tests, which do not install numpy
+    np = None
 
 TASKS = 30
+PLANTED_SHARE = 0.5
 REPLICATES = 3
 ALPHA = 0.05
 PERMUTATIONS = 2000
 BOOTSTRAP = 2000
 # Interval shifts in hundredths. Only the interval of e is computed here, and
 # each e_i lies in [-2, 2], so its grid runs from -2 to 2 in steps of 0.01.
-GRID_E = np.arange(-200, 201, dtype=np.int64)
+GRID_E = np.arange(-200, 201, dtype=np.int64) if np is not None else None
 DISTRIBUTIONS = (
     ("Beta(1, 1), mean 0.5", 1.0, 1.0),
     ("Beta(2, 2), mean 0.5", 2.0, 2.0),
@@ -62,7 +77,20 @@ REGRESSION_SHARES = (0.2, 0.3, 0.4, 0.5)
 # last is the fourth truth, nothing improves. It comes last because each
 # scenario draws from the same stream in turn, so appending it changed no
 # earlier draw.
-SECOND_GAIN_SCENARIOS = ((15, 0), (15, 7), (15, 15), (10, 10), (10, 20), (0, 0))
+def scenarios(tasks: int) -> tuple[tuple[int, int], ...]:
+    """The condition 2 scenarios for a run of `tasks` tasks, as shares of the tasks.
+
+    At 30 tasks: ((15, 0), (15, 7), (15, 15), (10, 10), (10, 20), (0, 0)).
+    """
+    # Capped so that a first gain plus a second gain never needs more tasks than
+    # the run has (rounding alone would ask for 4 of 3, or 7 + 14 of 20).
+    first = min(round(PLANTED_SHARE * tasks), tasks // 2)
+    small = round(tasks / 3)
+    return ((first, 0), (first, first // 2), (first, first), (small, small),
+            (small, min(2 * small, tasks - small)), (0, 0))
+
+
+SECOND_GAIN_SCENARIOS = scenarios(TASKS)
 MARGINS = (0.05, 0.10)
 # The verdicts conditions 1 and 2 decide when conditions 3 and 4 hold.
 VERDICTS = ("plateau", "compounding", "improvement-loop", "second_gain_unresolved", "outside_verdict_set")
@@ -231,8 +259,17 @@ def with_error(share: float, trials: int) -> str:
     return f"{share:.3f} (se {se:.4f})"
 
 
-def run_distribution(job: tuple[int, int, int]) -> list[str]:
-    index, trials, seed = job
+def set_tasks(tasks: int) -> None:
+    """Size every function below for `tasks` tasks. Each pool worker is a fresh
+    process (the spawn context), so it is set again there, from the job."""
+    global TASKS, SECOND_GAIN_SCENARIOS
+    TASKS = tasks
+    SECOND_GAIN_SCENARIOS = scenarios(tasks)
+
+
+def run_distribution(job: tuple[int, int, int, int]) -> list[str]:
+    index, trials, seed, tasks = job
+    set_tasks(tasks)
     name, a, b = DISTRIBUTIONS[index]
     rng = np.random.RandomState(seed + index)
     lines = [f"\n{name}, RandomState({seed + index})"]
@@ -262,10 +299,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--trials", type=int, default=20000)
     parser.add_argument("--seed", type=int, default=20261208)
+    parser.add_argument("--tasks", type=int, default=TASKS)
     args = parser.parse_args()
+    if args.tasks < 3:
+        parser.error("--tasks must be at least 3")
+    set_tasks(args.tasks)
     print(f"tasks={TASKS} replicates={REPLICATES} alpha={ALPHA} sign_vectors={PERMUTATIONS}")
     print(f"bootstrap_resamples={BOOTSTRAP} trials={args.trials} seed={args.seed}", flush=True)
-    jobs = [(index, args.trials, args.seed) for index in range(len(DISTRIBUTIONS))]
+    jobs = [(index, args.trials, args.seed, args.tasks) for index in range(len(DISTRIBUTIONS))]
     with multiprocessing.get_context("spawn").Pool(len(jobs)) as pool:
         for lines in pool.map(run_distribution, jobs):
             print("\n".join(lines), flush=True)

@@ -144,6 +144,8 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 log = Path(os.environ["FAKE_LOG"])
 (log / f"suite-{name}").write_text("jwt" if os.environ.get("COORD_DEVICE_JWT") else "no-jwt")
+if Path("run.pid").is_file():  # the suite runs in the scratch dir: what run.pid holds while the run is live
+    (log / "run.pid-during").write_bytes(Path("run.pid").read_bytes())
 if os.environ.get("FAKE_SUITE_SLEEP"):
     import time
     (log / "suite-sleeping").write_text("x")

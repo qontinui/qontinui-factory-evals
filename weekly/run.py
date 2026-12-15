@@ -97,8 +97,11 @@ about 30 minutes and reads a later, different coord. Plan
 2026-12-15-horizon-weekly-run-resumes-an-interrupted-run. --resume refuses
 (exit 2) unless the scratch holds one snapshots/<date>/manifest.json, STATUS.md
 and its STATUS.md.pin sidecar (which names R), while the run recorded in
-<scratch>/run.pid is alive with run.py on its command line (every run writes
-run.pid and removes it when it finishes; a killed one leaves it), and unless
+<scratch>/run.pid is alive and was created at run.pid's started_at (every run
+claims run.pid with O_EXCL, recording its own creation time, and removes it
+when it finishes; a killed one leaves it; a pid since reused by another
+process does not block; a live pid whose creation time cannot be read does,
+until someone confirms the original run is gone and deletes run.pid), and unless
 E's HEAD is the manifest's procedure.commit; --until is not allowed with it. --date defaults
 to the scratch's single snapshot, not to today. No suite and no take run. The
 resume restores R from the sidecar and re-checks that STATUS.md hashes to its
@@ -137,7 +140,8 @@ EXIT CODES (every exit path ends with one `RUN: ...` line)
                            to publish, unless the line says the snapshot is publishable: a fault after status
                            wrote STATUS.new.md prints the snapshot's publish plan with the table withheld
     2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty; under --resume a scratch dir
-                           with no snapshot manifest or no STATUS.md.pin, its owning run (run.pid) still alive,
+                           with no snapshot manifest or no STATUS.md.pin, its owning run (run.pid) still alive
+                           or not provably gone, a lost race for run.pid,
                            E's HEAD not the procedure commit, or origin/main holding a DIFFERENT manifest for the date
     3  RUN: STOPPED owner-tenant <refuted|unknown>   finding posted (its id printed)
     4  RUN: STOPPED owner-tenant <refuted|unknown>   finding NOT posted: its body is printed for the caller
@@ -1195,14 +1199,19 @@ def validate(run: Run, args: argparse.Namespace) -> None:
         state = resume.inspect(run.scratch, args.date)
         if state.problem is not None:
             raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: {state.problem}")
-        if (live := resume.live_owner(run.scratch / resume.PIDFILE)) is not None:
+        live, judged = resume.live_owner(run.scratch / resume.PIDFILE)
+        if live is not None:
             raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: the run that owns {run.scratch} may still be running "
-                                     f"({live}); resume only once it has died")
+                                     f"({live})")
         run.resume_state = state
     elif run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
         raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch} is not an empty or absent directory")
     run.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resume.write_pidfile(run.scratch / resume.PIDFILE, run.report["started_at"])
+    try:
+        resume.claim_pidfile(run.scratch / resume.PIDFILE, judged if args.resume else None)
+    except FileExistsError:
+        raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch}: another run claimed its run.pid first "
+                                 "(two resumes raced); let that one finish") from None
 
 
 def _ignore_signals() -> None:

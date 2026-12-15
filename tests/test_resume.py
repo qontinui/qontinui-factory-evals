@@ -447,15 +447,33 @@ def test_a_table_only_resume_whose_pin_check_no_door_answers_posts_the_finding(w
     assert "no door answered" in title and "is already published" in title
 
 
+def _resume_lib():
+    import importlib
+    return importlib.import_module("weekly.resume")
+
+
+def _holder(*argv):
+    """A live sleeper standing for the run that wrote run.pid, and its creation time as resume.py reads it."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv])
+    started = _resume_lib().process_start(proc.pid)
+    assert started is not None, "this platform's creation time is unreadable"
+    return proc, started
+
+
+def _write_pid(w, pid, started_at):
+    (w["scratch"] / "run.pid").write_text(json.dumps({"pid": pid, "started_at": started_at}) + "\n")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_a_resume_while_the_owning_run_is_alive_is_refused(world):
     kill_mid_compute(world)
-    # a live process whose command line names run.py stands for the run that still owns the scratch dir
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "weekly/run.py"])
+    holder, started = _holder("weekly/run.py")
     try:
-        (world["scratch"] / "run.pid").write_text(json.dumps({"pid": holder.pid, "started_at": "x"}) + "\n")
+        _write_pid(world, holder.pid, started)
         r = resume(world)
         assert r.returncode == 2, r.stdout + r.stderr
-        assert "may still be running" in last_line(r) and f"pid {holder.pid}" in last_line(r)
+        line = last_line(r)
+        assert "may still be running" in line and f"pid {holder.pid} is alive and was created at" in line
         assert json.loads((world["scratch"] / "run.pid").read_text())["pid"] == holder.pid, "pidfile untouched"
     finally:
         holder.kill()
@@ -465,11 +483,12 @@ def test_a_resume_while_the_owning_run_is_alive_is_refused(world):
     assert not (world["scratch"] / "run.pid").exists()
 
 
-def test_a_live_pid_that_is_not_run_py_does_not_block_a_resume(world):
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_reused_pid_whose_start_time_differs_does_not_block(world):
     kill_mid_compute(world)
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    holder, started = _holder("weekly/run.py")  # names run.py, but was created long after the recorded run
     try:
-        (world["scratch"] / "run.pid").write_text(json.dumps({"pid": holder.pid, "started_at": "x"}) + "\n")
+        _write_pid(world, holder.pid, started - 3600)
         r = resume(world)
         assert r.returncode == 0, r.stdout + r.stderr
     finally:
@@ -477,7 +496,75 @@ def test_a_live_pid_that_is_not_run_py_does_not_block_a_resume(world):
         holder.wait()
 
 
-def test_every_run_records_its_pid_and_removes_it_when_it_finishes(world):
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_live_pid_that_is_not_run_py_does_not_block_a_resume(world):
+    kill_mid_compute(world)
+    holder, started = _holder("not-run.py.bak")  # "run.py" as a substring, not as a file named run.py
+    try:
+        _write_pid(world, holder.pid, started)
+        r = resume(world)
+        assert r.returncode == 0, r.stdout + r.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_an_uncomparable_start_time_refuses_and_names_the_remedy(world):
+    kill_mid_compute(world)
+    holder, _ = _holder("weekly/run.py")
+    try:
+        _write_pid(world, holder.pid, "2027-01-04T06:00:00Z")  # a started_at no creation time compares with
+        r = resume(world)
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert (f"confirm the original run is gone, then delete {world['scratch'] / 'run.pid'}"
+                in last_line(r))
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_live_owner_with_an_unreadable_creation_time_names_the_remedy(tmp_path, monkeypatch):
+    lib = _resume_lib()
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "weekly/run.py"])
+    try:
+        pidfile = tmp_path / "run.pid"
+        pidfile.write_text(json.dumps({"pid": holder.pid, "started_at": 1.0}) + "\n")
+        monkeypatch.setattr(lib, "process_start", lambda pid: None)
+        why, judged = lib.live_owner(pidfile)
+        assert why is not None and f"confirm the original run is gone, then delete {pidfile}" in why
+        assert judged == pidfile.read_bytes()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_losing_the_pidfile_race_is_refused(world, monkeypatch):
+    """Another resume claims run.pid after this one judged the old holder dead: O_EXCL fails, exit 2."""
+    import importlib
+    kill_mid_compute(world)
+    run_mod = importlib.import_module("weekly.run")
+    pidfile = world["scratch"] / "run.pid"
+    real_live_owner = run_mod.resume.live_owner
+
+    def judged_then_beaten(path):
+        verdict = real_live_owner(path)
+        assert verdict[0] is None  # the killed run's pid is dead
+        path.write_text(json.dumps({"pid": 1, "started_at": 0.0}) + "\n")  # the winner's claim
+        return verdict
+
+    monkeypatch.setattr(run_mod.resume, "live_owner", judged_then_beaten)
+    args = run_mod.parse(argv_of(world, "--resume")[3:])
+    with pytest.raises(run_mod.Stop) as stop:
+        run_mod.validate(run_mod.Run(args), args)
+    assert stop.value.code == 2 and "another run claimed its run.pid first" in stop.value.line
+    assert json.loads(pidfile.read_text())["pid"] == 1, "the winner's claim is kept"
+
+
+def test_every_run_holds_run_pid_while_live_and_removes_it_when_it_finishes(world):
     p = run(world)
     assert p.returncode == 0, p.stdout + p.stderr
+    during = json.loads((world["log"] / "run.pid-during").read_text())
+    assert isinstance(during["pid"], int) and during["pid"] > 0
+    assert isinstance(during["started_at"], float)
     assert not (world["scratch"] / "run.pid").exists()

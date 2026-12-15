@@ -22,6 +22,9 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -194,10 +197,47 @@ def inspect(scratch: Path, date: str | None) -> ResumeState:
 
 
 # --- the run that owns a scratch dir ---------------------------------------------------------------------------
+#
+# Every run claims <scratch>/run.pid with {"pid", "started_at"}: started_at is the process's creation time in epoch
+# seconds, read the same way a later --resume reads a live pid's, so a pid the kernel has since handed to another
+# process is told apart from the run that wrote the file.
 
-def write_pidfile(path: Path, started_at: str) -> None:
-    """This process owns the scratch dir: {"pid", "started_at"}, written over any earlier run's."""
-    path.write_text(json.dumps({"pid": os.getpid(), "started_at": started_at}) + "\n", encoding="utf-8")
+START_TOLERANCE_SECS = 2.0  # creation times are whole seconds on macOS and btime-based on Linux
+
+
+def process_start(pid: int) -> float | None:
+    """A process's creation time in epoch seconds, or None where it cannot be read."""
+    try:
+        if sys.platform.startswith("linux"):
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            fields = stat[stat.rindex(")") + 2:].split()  # fields 3.. of proc(5); the comm may hold spaces
+            ticks = int(fields[22 - 3])
+            btime = next(int(ln.split()[1]) for ln in Path("/proc/stat").read_text().splitlines()
+                         if ln.startswith("btime "))
+            return btime + ticks / os.sysconf("SC_CLK_TCK")
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                    return None
+                created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+                return created / 1e7 - 11644473600  # FILETIME is 100 ns ticks since 1601-01-01
+            finally:
+                kernel32.CloseHandle(handle)
+        if sys.platform == "darwin":
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=10, check=False, env=dict(os.environ, LC_ALL="C"))
+            text = " ".join(out.stdout.split())
+            return time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y")) if out.returncode == 0 and text else None
+    except (OSError, ValueError, IndexError, StopIteration, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def read_pidfile(path: Path) -> dict | None:
@@ -205,14 +245,38 @@ def read_pidfile(path: Path) -> dict | None:
     return data if data is not None and isinstance(data.get("pid"), int) and data["pid"] > 0 else None
 
 
+def release_stale(path: Path, judged: bytes | None) -> None:
+    """Remove run.pid only if it still holds the bytes judged stale: a claim another run made since is kept."""
+    if judged is None:
+        return
+    try:
+        if path.read_bytes() == judged:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def claim_pidfile(path: Path, judged: bytes | None) -> None:
+    """Claim the scratch dir for this process: drop the stale record judged dead, then create run.pid with
+    O_CREAT|O_EXCL. FileExistsError means another run claimed it first."""
+    release_stale(path, judged)
+    started = process_start(os.getpid())
+    record = {"pid": os.getpid(), "started_at": started if started is not None else time.time(),
+              "started_source": "process creation time" if started is not None else "time written (creation "
+              "time unreadable)"}
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
 def pid_alive(pid: int) -> bool:
-    """Whether a process with this pid exists. A pid this process may not signal exists."""
+    """Whether a process with this pid exists. A pid this process may not signal or open exists."""
     if os.name == "nt":  # os.kill would terminate it there; ask the kernel instead
         import ctypes
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            return False
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: it exists, as POSIX's PermissionError
         code = ctypes.c_ulong()
         try:
             return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
@@ -227,23 +291,40 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def pid_cmdline(pid: int) -> str | None:
-    """The process's command line from /proc, or None where it cannot be read."""
+def pid_argv(pid: int) -> list[str] | None:
+    """The process's arguments from /proc, or None where they cannot be read."""
     try:
-        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return None
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
 
 
-def live_owner(path: Path) -> str | None:
-    """Why the run recorded in the pidfile may still be running, or None when it is not (no pidfile, a dead pid, a
-    pid now held by a process that is not run.py, or this process). A live pid whose command line cannot be read
-    counts as running: that is UNKNOWN, and resuming under a live writer would race it."""
+def live_owner(path: Path) -> tuple[str | None, bytes | None]:
+    """(why the run recorded in run.pid may still be running, or None; the pidfile bytes judged).
+
+    Not running: no pidfile, a dead pid, this process, a live pid none of whose arguments is a file named run.py,
+    or a live pid whose creation time differs from the recorded started_at (the pid was reused). Running: a live pid
+    created at started_at. A live pid whose creation time cannot be compared is UNKNOWN and counts as running,
+    because resuming under a live writer would race it; the reason then names the remedy."""
+    try:
+        judged = path.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        judged = None
     rec = read_pidfile(path)
     if rec is None or rec["pid"] == os.getpid() or not pid_alive(rec["pid"]):
-        return None
-    cmd = pid_cmdline(rec["pid"])
-    if cmd is not None and "run.py" not in cmd:
-        return None
-    what = "its command line names run.py" if cmd is not None else "its command line cannot be read"
-    return f"pid {rec['pid']} started {rec.get('started_at')} is alive and {what}"
+        return None, judged
+    pid = rec["pid"]
+    argv = pid_argv(pid)
+    if argv is not None and not any(os.path.basename(a) == "run.py" for a in argv):
+        return None, judged
+    recorded, actual = rec.get("started_at"), process_start(pid)
+    if isinstance(recorded, (int, float)) and not isinstance(recorded, bool) and actual is not None:
+        if abs(actual - recorded) > START_TOLERANCE_SECS:
+            return None, judged
+        return (f"pid {pid} is alive and was created at the recorded started_at {recorded}: it is the run that owns "
+                "this scratch dir; resume only once it has died"), judged
+    return (f"pid {pid} is alive and its creation time cannot be compared with run.pid's started_at "
+            f"({recorded!r}): confirm the original run is gone, then delete {path}"), judged

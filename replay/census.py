@@ -102,7 +102,9 @@ import re
 import shutil
 import signal
 import subprocess
+import stat
 import sys
+import tempfile
 import threading
 import tomllib
 from collections import Counter
@@ -137,6 +139,8 @@ UNKNOWN_STATUSES = frozenset({"land_unknown", "gh_unreadable", "range_unresolved
                               "env_unrunnable", "examine_error"})
 
 # Not cached: a rate limit, a slow box or a passing fault may not recur on a resumed run.
+# Neither is a range whose tip the clone did not answer for (met under a full disk).
+CENSUS_ID = "replay-eligibility/2"
 RETRY_STATUSES = frozenset({"gh_unreadable", "timeout", "examine_error"})
 
 # The only variables a test run inherits; every credential the session holds is left behind.
@@ -358,12 +362,26 @@ def first_line(message: str) -> str:
     return (message or "").strip().splitlines()[0].strip() if (message or "").strip() else ""
 
 
+def force_rmtree(path: Path) -> None:
+    """Remove a tree a test may have left read-only (git objects, chmod'd fixtures)."""
+    def unlock(func, p, _exc):
+        try:
+            os.chmod(os.path.dirname(p), stat.S_IRWXU)
+            os.chmod(p, stat.S_IRWXU)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=unlock) if path.exists() else None
+
+
 def run_env(work: Path, tag: str, checkout: Path | None = None) -> dict[str, str]:
-    home = work / "home" / tag
-    tmp = work / "tmp" / tag
-    for d in (home, tmp):
-        shutil.rmtree(d, ignore_errors=True)
-        d.mkdir(parents=True)
+    """A fresh HOME and TMPDIR for one set of runs: unique directories, so nothing a
+    previous run left behind (removable or not) is ever seen or collided with."""
+    (work / "home").mkdir(parents=True, exist_ok=True)
+    (work / "tmp").mkdir(parents=True, exist_ok=True)
+    home = Path(tempfile.mkdtemp(prefix=f"{tag}-", dir=work / "home"))
+    tmp = Path(tempfile.mkdtemp(prefix=f"{tag}-", dir=work / "tmp"))
     # A git identity, as CI has one: a test that commits must not fail for want of it.
     (home / ".gitconfig").write_text(
         "[user]\n\tname = replay census\n\temail = census@invalid\n[commit]\n\tgpgsign = false\n"
@@ -427,6 +445,20 @@ def run_entries(checkout: Path, entries: list[dict], env: dict, sandbox: list[st
         results.append({"path": e["path"], "exit": code, "tail": tail,
                         "env_failure": env_failure(tail) if code not in (0, None) else None})
     return results
+
+
+def release_env(env: dict[str, str]) -> None:
+    for key in ("HOME", "TMPDIR"):
+        force_rmtree(Path(env[key]))
+
+
+def runs_in_fresh_env(clone: Path, entries: list[dict], work: Path, tag: str, sandbox: list[str],
+                      timeout: int) -> list[dict]:
+    env = run_env(work, tag, clone)
+    try:
+        return run_entries(clone, entries, env, sandbox, timeout)
+    finally:
+        release_env(env)
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -521,7 +553,7 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
     if not entries:
         out["status"] = "tests_not_runnable"
         return out
-    tip_runs = run_entries(clone, entries, run_env(work, tag, clone), sandbox, timeout)
+    tip_runs = runs_in_fresh_env(clone, entries, work, tag, sandbox, timeout)
     out["tip_runs"] = tip_runs
     if any(r["exit"] is None for r in tip_runs):
         out["status"] = "timeout"
@@ -534,7 +566,7 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
         return out
     checkout_at(clone, base)
     git(clone, "checkout", tip, "--", *changed)
-    base_runs = run_entries(clone, entries, run_env(work, tag, clone), sandbox, timeout)
+    base_runs = runs_in_fresh_env(clone, entries, work, tag, sandbox, timeout)
     out["base_runs"] = base_runs
     if any(r["exit"] is None for r in base_runs):
         out["status"] = "timeout"
@@ -595,7 +627,7 @@ def collect(args) -> int:
             git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
             worker_clones[(repo, k)] = dest
     header = {
-        "census": "replay-eligibility/1",
+        "census": CENSUS_ID,
         "script_commit": git(ROOT, "rev-parse", "HEAD").strip(),
         "script_dirty": bool(git(ROOT, "status", "--porcelain", "--", "replay").strip()),
         "snapshot": str(snapshot.name),
@@ -636,7 +668,7 @@ def collect(args) -> int:
         finally:
             with lock:
                 slots[row["repo"]].append(k)
-        if result["status"] in RETRY_STATUSES:
+        if result["status"] in RETRY_STATUSES or result.get("detail") == "tip not in clone":
             return i, result
         tmp = cached.with_suffix(".tmp")
         try:  # the cache is an optimisation: a full disk costs a resume, never the census
@@ -668,9 +700,18 @@ def collect(args) -> int:
 # count
 
 
+def header_count_commit() -> str:
+    """The commit `count` ran at, with `-dirty` when replay/ has uncommitted changes."""
+    head = git(ROOT, "rev-parse", "HEAD", check=False).strip() or "unknown"
+    dirty = git(ROOT, "status", "--porcelain", "--", "replay", check=False).strip()
+    return head + ("-dirty" if dirty else "")
+
+
 def count(candidates_path: Path, thresholds: dict) -> dict:
     lines = candidates_path.read_text(encoding="utf-8").splitlines()
     header = json.loads(lines[0])
+    if header.get("census") != CENSUS_ID:
+        raise ValueError(f"{candidates_path}: census {header.get('census')!r}, this script counts {CENSUS_ID!r}")
     rows = [json.loads(line) for line in lines[1:]]
     for r in rows:
         if r.get("status") not in STATUSES:
@@ -695,12 +736,12 @@ def count(candidates_path: Path, thresholds: dict) -> dict:
     wait = thresholds["replay"]["eligible_wait_weeks"]
     projected_pool = math.floor(rate * wait)
     cap = thresholds["replay"]["tasks_per_run"]
-    upper_rate = (len(eligible) + by_status["timeout"] + by_status["tests_not_runnable"]
-                  + by_status["range_unresolved"] + by_status["gh_unreadable"] + by_status["land_unknown"]) / weeks
+    upper_rate = (len(eligible) + sum(by_status[s] for s in UNKNOWN_STATUSES)) / weeks
     return {
         "census": header["census"],
         "script_commit": header["script_commit"],
         "script_dirty": header["script_dirty"],
+        "count_commit": header_count_commit(),
         "snapshot": header["snapshot"],
         "manifest_sha256": header["manifest_sha256"],
         "candidates_sha256": hashlib.sha256(candidates_path.read_bytes()).hexdigest(),
@@ -760,7 +801,7 @@ def render_md(c: dict) -> str:
         f"eligible: {c['eligible']} per 60d",
         "",
         f"Collected by `replay/census.py` at qontinui-factory-evals `{c['script_commit']}`"
-        + (" (with uncommitted changes)" if c["script_dirty"] else "") + ".",
+        + (" (with uncommitted changes)" if c["script_dirty"] else "") + f"; counted at `{c['count_commit']}`.",
         f"Window {c['window']['start']} to {c['window']['end']} ({c['window']['days']} days); snapshot manifest "
         f"`{c['manifest_sha256']}`; candidates file sha256 `{c['candidates_sha256']}`.",
         f"origin/main: " + ", ".join(f"{r} `{sha}`" for r, sha in sorted(c["origin_main"].items())) + ".",

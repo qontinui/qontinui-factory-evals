@@ -17,6 +17,10 @@ Two steps, so the number reproduces:
     python -m replay.census count --snapshot <snapshots/DATE dir> \\
         --candidates <candidates.jsonl> --out <dir>
 
+`collect` caches each examined pull request under `--work`, keyed by the
+snapshot manifest and this script's commit, so a killed run resumes; a run
+with uncommitted changes to `replay/` uses no cache.
+
 `collect` reads the land records from the snapshot (never live coord: coord's
 `merged_at` as the snapshot recorded it, DEFINITIONS.md section 8), reads each
 candidate pull request from GitHub with `gh api`, resolves its landed range in
@@ -524,14 +528,31 @@ def collect(args) -> int:
     results: dict[int, dict] = {}
     lock = threading.Lock()
 
+    # Each examined row is cached under the snapshot and the script commit, so a
+    # killed collect resumes where it stopped; a changed script or snapshot,
+    # or uncommitted changes to replay/, starts a fresh cache.
+    cache = work / "rows" / (
+        f"{header['manifest_sha256'][:16]}-{header['script_commit'][:16]}"
+        + ("-dirty" if header["script_dirty"] else "")
+        + f"-t{args.timeout}"
+    )
+    cache.mkdir(parents=True, exist_ok=True)
+
     def task(i: int, row: dict) -> tuple[int, dict]:
+        cached = cache / f"{row['repo'].replace('/', '__')}-{row['pr']}.json"
+        if cached.exists() and not header["script_dirty"]:
+            return i, json.loads(cached.read_text(encoding="utf-8"))
         with lock:
             k = slots[row["repo"]].pop()
         try:
-            return i, examine(row, worker_clones[(row["repo"], k)], work, k, sandbox, args.timeout, pytest_python)
+            result = examine(row, worker_clones[(row["repo"], k)], work, k, sandbox, args.timeout, pytest_python)
         finally:
             with lock:
                 slots[row["repo"]].append(k)
+        tmp = cached.with_suffix(".tmp")
+        tmp.write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
+        tmp.replace(cached)
+        return i, result
 
     per_repo_pool = {r: concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) for r in REPOS}
     futures = [per_repo_pool[row["repo"]].submit(task, i, row) for i, row in enumerate(rows)]

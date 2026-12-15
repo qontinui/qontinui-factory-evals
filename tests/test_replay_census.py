@@ -1,0 +1,433 @@
+"""replay/census.py (plan Phase 10) and the size parameter of design/power_sim.py.
+
+Everything runs offline: synthetic snapshots, throwaway git repositories, and a
+stand-in for `gh api`.
+"""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from replay import census
+
+ROOT = Path(__file__).resolve().parents[1]
+THRESHOLDS = tomllib.loads((ROOT / "THRESHOLDS.toml").read_text(encoding="utf-8"))
+CCFG = "qontinui/qontinui-claude-config"
+SCHEMAS = "qontinui/qontinui-schemas"
+PLAN = "2026-12-01-some-plan"
+
+
+# ---------------------------------------------------------------------------
+# test files and entry points
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("scripts/foo-test.sh", True),
+        ("scripts/test-foo.py", True),
+        ("scripts/foo_selftest.py", True),
+        (".claude/hooks/tests/anything.json", True),
+        ("rust/tests/fixtures/x/y.json", True),
+        ("ts/src/a.test.ts", True),
+        ("scripts/foo.sh", False),
+        ("scripts/attestation.py", False),
+        ("README.md", False),
+    ],
+)
+def test_is_test_path(path, expected):
+    assert census.is_test_path(path) is expected
+
+
+@pytest.mark.parametrize(
+    "path, text, expected",
+    [
+        ("scripts/foo-test.sh", None, "bash"),
+        ("scripts/test-foo.py", "import sys\nif __name__ == '__main__':\n    pass\n", "python"),
+        ("tests/test_foo.py", "def test_a():\n    assert 1\n", "pytest"),
+        ("rust/tests/journey.rs", None, "cargo"),
+        ("rust/tests/support/mod.rs", None, None),
+        ("rust/src/lib.rs", None, None),
+        ("rust/tests/fixtures/a-test.sh", None, None),
+        (".claude/hooks/tests/data.json", None, None),
+        ("scripts/foo-selftest.ps1", None, None),
+        ("ts/src/a.test.ts", None, None),
+    ],
+)
+def test_entry_point(path, text, expected):
+    assert census.entry_point(path, text) == expected
+
+
+# ---------------------------------------------------------------------------
+# the snapshot read
+
+
+def card(merged_at, merge_commit="a" * 40, stamp="terminal", state="reading"):
+    return {"merged_at": merged_at, "merge_commit": merge_commit, "land_stamp": stamp, "merged_at_state": state}
+
+
+def citation(repo, pr, coord_pr, document=False):
+    return {"repo": repo, "pr_number": pr, "coord_pr": coord_pr, "document_citation": document}
+
+
+def write_snapshot(tmp_path: Path, units, rows, ended="2026-12-15T00:00:00Z") -> Path:
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "manifest.json").write_text(json.dumps({"taken": {"ended": ended}}), encoding="utf-8")
+    with gzip.open(snap / "work-units.jsonl.gz", "wt", encoding="utf-8") as f:
+        for uid, slug in units.items():
+            f.write(json.dumps({"id": uid, "slug": slug}) + "\n")
+    with gzip.open(snap / "citations.jsonl.gz", "wt", encoding="utf-8") as f:
+        for uid, cites in rows:
+            f.write(json.dumps({"work_unit_id": uid, "slug": units[uid], "citations": cites}) + "\n")
+    return snap
+
+
+def test_candidates_window_land_and_plans(tmp_path):
+    units = {"u1": PLAN, "u2": "not-a-dated-slug", "u3": "2026-11-30-other-plan"}
+    rows = [
+        ("u1", [
+            citation(CCFG, 10, card("2026-12-10T00:00:00Z")),                         # in window, reading
+            citation(CCFG, 11, card("2026-10-01T00:00:00Z")),                         # before window
+            citation(CCFG, 12, card("2026-12-11T00:00:00Z", stamp="terminal_uncorroborated",
+                                    state="uncorroborated")),                          # land unknown
+            citation(CCFG, 13, card(None)),                                            # no land time
+            citation(CCFG, 14, card("2026-12-12T00:00:00Z"), document=True),           # docs-only
+            citation(SCHEMAS, 5, card("2026-12-10T10:00:00Z")),                       # same plan, other repo
+            citation("qontinui/qontinui-coord", 9, card("2026-12-10T00:00:00Z")),     # repo not censused
+        ]),
+        ("u2", [citation(CCFG, 20, card("2026-12-01T00:00:00Z"))]),
+        ("u3", [citation(CCFG, 20, card("2026-12-01T00:00:00Z"))]),
+    ]
+    snap = write_snapshot(tmp_path, units, rows)
+    start, end, cands, outside = census.candidates_from_snapshot(snap)
+    assert end.isoformat() == "2026-12-15T00:00:00+00:00"
+    assert (end - start).days == 60
+    keyed = {(c["repo"], c["pr"]): c for c in cands}
+    assert set(keyed) == {(CCFG, 10), (CCFG, 12), (CCFG, 20), (SCHEMAS, 5)}
+    assert keyed[(CCFG, 10)]["land"] == "reading"
+    assert keyed[(CCFG, 12)]["land"] == "unknown"
+    assert keyed[(CCFG, 20)]["plan_slugs"] == ["2026-11-30-other-plan"]
+    # Lands of the same plan in any other repository, censused or not.
+    assert keyed[(CCFG, 10)]["other_repo_lands"] == [
+        ["qontinui/qontinui-coord", 9, "2026-12-10T00:00:00Z"], [SCHEMAS, 5, "2026-12-10T10:00:00Z"]]
+    assert outside == {CCFG: 1}
+    # A fixed order: sorted by repository and number.
+    assert [(c["repo"], c["pr"]) for c in cands] == sorted(keyed)
+
+
+def test_cross_repo_reason():
+    row = {"repo": CCFG, "merged_at": "2026-12-10T00:00:00Z",
+           "other_repo_lands": [[SCHEMAS, 5, "2026-12-11T00:00:01Z"]]}
+    assert census.cross_repo_reason(row, ["coord:upstream-of=qontinui-coord#12"]).startswith("label")
+    assert census.cross_repo_reason(row, ["coord:stacked-on=qontinui/qontinui-runner#3"]).startswith("label")
+    # A same-repo stack is not cross-repo, and a land 24 h and 1 s away is not the same phase.
+    assert census.cross_repo_reason(row, ["coord:stacked-on=#7", "coord:stacked-on=qontinui-claude-config#8"]) is None
+    row["other_repo_lands"] = [[SCHEMAS, 5, "2026-12-10T23:00:00Z"]]
+    assert "qontinui-schemas#5" in census.cross_repo_reason(row, [])
+
+
+def test_is_fleet():
+    assert census.is_fleet("body\n🤖 Generated with [Claude Code](https://claude.com/claude-code)", [])
+    assert census.is_fleet(None, ["fix: x\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"])
+    assert census.is_fleet("", ["fix: x\n\nSession-Id: 1234"])
+    assert not census.is_fleet("a human wrote this", ["fix: x\n\nSigned-off-by: someone"])
+
+
+# ---------------------------------------------------------------------------
+# the landed range, in a real git repository
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None,
+                               reason="needs git and bash")
+
+
+def sh(cwd: Path, *args: str) -> str:
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo: Path, message: str, files: dict[str, str]) -> str:
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-q", "-m", message)
+    return sh(repo, "git", "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    # No template and no hooks: a machine's own prepare-commit-msg hook may add session trailers.
+    sh(r, "git", "init", "-q", "-b", "main", "--template=")
+    sh(r, "git", "config", "core.hooksPath", str(r / ".no-hooks"))
+    sh(r, "git", "config", "user.email", "t@example.invalid")
+    sh(r, "git", "config", "user.name", "t")
+    sh(r, "git", "config", "commit.gpgsign", "false")
+    return r
+
+
+def publish_main(repo: Path) -> None:
+    sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
+
+
+@needs_git
+def test_resolve_range_shapes(repo):
+    base = commit(repo, "root", {"a.txt": "0"})
+    c1 = commit(repo, "fix: one", {"a.txt": "1"})
+    c2 = commit(repo, "fix: two", {"a.txt": "2"})
+    squash = commit(repo, "feat: squashed title (#41)", {"a.txt": "3"})
+    publish_main(repo)
+    assert census.resolve_range(repo, c2, "t", ["fix: one", "fix: two"]) == (base, "2 rebased commits", [c1, c2])
+    assert census.resolve_range(repo, squash, "feat: squashed title", ["x", "y"])[:2] == (c2, "squash")
+    assert census.resolve_range(repo, squash, "edited later", ["x", "y"], 41)[:2] == (c2, "squash (#N)")
+    assert census.resolve_range(repo, squash, "edited later", ["x", "y"], 42)[:2] == (None, "range not matched")
+    assert census.resolve_range(repo, "f" * 40, "t", [])[:2] == (None, "tip not in clone")
+    assert census.resolve_range(repo, None, "t", [])[:2] == (None, "no merge_commit")
+    # A commit off main is not a land.
+    sh(repo, "git", "checkout", "-q", "-b", "side", base)
+    side = commit(repo, "side", {"b.txt": "1"})
+    assert census.resolve_range(repo, side, "side", ["side"])[:2] == (None, "tip not on origin/main")
+    # A merge commit's range starts at its first parent.
+    sh(repo, "git", "checkout", "-q", "main")
+    sh(repo, "git", "merge", "-q", "--no-ff", "-m", "Merge side", "side")
+    merge = sh(repo, "git", "rev-parse", "HEAD")
+    publish_main(repo)
+    assert census.resolve_range(repo, merge, "t", []) == (squash, "merge commit", [side, merge])
+
+
+TEST_SH = """#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+[ "$(cat ../lib.txt)" = "fixed" ]
+"""
+
+
+def fake_gh(prs: dict[int, dict]):
+    def gh_json(path):
+        number = int(path.split("/pulls/")[1].split("/")[0].split("?")[0])
+        pr = prs[number]
+        if "/commits" in path:
+            return [] if "page=2" in path else [{"commit": {"message": m}} for m in pr["messages"]]
+        return {"title": pr["title"], "body": pr.get("body"), "labels": [], "commits": len(pr["messages"])}
+    return gh_json
+
+
+@needs_git
+def test_examine_statuses(repo, tmp_path, monkeypatch):
+    commit(repo, "root", {"lib.txt": "broken"})
+    fleet = "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+    # 1: a fix with a test that fails before it -> eligible.
+    t1 = commit(repo, "fix: lib (#1)" + fleet, {"lib.txt": "fixed", "scripts/lib-test.sh": TEST_SH})
+    # 2: a test-only change that already passes at its base -> passes_at_base.
+    t2 = commit(repo, "test: more (#2)" + fleet, {"scripts/more-test.sh": TEST_SH})
+    # 3: a test that fails at its own tip -> fails_at_tip.
+    t3 = commit(repo, "test: bad (#3)" + fleet, {"scripts/bad-test.sh": "#!/usr/bin/env bash\nexit 1\n"})
+    # 4: no test file -> no_tests_added; 5: no fleet marker -> not_fleet.
+    t4 = commit(repo, "docs: x (#4)" + fleet, {"README.md": "x"})
+    t5 = commit(repo, "fix: human (#5)", {"scripts/human-test.sh": TEST_SH})
+    # 6: a test the census cannot run -> tests_not_runnable.
+    t6 = commit(repo, "test: ps (#6)" + fleet, {"scripts/foo-selftest.ps1": "exit 0"})
+    publish_main(repo)
+    prs = {n: {"title": "t", "messages": [f"m{n}"]} for n in range(1, 7)}
+    monkeypatch.setattr(census, "gh_json", fake_gh(prs))
+    work = tmp_path / "work"
+
+    def run(pr, tip, **extra):
+        row = {"repo": CCFG, "pr": pr, "merged_at": "2026-12-10T00:00:00Z", "merge_commit": tip,
+               "land": "reading", "plan_slugs": [PLAN], "other_repo_lands": [], **extra}
+        return census.examine(row, repo, work, 0, [], 60, None)
+
+    r1 = run(1, t1)
+    assert r1["status"] == "eligible", r1
+    assert r1["test_files"] == ["scripts/lib-test.sh"]
+    assert [x["exit"] for x in r1["tip_runs"]] == [0]
+    assert [x["exit"] for x in r1["base_runs"]] == [1]
+    # The base run laid only the tip's test file over the base: the fix itself stayed out.
+    assert (repo / "lib.txt").read_text() == "broken"
+    assert (repo / "scripts" / "lib-test.sh").read_text() == TEST_SH
+    assert run(2, t2)["status"] == "passes_at_base"
+    assert run(3, t3)["status"] == "fails_at_tip"
+    assert run(4, t4)["status"] == "no_tests_added"
+    assert run(5, t5)["status"] == "not_fleet"
+    assert run(6, t6)["status"] == "tests_not_runnable"
+    assert run(1, t1, land="unknown")["status"] == "land_unknown"
+    assert run(1, t1, plan_slugs=[])["status"] == "not_plan"
+    other = run(1, t1, other_repo_lands=[[SCHEMAS, 9, "2026-12-10T01:00:00Z"]])
+    assert other["status"] == "multi_repo"
+
+
+@needs_git
+def test_examine_timeout_is_unknown(repo, tmp_path, monkeypatch):
+    commit(repo, "root", {"a.txt": "0"})
+    tip = commit(repo, "test: slow (#7)\n\nSession-Id: x", {"scripts/slow-test.sh": "sleep 5\n"})
+    publish_main(repo)
+    monkeypatch.setattr(census, "gh_json", fake_gh({7: {"title": "t", "messages": ["m"]}}))
+    row = {"repo": CCFG, "pr": 7, "merged_at": "2026-12-10T00:00:00Z", "merge_commit": tip,
+           "land": "reading", "plan_slugs": [PLAN], "other_repo_lands": []}
+    assert census.examine(row, repo, tmp_path / "w", 0, [], 1, None)["status"] == "timeout"
+
+
+def test_run_env_scrubs_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("COORD_DEVICE_JWT", "secret")
+    monkeypatch.setenv("GH_TOKEN", "secret")
+    monkeypatch.setenv("SOME_PASSWORD", "secret")
+    env = census.run_env(tmp_path, "repo-0")
+    assert not any(v == "secret" for v in env.values())
+    assert env["HOME"].startswith(str(tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# count
+
+
+def candidates_file(tmp_path: Path, statuses: list[tuple[str, str, str]]) -> Path:
+    header = {
+        "census": "replay-eligibility/1", "script_commit": "c" * 40, "script_dirty": False,
+        "snapshot": "2026-12-15", "manifest_sha256": "m" * 64,
+        "window_start": "2026-10-16T00:00:00+00:00", "window_end": "2026-12-15T00:00:00+00:00",
+        "origin_main": {CCFG: "a" * 40, SCHEMAS: "b" * 40}, "sandbox": "none", "pytest": "absent",
+        "timeout_seconds": 300, "outside_window_land_unknown": {CCFG: 3},
+    }
+    path = tmp_path / "candidates.jsonl"
+    lines = [json.dumps(header, sort_keys=True)]
+    for i, (repo, status, merged_at) in enumerate(statuses):
+        lines.append(json.dumps({"repo": repo, "pr": i, "status": status, "merged_at": merged_at}, sort_keys=True))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_count_tallies_coverage_and_projection(tmp_path):
+    statuses = (
+        [(CCFG, "eligible", "2026-10-16T12:00:00Z")] * 3
+        + [(SCHEMAS, "eligible", "2026-12-14T00:00:00Z")]
+        + [(CCFG, "no_tests_added", "2026-11-01T00:00:00Z")] * 4
+        + [(CCFG, "timeout", "2026-11-01T00:00:00Z"), (CCFG, "land_unknown", "2026-11-01T00:00:00Z")]
+    )
+    c = census.count(candidates_file(tmp_path, statuses), THRESHOLDS)
+    assert c["eligible"] == 4
+    assert c["candidates"] == 10
+    assert c["coverage"] == {"decided": 8, "of": 10, "share": 0.8}
+    assert c["by_repo"][SCHEMAS]["eligible"] == 1
+    bins = c["eligible_per_week"]["bins"]
+    assert len(bins) == 9 and bins[0] == 3 and bins[-1] == 1
+    weeks = 60 / 7
+    assert c["eligible_per_week"]["mean"] == round(4 / weeks, 4)
+    assert c["eligible_per_week"]["upper_if_every_unknown_eligible"] == round(6 / weeks, 4)
+    wait = THRESHOLDS["replay"]["eligible_wait_weeks"]
+    assert c["projection"]["projected_pool"] == int(4 / weeks * wait)
+    assert c["projection"]["reaches_min"] is False
+    assert c["design_size"] == {"tasks": int(4 / weeks * wait), "cost_cap_tasks": 30, "bound_by": "projected pool"}
+
+
+def test_count_design_size_bound_by_cap(tmp_path):
+    statuses = [(CCFG, "eligible", "2026-11-20T00:00:00Z")] * 100
+    c = census.count(candidates_file(tmp_path, statuses), THRESHOLDS)
+    assert c["design_size"] == {"tasks": 30, "cost_cap_tasks": 30, "bound_by": "cost cap"}
+    assert c["projection"]["reaches_min"] is True
+
+
+def test_count_refuses_an_unknown_status(tmp_path):
+    with pytest.raises(ValueError, match="unknown status"):
+        census.count(candidates_file(tmp_path, [(CCFG, "maybe", "2026-11-01T00:00:00Z")]), THRESHOLDS)
+
+
+def test_count_main_is_byte_reproducible_and_checks_the_manifest(tmp_path, capsys):
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "manifest.json").write_bytes(b"{}\n")
+    import hashlib
+
+    manifest = hashlib.sha256(b"{}\n").hexdigest()
+    path = candidates_file(tmp_path, [(CCFG, "eligible", "2026-11-01T00:00:00Z")])
+    text = path.read_text().replace("m" * 64, manifest)
+    path.write_text(text)
+    for out in ("a", "b"):
+        assert census.main(["count", "--snapshot", str(snap), "--candidates", str(path),
+                            "--out", str(tmp_path / out)]) == 0
+    for name in ("census.json", "census.md"):
+        assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes()
+    md = (tmp_path / "a" / "census.md").read_text()
+    assert "eligible: 1 per 60d" in md
+    assert "c" * 40 in md
+    (snap / "manifest.json").write_bytes(b"{} \n")
+    assert census.main(["count", "--snapshot", str(snap), "--candidates", str(path),
+                        "--out", str(tmp_path / "c")]) == 1
+
+
+def test_statuses_partition():
+    assert census.UNKNOWN_STATUSES < set(census.STATUSES)
+    assert len(set(census.STATUSES)) == len(census.STATUSES)
+
+
+# ---------------------------------------------------------------------------
+# design/power_sim.py's size parameter (its numbers need numpy; the scenarios do not)
+
+
+def load_power_sim():
+    spec = importlib.util.spec_from_file_location("power_sim", ROOT / "design" / "power_sim.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_power_sim_scenarios_keep_the_registered_counts_at_30():
+    ps = load_power_sim()
+    assert ps.scenarios(30) == ((15, 0), (15, 7), (15, 15), (10, 10), (10, 20), (0, 0))
+    assert ps.SECOND_GAIN_SCENARIOS == ps.scenarios(ps.TASKS)
+    assert ps.PLANTED_SHARE == THRESHOLDS["replay"]["planted_regression_task_share"]
+    assert ps.TASKS == THRESHOLDS["replay"]["tasks_per_run"]
+
+
+@pytest.mark.parametrize("tasks", [3, 12, 20, 45])
+def test_power_sim_scenarios_scale_as_shares(tasks):
+    ps = load_power_sim()
+    first, small = min(round(tasks / 2), tasks // 2), round(tasks / 3)
+    assert ps.scenarios(tasks) == ((first, 0), (first, first // 2), (first, first),
+                                   (small, small), (small, min(2 * small, tasks - small)), (0, 0))
+    for a, b in ps.scenarios(tasks):
+        assert a + b <= tasks
+
+
+@needs_git
+def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
+    """A second collect over the same snapshot and script commit reads every row from the cache."""
+    commit(repo, "root", {"lib.txt": "broken"})
+    tip = commit(repo, "fix: lib (#1)\n\nSession-Id: x", {"lib.txt": "fixed", "scripts/lib-test.sh": TEST_SH})
+    publish_main(repo)
+    schemas = tmp_path / "schemas"
+    shutil.copytree(repo, schemas)
+    units = {"u1": PLAN}
+    snap = write_snapshot(tmp_path, units, [("u1", [citation(CCFG, 1, card("2026-12-10T00:00:00Z", tip))])])
+    monkeypatch.setattr(census, "gh_json", fake_gh({1: {"title": "t", "messages": ["m"]}}))
+    monkeypatch.setattr(census, "sandbox_prefix", lambda: [])
+    real_git = census.git
+
+    def fake_git(clone, *args, check=True):  # the script's own commit, clean
+        if Path(clone) == census.ROOT and args[:1] in (("rev-parse",), ("status",)):
+            return "c" * 40 + "\n" if args[0] == "rev-parse" else ""
+        return real_git(clone, *args, check=check)
+
+    monkeypatch.setattr(census, "git", fake_git)
+    calls = []
+    real_examine = census.examine
+    monkeypatch.setattr(census, "examine", lambda *a, **k: calls.append(1) or real_examine(*a, **k))
+    argv = ["collect", "--snapshot", str(snap), "--clone", f"{CCFG}={repo}", "--clone", f"{SCHEMAS}={schemas}",
+            "--work", str(tmp_path / "work"), "--jobs", "1", "--timeout", "60"]
+    (tmp_path / "work" / "venv" / "bin").mkdir(parents=True)
+    (tmp_path / "work" / "venv" / "bin" / "python").symlink_to(shutil.which("python3"))
+    assert census.main(argv + ["--out", str(tmp_path / "a.jsonl")]) == 0
+    assert census.main(argv + ["--out", str(tmp_path / "b.jsonl")]) == 0
+    assert len(calls) == 1
+    assert (tmp_path / "a.jsonl").read_bytes() == (tmp_path / "b.jsonl").read_bytes()
+    rows = [json.loads(line) for line in (tmp_path / "a.jsonl").read_text().splitlines()[1:]]
+    assert [r["status"] for r in rows] == ["eligible"]

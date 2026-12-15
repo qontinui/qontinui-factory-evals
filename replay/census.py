@@ -18,8 +18,10 @@ Two steps, so the number reproduces:
         --candidates <candidates.jsonl> --out <dir>
 
 `collect` caches each examined pull request under `--work`, keyed by the
-snapshot manifest and this script's commit, so a killed run resumes; a run
-with uncommitted changes to `replay/` uses no cache.
+snapshot manifest, this script's commit, the clones' `origin/main`, the
+sandbox, the Python environment and the timeout, so a killed run resumes
+under the same conditions only; a run with uncommitted changes to `replay/`
+uses no cache, and gh_unreadable, timeout and examine_error rows are retried.
 
 `collect` reads the land records from the snapshot (never live coord: coord's
 `merged_at` as the snapshot recorded it, DEFINITIONS.md section 8), reads each
@@ -36,9 +38,11 @@ request holding everything it observed.
 each status, the eligible pull requests, the rule's coverage (the share of
 candidates whose status is decided rather than UNKNOWN), eligible lands per
 week, and the projected pool `replay.eligible_wait_weeks` weeks after a
-freeze, and it names the design size: the smaller of that pool and
-`replay.tasks_per_run`, the size the cost cap `replay.max_account_weekly_share`
-binds at (finding a6fb7897-665e-493c-bdd5-e56d27d7c406).
+freeze, and it names the design size and the `design/power_sim.py` command
+for it: the smaller of that pool and the registered `replay.tasks_per_run`.
+The cost cap `replay.max_account_weekly_share` is a share of slot-hours, which
+cannot be turned into tasks before a replay has measured what a task-solve
+costs, so the census reports it as not converted rather than guessing.
 
 The rule, in the order `collect` applies it (the first that fails names the
 status):
@@ -56,8 +60,10 @@ status):
    clone's `origin/main`, or the range's first parent cannot be found: a merge
    commit's first parent; else the commit before the pull request's commits
    counted back along first parents when their subjects match the pull
-   request's; else, for a single landed commit whose subject starts with the
-   pull request's title or ends with `(#<number>)` (a squash), its parent.
+   request's non-merge commits' first lines; else, for a single landed commit
+   whose subject ends with `(#<number>)` (GitHub's squash), its parent. A
+   subject that only resembles the title is not taken: a wrong base would
+   decide the row wrongly, so it reads UNKNOWN instead.
 5. `not_fleet`: no commit in the range carries a `Co-Authored-By: Claude`,
    `Session-Id:` or `Claude-Session:` trailer, and the body has no
    "Generated with [Claude Code]" line.
@@ -67,13 +73,17 @@ status):
    `test_` functions and has no `__main__` block), a shell test (`bash
    <file>`) or a Rust integration test (`cargo test --offline --test`).
 8. `timeout`: a run passed `--timeout` seconds.
-9. `fails_at_tip`: an entry point fails at the tip.
+9. `env_unrunnable`: an entry point fails at the tip with output the
+   census's environment explains: a missing Python module or command, no git
+   identity, a crate the offline cargo registry lacks, or no network.
+   `fails_at_tip`: an entry point fails at the tip for any other reason.
 10. `passes_at_base`: every entry point passes at the first parent with the
     tests laid over it, so the tests do not fail there.
 11. `eligible`.
 
 UNKNOWN statuses (they lower coverage): land_unknown, gh_unreadable,
-range_unresolved, tests_not_runnable, timeout. The census runs each check
+range_unresolved, tests_not_runnable, timeout, env_unrunnable, and
+examine_error (an exception while examining the row, recorded with its text). The census runs each check
 once; the replay runs it `replay.eligibility_check_runs` times, so a flaky
 test can count here and drop out there, or the reverse.
 """
@@ -90,6 +100,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -115,14 +126,21 @@ STATUSES = (
     "multi_repo",
     "not_plan",
     "timeout",
+    "env_unrunnable",
+    "examine_error",
     "tests_not_runnable",
     "range_unresolved",
     "gh_unreadable",
     "land_unknown",
 )
-UNKNOWN_STATUSES = frozenset({"land_unknown", "gh_unreadable", "range_unresolved", "tests_not_runnable", "timeout"})
+UNKNOWN_STATUSES = frozenset({"land_unknown", "gh_unreadable", "range_unresolved", "tests_not_runnable", "timeout",
+                              "env_unrunnable", "examine_error"})
 
-SCRUB = re.compile(r"(TOKEN|JWT|SECRET|PASSWORD|KEY|COORD|QONTINUI|GH_|GITHUB|AWS|NONCE|CREDENTIAL)", re.I)
+# Not cached: a rate limit, a slow box or a passing fault may not recur on a resumed run.
+RETRY_STATUSES = frozenset({"gh_unreadable", "timeout", "examine_error"})
+
+# The only variables a test run inherits; every credential the session holds is left behind.
+ENV_KEEP = ("PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL")
 
 
 # ---------------------------------------------------------------------------
@@ -179,12 +197,12 @@ def unit_slugs(work_units_path: Path) -> dict[str, str]:
 def candidates_from_snapshot(snapshot: Path, repos=REPOS, window_days=WINDOW_DAYS):
     """The pull requests to examine, from the snapshot's land records, in a fixed order.
 
-    Returns (window_start, window_end, rows, outside) where rows are dicts with
+    Returns (window_start, window_end, rows, outside, skipped) where rows are dicts with
     repo, pr, merged_at, merge_commit, land (reading | unknown), plan_slugs
     (sorted dated slugs cited) and other_repo_lands (lands of the same plans in
     other repositories, as [repo, pr, merged_at]); outside counts cited pull
-    requests in these repositories whose land time the snapshot does not hold
-    as a reading and which therefore may or may not fall in the window.
+    requests in these repositories with no land time at all (landed or not),
+    and skipped counts citations with no pull request number.
     """
     manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
     end = parse_time(manifest["taken"]["ended"])
@@ -193,13 +211,17 @@ def candidates_from_snapshot(snapshot: Path, repos=REPOS, window_days=WINDOW_DAY
     cards: dict[tuple[str, int], dict] = {}
     plans: dict[tuple[str, int], set[str]] = {}
     lands_by_plan: dict[str, set[tuple[str, int, str]]] = {}
+    skipped = 0
     with gzip.open(snapshot / "citations.jsonl.gz", "rt", encoding="utf-8") as f:
         for row in map(json.loads, f):
             slug = slugs.get(row.get("work_unit_id"), row.get("slug") or "")
             for c in row.get("citations") or []:
                 if c.get("document_citation"):
                     continue
-                key = (c["repo"], int(c["pr_number"]))
+                if not isinstance(c.get("pr_number"), int):  # a branch-only citation
+                    skipped += 1
+                    continue
+                key = (c["repo"], c["pr_number"])
                 card = c.get("coord_pr") or {}
                 cards.setdefault(key, card)
                 if PLAN_SLUG.match(slug):
@@ -241,7 +263,7 @@ def candidates_from_snapshot(snapshot: Path, repos=REPOS, window_days=WINDOW_DAY
                 "other_repo_lands": [list(o) for o in others],
             }
         )
-    return start, end, rows, dict(sorted(outside.items()))
+    return start, end, rows, dict(sorted(outside.items())), skipped
 
 
 def cross_repo_reason(row: dict, labels: list[str]) -> str | None:
@@ -288,7 +310,8 @@ def gh_json(path: str):
 
 
 def gh_commits(repo: str, pr: int, expected: int) -> list[dict]:
-    """Every commit of a pull request, page by page (GitHub serves at most 250)."""
+    """Every commit of a pull request, page by page. GitHub's list-commits endpoint
+    serves at most 250 (docs.github.com/en/rest/pulls/pulls#list-commits-on-a-pull-request)."""
     commits: list[dict] = []
     page = 1
     while len(commits) < min(expected, 250):
@@ -300,7 +323,7 @@ def gh_commits(repo: str, pr: int, expected: int) -> list[dict]:
     return commits
 
 
-def resolve_range(clone: Path, tip: str, pr_title: str, pr_subjects: list[str],
+def resolve_range(clone: Path, tip: str, pr_subjects: list[str],
                   pr_number: int | None = None) -> tuple[str | None, str, list[str]]:
     """(base, how, range commits oldest first) for a landed tip; base None when unresolved."""
     if not tip or not re.fullmatch(r"[0-9a-f]{40}", tip):
@@ -322,26 +345,30 @@ def resolve_range(clone: Path, tip: str, pr_title: str, pr_subjects: list[str],
         chain = git(clone, "rev-list", "--first-parent", f"--max-count={n + 1}", tip).split()
         if len(chain) == n + 1:
             commits = list(reversed(chain[:n]))
-            subjects = [git(clone, "log", "-1", "--format=%s", c).strip() for c in commits]
+            subjects = [first_line(git(clone, "log", "-1", "--format=%B", c)) for c in commits]
             if sorted(subjects) == sorted(s.strip() for s in pr_subjects):
                 return chain[n], f"{n} rebased commits", commits
-    subject = git(clone, "log", "-1", "--format=%s", tip).strip()
-    if parents and pr_title and subject.startswith(pr_title.strip()):
-        return parents[0], "squash", [tip]
+    subject = first_line(git(clone, "log", "-1", "--format=%B", tip))
     if parents and pr_number is not None and subject.endswith(f"(#{pr_number})"):
         return parents[0], "squash (#N)", [tip]
     return None, "range not matched", []
 
 
-def run_env(work: Path, tag: str) -> dict[str, str]:
+def first_line(message: str) -> str:
+    return (message or "").strip().splitlines()[0].strip() if (message or "").strip() else ""
+
+
+def run_env(work: Path, tag: str, checkout: Path | None = None) -> dict[str, str]:
     home = work / "home" / tag
     tmp = work / "tmp" / tag
     for d in (home, tmp):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
-    env = {k: v for k, v in os.environ.items() if not SCRUB.search(k)}
-    keep = {"PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL"}
-    env = {k: v for k, v in env.items() if k in keep}
+    # A git identity, as CI has one: a test that commits must not fail for want of it.
+    (home / ".gitconfig").write_text(
+        "[user]\n\tname = replay census\n\temail = census@invalid\n[commit]\n\tgpgsign = false\n"
+        "[init]\n\tdefaultBranch = main\n", encoding="utf-8")
+    env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
     env.update(
         HOME=str(home),
         TMPDIR=str(tmp),
@@ -352,6 +379,9 @@ def run_env(work: Path, tag: str) -> dict[str, str]:
         PYTHONDONTWRITEBYTECODE="1",
         GIT_CONFIG_NOSYSTEM="1",
     )
+    # A src-layout package (qontinui-schemas) is imported from the checkout under test.
+    if checkout is not None and (checkout / "src").is_dir():
+        env["PYTHONPATH"] = str(checkout / "src")
     return env
 
 
@@ -360,11 +390,11 @@ def sandbox_prefix() -> list[str]:
     return ["unshare", "-n", "--map-current-user"] if probe.returncode == 0 else []
 
 
-def command_for(kind: str, path: str, checkout: Path, pytest_python: str | None) -> list[str] | None:
+def command_for(kind: str, path: str, checkout: Path, venv_python: str | None) -> list[str] | None:
     if kind == "python":
-        return ["python3", path]
+        return [venv_python or "python3", path]
     if kind == "pytest":
-        return [pytest_python, "-m", "pytest", "-q", "-p", "no:cacheprovider", path] if pytest_python else None
+        return [venv_python, "-m", "pytest", "-q", "-p", "no:cacheprovider", path] if venv_python else None
     if kind == "bash":
         return ["bash", path]
     if kind == "cargo":
@@ -380,19 +410,52 @@ def run_entries(checkout: Path, entries: list[dict], env: dict, sandbox: list[st
     results = []
     for e in entries:
         cmd = e["command"]
+        # Its own process group, so a timeout ends every process the test started,
+        # not only the direct child, before the clone is checked out again.
+        proc = subprocess.Popen(sandbox + cmd, cwd=checkout, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
         try:
-            out = subprocess.run(
-                sandbox + cmd, cwd=checkout, env=env, capture_output=True, text=True,
-                timeout=timeout, errors="replace",
-            )
-            code = out.returncode
-            tail = (out.stdout + out.stderr)[-400:]
-            if e["kind"] == "cargo" and code == 0 and not re.search(r"running [1-9]\d* tests?", out.stdout):
+            output, _ = proc.communicate(timeout=timeout)
+            code = proc.returncode
+            tail = output[-2000:]
+            if e["kind"] == "cargo" and code == 0 and not re.search(r"running [1-9]\d* tests?", output):
                 code, tail = 99, "vacuous: no test ran\n" + tail
         except subprocess.TimeoutExpired:
             code, tail = None, "timeout"
-        results.append({"path": e["path"], "exit": code, "tail_sha256": hashlib.sha256(tail.encode()).hexdigest()})
+        finally:
+            kill_group(proc)
+        results.append({"path": e["path"], "exit": code, "tail": tail,
+                        "env_failure": env_failure(tail) if code not in (0, None) else None})
     return results
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.communicate(timeout=10)
+    except (subprocess.TimeoutExpired, ValueError):
+        pass
+
+
+ENV_FAILURE = (
+    ("missing python module", re.compile(r"ModuleNotFoundError|ImportError: (cannot import|No module)")),
+    ("missing command", re.compile(r"(command not found|No such file or directory: '[^']+'$|not found in PATH)", re.M)),
+    ("no git identity", re.compile(r"Please tell me who you are|empty ident name|unable to auto-detect email")),
+    ("offline cargo", re.compile(r"no matching package named|failed to (download|get|load source for)|"
+                                 r"attempting to make an HTTP request, but --offline")),
+    ("no network", re.compile(r"(Could not resolve host|Network is unreachable|Temporary failure in name resolution)")),
+)
+
+
+def env_failure(tail: str) -> str | None:
+    """Why a failure is the census's environment rather than the code, or None."""
+    for name, pattern in ENV_FAILURE:
+        if pattern.search(tail or ""):
+            return name
+    return None
 
 
 def checkout_at(clone: Path, sha: str) -> None:
@@ -401,7 +464,7 @@ def checkout_at(clone: Path, sha: str) -> None:
 
 
 def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str], timeout: int,
-            pytest_python: str | None) -> dict:
+            venv_python: str | None) -> dict:
     out = dict(row)
     if row["land"] != "reading":
         out["status"] = "land_unknown"
@@ -422,8 +485,9 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
     if reason:
         out["status"], out["detail"] = "multi_repo", reason
         return out
-    subjects = [(c["commit"]["message"] or "").splitlines()[0] if c["commit"]["message"] else "" for c in commits]
-    base, how, rng = resolve_range(clone, row["merge_commit"], pr.get("title") or "", subjects, row["pr"])
+    # A merge of main into the branch is dropped when the train rebases the branch onto main.
+    subjects = [first_line(c["commit"]["message"]) for c in commits if len(c.get("parents") or []) < 2]
+    base, how, rng = resolve_range(clone, row["merge_commit"], subjects, row["pr"])
     out["range"] = {"base": base, "how": how, "commits": len(rng)}
     if base is None:
         out["status"], out["detail"] = "range_unresolved", how
@@ -451,23 +515,26 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
     tag = f"{row['repo'].split('/')[-1]}-{worker}"
     checkout_at(clone, tip)
     for e in entries:
-        e["command"] = command_for(e["kind"], e["path"], clone, pytest_python)
+        e["command"] = command_for(e["kind"], e["path"], clone, venv_python)
     entries = [e for e in entries if e["command"]]
     out["entry_points"] = [{"path": e["path"], "kind": e["kind"], "command": e["command"]} for e in entries]
     if not entries:
         out["status"] = "tests_not_runnable"
         return out
-    tip_runs = run_entries(clone, entries, run_env(work, tag), sandbox, timeout)
+    tip_runs = run_entries(clone, entries, run_env(work, tag, clone), sandbox, timeout)
     out["tip_runs"] = tip_runs
     if any(r["exit"] is None for r in tip_runs):
         out["status"] = "timeout"
         return out
     if any(r["exit"] != 0 for r in tip_runs):
-        out["status"] = "fails_at_tip"
+        # A failure the census's own environment explains (a missing module,
+        # command, git identity or offline crate) says nothing about the task.
+        failed = [r for r in tip_runs if r["exit"] != 0]
+        out["status"] = "env_unrunnable" if any(r["env_failure"] for r in failed) else "fails_at_tip"
         return out
     checkout_at(clone, base)
     git(clone, "checkout", tip, "--", *changed)
-    base_runs = run_entries(clone, entries, run_env(work, tag), sandbox, timeout)
+    base_runs = run_entries(clone, entries, run_env(work, tag, clone), sandbox, timeout)
     out["base_runs"] = base_runs
     if any(r["exit"] is None for r in base_runs):
         out["status"] = "timeout"
@@ -476,6 +543,26 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
     else:
         out["status"] = "eligible"
     return out
+
+
+VENV_PACKAGES = ("pytest==9.0.3", "pyyaml")
+
+
+def make_venv(venv: Path, schemas: Path) -> tuple[str | None, str]:
+    """The Python the tests run under: pytest, pyyaml (as ccfg's CI installs) and
+    qontinui-schemas' own dependencies (installed from the given clone; each
+    run imports the package itself from the checkout under test). Returns the
+    interpreter and the sha256 of its `pip freeze`, or (None, 'absent')."""
+    py = venv / "bin" / "python"
+    if not py.exists():
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+        subprocess.run([str(py), "-m", "pip", "install", "-q", *VENV_PACKAGES], check=False)
+        subprocess.run([str(py), "-m", "pip", "install", "-q", str(schemas)], check=False)
+    if subprocess.run([str(py), "-m", "pytest", "--version"], capture_output=True).returncode != 0:
+        return None, "absent"
+    freeze = subprocess.run([str(py), "-m", "pip", "freeze", "--exclude-editable"], capture_output=True, text=True).stdout
+    freeze = "\n".join(line for line in freeze.splitlines() if not line.startswith("qontinui"))
+    return str(py), "pip-freeze sha256 " + hashlib.sha256(freeze.encode()).hexdigest()
 
 
 def collect(args) -> int:
@@ -487,15 +574,9 @@ def collect(args) -> int:
         return 2
     work = Path(args.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    start, end, rows, outside = candidates_from_snapshot(snapshot)
+    start, end, rows, outside, skipped = candidates_from_snapshot(snapshot)
     sandbox = sandbox_prefix()
-    pytest_python = None
-    venv = work / "venv"
-    if not (venv / "bin" / "python").exists():
-        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-        subprocess.run([str(venv / "bin" / "python"), "-m", "pip", "install", "-q", "pytest==9.0.3"], check=False)
-    if subprocess.run([str(venv / "bin" / "python"), "-m", "pytest", "--version"], capture_output=True).returncode == 0:
-        pytest_python = str(venv / "bin" / "python")
+    venv_python, venv_digest = make_venv(work / "venv", Path(clones["qontinui/qontinui-schemas"]).resolve())
     # One scratch clone per worker per repository, cloned from the given clone.
     worker_clones: dict[tuple[str, int], Path] = {}
     for repo in REPOS:
@@ -509,6 +590,9 @@ def collect(args) -> int:
             got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
             if got != main:
                 raise RuntimeError(f"{dest}: origin/main {got} != {main}")
+            # Nothing a test runs can push into the operator's clone: the remote
+            # URL points nowhere, while its main ref stays for the range reads.
+            git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
             worker_clones[(repo, k)] = dest
     header = {
         "census": "replay-eligibility/1",
@@ -520,9 +604,10 @@ def collect(args) -> int:
         "window_end": end.isoformat(),
         "origin_main": {r: git(Path(clones[r]).resolve(), "rev-parse", "refs/remotes/origin/main").strip() for r in REPOS},
         "sandbox": " ".join(sandbox) or "none",
-        "pytest": "venv pytest 9.0.3" if pytest_python else "absent",
+        "venv": venv_digest,
         "timeout_seconds": args.timeout,
-        "outside_window_land_unknown": outside,
+        "cited_without_land_time": outside,
+        "skipped_citations_without_pr": skipped,
     }
     slots: dict[str, list[int]] = {r: list(range(args.jobs)) for r in REPOS}
     results: dict[int, dict] = {}
@@ -531,24 +616,28 @@ def collect(args) -> int:
     # Each examined row is cached under the snapshot and the script commit, so a
     # killed collect resumes where it stopped; a changed script or snapshot,
     # or uncommitted changes to replay/, starts a fresh cache.
-    cache = work / "rows" / (
-        f"{header['manifest_sha256'][:16]}-{header['script_commit'][:16]}"
-        + ("-dirty" if header["script_dirty"] else "")
-        + f"-t{args.timeout}"
-    )
+    conditions = {k: header[k] for k in ("manifest_sha256", "script_commit", "origin_main", "sandbox", "venv",
+                                          "timeout_seconds")}
+    cache = work / "rows" / hashlib.sha256(json.dumps(conditions, sort_keys=True).encode()).hexdigest()[:24]
     cache.mkdir(parents=True, exist_ok=True)
 
     def task(i: int, row: dict) -> tuple[int, dict]:
         cached = cache / f"{row['repo'].replace('/', '__')}-{row['pr']}.json"
         if cached.exists() and not header["script_dirty"]:
-            return i, json.loads(cached.read_text(encoding="utf-8"))
+            hit = json.loads(cached.read_text(encoding="utf-8"))
+            if all(hit.get(f) == row.get(f) for f in row):
+                return i, hit
         with lock:
             k = slots[row["repo"]].pop()
         try:
-            result = examine(row, worker_clones[(row["repo"], k)], work, k, sandbox, args.timeout, pytest_python)
+            result = examine(row, worker_clones[(row["repo"], k)], work, k, sandbox, args.timeout, venv_python)
+        except Exception as exc:  # one row's fault is that row's UNKNOWN, never the whole census
+            result = dict(row, status="examine_error", detail=f"{type(exc).__name__}: {exc}"[:500])
         finally:
             with lock:
                 slots[row["repo"]].append(k)
+        if result["status"] in RETRY_STATUSES:
+            return i, result
         tmp = cached.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
         tmp.replace(cached)
@@ -614,9 +703,10 @@ def count(candidates_path: Path, thresholds: dict) -> dict:
         "window": {"start": header["window_start"], "end": header["window_end"], "days": round(days, 4)},
         "origin_main": header["origin_main"],
         "sandbox": header["sandbox"],
-        "pytest": header["pytest"],
+        "venv": header["venv"],
         "timeout_seconds": header["timeout_seconds"],
-        "outside_window_land_unknown": header["outside_window_land_unknown"],
+        "cited_without_land_time": header["cited_without_land_time"],
+        "skipped_citations_without_pr": header["skipped_citations_without_pr"],
         "candidates": total,
         "by_status": by_status,
         "by_repo": by_repo,
@@ -634,11 +724,27 @@ def count(candidates_path: Path, thresholds: dict) -> dict:
             "min_eligible_tasks": thresholds["replay"]["min_eligible_tasks"],
             "reaches_min": projected_pool >= thresholds["replay"]["min_eligible_tasks"],
         },
-        "design_size": {
-            "tasks": min(projected_pool, cap),
-            "cost_cap_tasks": cap,
-            "bound_by": "cost cap" if cap <= projected_pool else "projected pool",
-        },
+        "design_size": design_size(projected_pool, cap, thresholds["replay"]["min_eligible_tasks"]),
+    }
+
+
+def design_size(projected_pool: int, cap: int, minimum: int) -> dict:
+    """The size the design verdict table is run at: the projected pool, no larger than the registered run size.
+
+    The cost cap (`replay.max_account_weekly_share`) is a share of slot-hours.
+    No replay has run, so no slot-hours per task-solve are measured and the cap
+    cannot be turned into tasks here; the registered `replay.tasks_per_run`
+    stands in for it, and the census says so rather than calling it the cap.
+    """
+    tasks = min(projected_pool, cap)
+    return {
+        "tasks": tasks,
+        "registered_tasks_per_run": cap,
+        "bound_by": "registered tasks_per_run" if cap <= projected_pool else "projected pool",
+        "cost_cap": "not converted to tasks: no slot-hours per task-solve measured yet",
+        "below_min_eligible_tasks": tasks < minimum,
+        "power_sim": (f"python design/power_sim.py --tasks {tasks}" if tasks >= 3
+                      else f"none: {tasks} tasks is below the 3 design/power_sim.py accepts"),
     }
 
 
@@ -654,7 +760,8 @@ def render_md(c: dict) -> str:
         f"Window {c['window']['start']} to {c['window']['end']} ({c['window']['days']} days); snapshot manifest "
         f"`{c['manifest_sha256']}`; candidates file sha256 `{c['candidates_sha256']}`.",
         f"origin/main: " + ", ".join(f"{r} `{sha}`" for r, sha in sorted(c["origin_main"].items())) + ".",
-        f"Runs: sandbox `{c['sandbox']}`, {c['pytest']}, timeout {c['timeout_seconds']} s, one run per check.",
+        f"Runs: sandbox `{c['sandbox']}`, Python venv {c['venv']}, timeout {c['timeout_seconds']} s,"
+        " one run per check.",
         "",
         "| status | " + " | ".join(r.split("/")[-1] for r in sorted(c["by_repo"])) + " | all |",
         "|---|" + "---|" * (len(c["by_repo"]) + 1),
@@ -668,9 +775,10 @@ def render_md(c: dict) -> str:
         + f" | {c['candidates']} |",
         "",
         f"Coverage: {c['coverage']['decided']} of {c['coverage']['of']} candidates decided"
-        f" ({c['coverage']['share']}). Cited pull requests in these repositories whose land time the snapshot"
-        f" holds no reading of, so they may or may not fall in the window: "
-        + ", ".join(f"{r} {n}" for r, n in c["outside_window_land_unknown"].items()) + ".",
+        f" ({c['coverage']['share']}). Not candidates: cited pull requests in these repositories with no land"
+        f" time in the snapshot, landed or not (most never landed): "
+        + ", ".join(f"{r} {n}" for r, n in c["cited_without_land_time"].items())
+        + f"; citations with no pull request number skipped: {c['skipped_citations_without_pr']}.",
         "",
         f"Eligible per week (7-day bins from the window start): {c['eligible_per_week']['bins']}; mean"
         f" {c['eligible_per_week']['mean']}; at most {c['eligible_per_week']['upper_if_every_unknown_eligible']}"
@@ -679,7 +787,10 @@ def render_md(c: dict) -> str:
         f" {c['projection']['projected_pool']} (minimum {c['projection']['min_eligible_tasks']};"
         f" {'reached' if c['projection']['reaches_min'] else 'NOT reached'}).",
         f"Design size: {c['design_size']['tasks']} tasks, bound by the {c['design_size']['bound_by']}"
-        f" (cost cap {c['design_size']['cost_cap_tasks']} tasks).",
+        f" ({c['design_size']['registered_tasks_per_run']}); cost cap {c['design_size']['cost_cap']}."
+        + (" Below replay.min_eligible_tasks, so at this rate a run would not run (DEFINITIONS.md section 8,"
+           " Sample)." if c["design_size"]["below_min_eligible_tasks"] else ""),
+        f"Design verdict table: `{c['design_size']['power_sim']}`.",
         "",
         "Eligible: " + (", ".join(c["eligible_prs"]) or "none") + ".",
         "",

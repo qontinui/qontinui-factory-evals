@@ -33,8 +33,9 @@ TMPDIR, with credentials scrubbed from the environment and, where
 `unshare -n` works, no network. It writes one JSON line per candidate pull
 request holding everything it observed.
 
-`count` is pure: from the candidates file and the snapshot it writes
-`census.json` and `census.md`, byte for byte the same on every run. It counts
+`count` reads only the candidates file, the snapshot manifest and
+THRESHOLDS.toml, and writes `census.json` and `census.md`, byte for byte the
+same on every run at one commit; it records that commit. It counts
 each status, the eligible pull requests, the rule's coverage (the share of
 candidates whose status is decided rather than UNKNOWN), eligible lands per
 week, and the projected pool `replay.eligible_wait_weeks` weeks after a
@@ -138,9 +139,10 @@ STATUSES = (
 UNKNOWN_STATUSES = frozenset({"land_unknown", "gh_unreadable", "range_unresolved", "tests_not_runnable", "timeout",
                               "env_unrunnable", "examine_error"})
 
-# Not cached: a rate limit, a slow box or a passing fault may not recur on a resumed run.
-# Neither is a range whose tip the clone did not answer for (met under a full disk).
 CENSUS_ID = "replay-eligibility/2"
+
+# Not cached: a rate limit, a slow box or a passing fault may not recur on a resumed run.
+# Neither is a range whose tip the clone did not answer for (met under a full disk; see collect).
 RETRY_STATUSES = frozenset({"gh_unreadable", "timeout", "examine_error"})
 
 # The only variables a test run inherits; every credential the session holds is left behind.
@@ -367,7 +369,8 @@ def force_rmtree(path: Path) -> None:
     def unlock(func, p, _exc):
         try:
             os.chmod(os.path.dirname(p), stat.S_IRWXU)
-            os.chmod(p, stat.S_IRWXU)
+            if not os.path.islink(p):  # chmod follows a link: never touch what it points at
+                os.chmod(p, stat.S_IRWXU)
             func(p)
         except OSError:
             pass
@@ -479,7 +482,13 @@ ENV_FAILURE = (
     ("offline cargo", re.compile(r"no matching package named|failed to (download|get|load source for)|"
                                  r"attempting to make an HTTP request, but --offline")),
     ("no network", re.compile(r"(Could not resolve host|Network is unreachable|Temporary failure in name resolution)")),
+    ("no disk space", re.compile(r"No space left on device|Disk quota exceeded")),
 )
+
+# Explanations that also void a failure at the BASE. A missing module or command is
+# not among them: at the base it is often the very failure the range fixes (a test
+# importing a function or running a script the range adds).
+BASE_ENV_FAILURES = frozenset({"no git identity", "offline cargo", "no network", "no disk space"})
 
 
 def env_failure(tail: str) -> str | None:
@@ -572,6 +581,8 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
         out["status"] = "timeout"
     elif all(r["exit"] == 0 for r in base_runs):
         out["status"] = "passes_at_base"
+    elif any(r["exit"] != 0 and r["env_failure"] in BASE_ENV_FAILURES for r in base_runs):
+        out["status"] = "env_unrunnable"
     else:
         out["status"] = "eligible"
     return out
@@ -668,7 +679,7 @@ def collect(args) -> int:
         finally:
             with lock:
                 slots[row["repo"]].append(k)
-        if result["status"] in RETRY_STATUSES or result.get("detail") == "tip not in clone":
+        if result["status"] in RETRY_STATUSES or result.get("detail") == "tip not in clone":  # see RETRY_STATUSES
             return i, result
         tmp = cached.with_suffix(".tmp")
         try:  # the cache is an optimisation: a full disk costs a resume, never the census
@@ -703,7 +714,7 @@ def collect(args) -> int:
 def header_count_commit() -> str:
     """The commit `count` ran at, with `-dirty` when replay/ has uncommitted changes."""
     head = git(ROOT, "rev-parse", "HEAD", check=False).strip() or "unknown"
-    dirty = git(ROOT, "status", "--porcelain", "--", "replay", check=False).strip()
+    dirty = git(ROOT, "status", "--porcelain", "--", "replay", "THRESHOLDS.toml", check=False).strip()
     return head + ("-dirty" if dirty else "")
 
 

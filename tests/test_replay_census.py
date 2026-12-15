@@ -315,6 +315,7 @@ def test_run_env_inherits_only_its_allowlist(tmp_path, monkeypatch):
         ("*** Please tell me who you are.", "no git identity"),
         ("error: no matching package named `serde` found", "offline cargo"),
         ("curl: (6) Could not resolve host: github.com", "no network"),
+        ("OSError: [Errno 28] No space left on device", "no disk space"),
         ("AssertionError: expected 3, got 2", None),
         ("FAIL: the hook did not block", None),
     ],
@@ -592,3 +593,30 @@ def test_count_refuses_another_census_version(tmp_path):
     path.write_text("\n".join([json.dumps(header)] + lines[1:]) + "\n")
     with pytest.raises(ValueError, match="replay-eligibility/1"):
         census.count(path, THRESHOLDS)
+
+
+def test_force_rmtree_never_chmods_through_a_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text("x")
+    outside.chmod(0o644)
+    d = tmp_path / "tree" / "d"
+    d.mkdir(parents=True)
+    (d / "link").symlink_to(outside)
+    d.chmod(0o555)
+    census.force_rmtree(tmp_path / "tree")
+    assert not (tmp_path / "tree").exists()
+    assert outside.exists() and (outside.stat().st_mode & 0o777) == 0o644
+
+
+@needs_git
+def test_a_base_failure_the_environment_explains_is_unknown_not_eligible(repo, tmp_path, monkeypatch):
+    commit(repo, "root", {"a.txt": "0"})
+    tip = commit(repo, "fix: thing (#9)\n\nSession-Id: x", {"a.txt": "1", "scripts/disk-test.sh":
+                 'grep -q 1 a.txt || { echo "write: No space left on device"; exit 1; }\n'})
+    publish_main(repo)
+    monkeypatch.setattr(census, "gh_json", fake_gh({9: {"title": "t", "messages": ["m"]}}))
+    row = {"repo": CCFG, "pr": 9, "merged_at": "2026-12-10T00:00:00Z", "merge_commit": tip,
+           "land": "reading", "plan_slugs": [PLAN], "other_repo_lands": []}
+    r = census.examine(row, repo, tmp_path / "w", 0, [], 60, None)
+    assert r["status"] == "env_unrunnable"
+    assert r["base_runs"][0]["env_failure"] == "no disk space"

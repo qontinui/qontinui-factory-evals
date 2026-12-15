@@ -358,7 +358,7 @@ def test_a_timeout_ends_every_process_the_test_started(repo, tmp_path):
 
 def candidates_file(tmp_path: Path, statuses: list[tuple[str, str, str]]) -> Path:
     header = {
-        "census": "replay-eligibility/1", "script_commit": "c" * 40, "script_dirty": False,
+        "census": census.CENSUS_ID, "script_commit": "c" * 40, "script_dirty": False,
         "snapshot": "2026-12-15", "manifest_sha256": "m" * 64,
         "window_start": "2026-10-16T00:00:00+00:00", "window_end": "2026-12-15T00:00:00+00:00",
         "origin_main": {CCFG: "a" * 40, SCHEMAS: "b" * 40}, "sandbox": "none", "venv": "absent",
@@ -560,3 +560,35 @@ def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
     # The worker clone's origin points nowhere, so no test can push into the given clone.
     clone = tmp_path / "work" / "clones" / "qontinui-claude-config-0"
     assert real_git(clone, "remote", "get-url", "origin").strip() == str((tmp_path / "work" / "no-remote").resolve())
+
+
+def test_run_env_gives_each_run_fresh_dirs_and_removes_read_only_leftovers(tmp_path):
+    env = census.run_env(tmp_path, "repo-0")
+    locked = Path(env["HOME"], "objects", "ab")
+    locked.mkdir(parents=True)
+    (locked / "cd").write_text("x")
+    (locked / "cd").chmod(0o444)
+    locked.chmod(0o555)
+    again = census.run_env(tmp_path, "repo-0")  # the leftover cannot collide with a new run
+    assert again["HOME"] != env["HOME"] and again["TMPDIR"] != env["TMPDIR"]
+    census.release_env(env)
+    census.release_env(again)
+    assert not Path(env["HOME"]).exists() and not Path(again["HOME"]).exists()
+
+
+def test_upper_bound_counts_every_unknown_status(tmp_path):
+    statuses = [(CCFG, s, "2026-12-01T00:00:00+00:00") for s in sorted(census.UNKNOWN_STATUSES)]
+    statuses.append((CCFG, "eligible", "2026-12-01T00:00:00+00:00"))
+    c = census.count(candidates_file(tmp_path, statuses), THRESHOLDS)
+    weeks = c["window"]["days"] / 7
+    assert c["eligible_per_week"]["upper_if_every_unknown_eligible"] == round((1 + len(census.UNKNOWN_STATUSES)) / weeks, 4)
+
+
+def test_count_refuses_another_census_version(tmp_path):
+    path = candidates_file(tmp_path, [])
+    lines = path.read_text().splitlines()
+    header = json.loads(lines[0])
+    header["census"] = "replay-eligibility/1"
+    path.write_text("\n".join([json.dumps(header)] + lines[1:]) + "\n")
+    with pytest.raises(ValueError, match="replay-eligibility/1"):
+        census.count(path, THRESHOLDS)

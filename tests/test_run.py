@@ -127,8 +127,13 @@ if cmd == "verify":
 if cmd == "status":
     snap = Path(opt["--snapshot-dir"])
     sha = hashlib.sha256((snap / "manifest.json").read_bytes()).hexdigest()
-    text = Path(opt["--status-in"]).read_text()
-    Path(opt["--status-out"]).write_text(text + f"snapshot: {snap.name} manifest={sha} prev=x rows=1\n")
+    # as the real status does: drop the old chain: line, add this snapshot's line and a chain: line stamped now
+    # (FAKE_CHAIN_STAMP stands for now, so a test controls which runs share a stamp)
+    lines = [ln for ln in Path(opt["--status-in"]).read_text().splitlines() if not ln.startswith("chain: ")]
+    lines += [f"snapshot: {snap.name} manifest={sha} prev=x rows=1",
+              f"chain: {sum(ln.startswith('snapshot: ') for ln in lines) + 1} snapshots, verified "
+              f"{os.environ['FAKE_CHAIN_STAMP']}"]
+    Path(opt["--status-out"]).write_text("\n".join(lines) + "\n")
     sys.exit(int(os.environ.get("FAKE_STATUS_EXIT", "0")))
 sys.exit(2)
 '''
@@ -276,7 +281,7 @@ def world(tmp_path):
     stub = McpStub()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FAKE_", "QONTINUI_", "COORD_", "CTC_"))}
     env.update(FAKE_LOG=str(log), FAKE_TOKEN=TOKEN, FAKE_TENANT=TENANT, FAKE_CTC_STATE="proven",
-               FAKE_PREV_MANIFEST=str(prev_manifest), FAKE_TAKEN_STARTED=TAKEN_STARTED)
+               FAKE_PREV_MANIFEST=str(prev_manifest), FAKE_TAKEN_STARTED=TAKEN_STARTED, FAKE_CHAIN_STAMP="2027-01-04T07:00:00.000001Z")
     w = {"e": e, "c": c, "d": d, "origin": origin, "log": log, "stub": stub, "env": env,
          "scratch": tmp_path / "scratch", "tmp": tmp_path}
     yield w

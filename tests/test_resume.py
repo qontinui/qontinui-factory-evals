@@ -95,9 +95,18 @@ def test_a_run_killed_mid_compute_resumes_to_the_uninterrupted_plan(world):
     assert len((world["log"] / "takes").read_text().splitlines()) == 1
     assert not (b / "tables" / DATE).exists(), "compute writes into .partial and renames only when whole"
     reset_markers(world)
+    original_new = (b / "STATUS.new.md").read_bytes()
+    assert (b / "run.pid").is_file(), "the killed run left its pidfile"
 
-    pb = resume(world)
+    # status's re-check stamps a later chain: line; only that line differs, so the original bytes are published
+    pb = resume(world, FAKE_CHAIN_STAMP="2027-01-09T23:59:59.000001Z")
     assert pb.returncode == 0, pb.stdout + pb.stderr
+    check = (b / "STATUS.resume-check.md").read_bytes()
+    assert check != original_new and b"2027-01-09T23:59:59" in check
+    assert (b / "STATUS.new.md").read_bytes() == original_new
+    table_line = report_of(b)["publish"]["table_line"]
+    assert (b / "publish" / "STATUS.md").read_bytes() == original_new + table_line.encode() + b"\n"
+    assert not (b / "run.pid").exists(), "the resumed run removes its pidfile when it finishes"
     assert last_line(pb).startswith(f"RUN: ok {DATE} snapshot manifest=")
     assert last_line(pb).endswith("resumed (take skipped; compute ran)")
     assert plan_of(b) == plan_of(a)
@@ -359,3 +368,116 @@ def test_same_but_chain_ignores_only_the_chain_line(tmp_path):
     assert rm.same_but_chain(a, b)
     b.write_text("x\nchain: 2 snapshots, verified 2027-01-05T09:00:00Z\n")
     assert not rm.same_but_chain(a, b)
+
+
+# --- review fixes -------------------------------------------------------------------------------------------------
+
+def test_an_unproven_owner_on_resume_says_the_snapshot_is_intact(world):
+    kill_mid_compute(world)
+    (world["scratch"] / "pins.json").unlink()
+    reset_markers(world)
+    r = resume(world, FAKE_CTC_STATE="refuted", FAKE_POST_TENANT="abcdef01-1111-4222-8333-444455556666")
+    assert r.returncode == 3, r.stdout + r.stderr
+    line = last_line(r)
+    assert line.startswith("RUN: STOPPED owner-tenant refuted -- resume stopped before its pin check; snapshot ")
+    assert f"in {world['scratch']} is intact, re-run --resume once the owner is provable" in line
+    [call] = world["stub"].calls
+    args = call["body"]["params"]["arguments"]
+    assert "stopped before its pin check" in args["title"] and "is intact" in args["title"]
+    assert f"re-run weekly/run.py --resume on the same --scratch {world['scratch']}" in args["body"]
+    for text in (r.stdout, args["title"], args["body"]):
+        assert "no snapshot was taken" not in text and "catch-up take" not in text
+    assert not (world["log"] / "takes").exists()
+
+
+def test_a_status_refusal_on_resume_says_a_fresh_take_is_needed(world):
+    kill_mid_compute(world)
+    r = resume(world, FAKE_STATUS_EXIT="2")
+    assert r.returncode == 8, r.stdout + r.stderr
+    line = last_line(r)
+    assert line.startswith("RUN: STOPPED status refused (exit 2) on resume")
+    assert "needs a fresh take" in line and "new, empty --scratch" in line
+
+
+def test_a_manifest_blob_that_cannot_be_hashed_is_unknown(world):
+    kill_mid_compute(world)
+    real_git = shutil.which("git")
+    shim = world["tmp"] / "shim"
+    shim.mkdir()
+    (shim / "git").write_text(f'''#!/usr/bin/env bash
+for a in "$@"; do case "$a" in */snapshots/*/manifest.json) [ "$3" = hash-object ] && exit 128 ;; esac; done
+exec {real_git} "$@"
+''')
+    (shim / "git").chmod(0o755)
+    r = resume(world, PATH=f"{shim}:{world['env']['PATH']}")
+    assert r.returncode == 5, r.stdout + r.stderr
+    assert last_line(r).startswith("RUN: STOPPED dev-notes UNKNOWN -- git hash-object of the scratch manifest")
+    assert "PUBLISH" not in r.stdout
+
+
+def test_a_different_manifest_already_at_origin_is_refused(world):
+    kill_mid_compute(world)
+    clone = world["tmp"] / "other-publisher"
+    git("clone", "-q", str(world["origin"]), str(clone), cwd=world["tmp"])
+    dest = clone / "ledgers" / "horizon" / "snapshots" / DATE / "manifest.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text('{"date": "2027-01-04", "another": "run"}\n')
+    git("add", "-A", cwd=clone)
+    git("commit", "-qm", "another run's snapshot", cwd=clone)
+    git("push", "-q", "origin", "main", cwd=clone)
+    reset_markers(world)
+    r = resume(world)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert last_line(r).startswith("RUN: REFUSED --resume: origin/main ") and "DIFFERENT" in last_line(r)
+    assert "PUBLISH" not in r.stdout
+    assert not (world["log"] / "argv-verify.json").exists() and not (world["log"] / "argv-compute.json").exists()
+
+
+def test_a_table_only_resume_whose_pin_check_no_door_answers_posts_the_finding(world):
+    assert run(world).returncode == 0
+    publish_into_origin(world, world["scratch"], lambda path: "/tables/" not in path)
+    (world["scratch"] / "pins.json").unlink()
+    r = resume(world, FAKE_DOOR="dead")
+    assert r.returncode == 9, r.stdout + r.stderr
+    line = last_line(r)
+    assert line.startswith("RUN: PARTIAL pins no door answered -- https://x/mcp answered HTTP 503")
+    assert "already published" in line and line.endswith("posted")
+    [call] = world["stub"].calls
+    title = call["body"]["params"]["arguments"]["title"]
+    assert "no door answered" in title and "is already published" in title
+
+
+def test_a_resume_while_the_owning_run_is_alive_is_refused(world):
+    kill_mid_compute(world)
+    # a live process whose command line names run.py stands for the run that still owns the scratch dir
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "weekly/run.py"])
+    try:
+        (world["scratch"] / "run.pid").write_text(json.dumps({"pid": holder.pid, "started_at": "x"}) + "\n")
+        r = resume(world)
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "may still be running" in last_line(r) and f"pid {holder.pid}" in last_line(r)
+        assert json.loads((world["scratch"] / "run.pid").read_text())["pid"] == holder.pid, "pidfile untouched"
+    finally:
+        holder.kill()
+        holder.wait()
+    r = resume(world)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (world["scratch"] / "run.pid").exists()
+
+
+def test_a_live_pid_that_is_not_run_py_does_not_block_a_resume(world):
+    kill_mid_compute(world)
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        (world["scratch"] / "run.pid").write_text(json.dumps({"pid": holder.pid, "started_at": "x"}) + "\n")
+        r = resume(world)
+        assert r.returncode == 0, r.stdout + r.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_every_run_records_its_pid_and_removes_it_when_it_finishes(world):
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert not (world["scratch"] / "run.pid").exists()

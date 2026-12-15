@@ -13,12 +13,14 @@ What a scratch directory of weekly/run.py holds, in the order the run writes it:
     ledger/snapshots/          compute's input, derived
     tables/<date>/             compute's output plus a copy of pins.json
     publish/, commit-msg.txt, run.json   the plan, written last
+    run.pid                    the pid of the run that owns the directory, removed when that run finishes
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +28,7 @@ from pathlib import Path
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 TABLE_FILES = ("table.json", "table.md", "pins.json")
+PIDFILE = "run.pid"
 
 
 @dataclass
@@ -188,3 +191,59 @@ def inspect(scratch: Path, date: str | None) -> ResumeState:
     st.table_dir = scratch / "tables" / st.date
     st.table_state = table_state(st.table_dir, st.pins_path)
     return st
+
+
+# --- the run that owns a scratch dir ---------------------------------------------------------------------------
+
+def write_pidfile(path: Path, started_at: str) -> None:
+    """This process owns the scratch dir: {"pid", "started_at"}, written over any earlier run's."""
+    path.write_text(json.dumps({"pid": os.getpid(), "started_at": started_at}) + "\n", encoding="utf-8")
+
+
+def read_pidfile(path: Path) -> dict | None:
+    data = read_json(path)
+    return data if data is not None and isinstance(data.get("pid"), int) and data["pid"] > 0 else None
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with this pid exists. A pid this process may not signal exists."""
+    if os.name == "nt":  # os.kill would terminate it there; ask the kernel instead
+        import ctypes
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def pid_cmdline(pid: int) -> str | None:
+    """The process's command line from /proc, or None where it cannot be read."""
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def live_owner(path: Path) -> str | None:
+    """Why the run recorded in the pidfile may still be running, or None when it is not (no pidfile, a dead pid, a
+    pid now held by a process that is not run.py, or this process). A live pid whose command line cannot be read
+    counts as running: that is UNKNOWN, and resuming under a live writer would race it."""
+    rec = read_pidfile(path)
+    if rec is None or rec["pid"] == os.getpid() or not pid_alive(rec["pid"]):
+        return None
+    cmd = pid_cmdline(rec["pid"])
+    if cmd is not None and "run.py" not in cmd:
+        return None
+    what = "its command line names run.py" if cmd is not None else "its command line cannot be read"
+    return f"pid {rec['pid']} started {rec.get('started_at')} is alive and {what}"

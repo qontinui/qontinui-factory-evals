@@ -446,7 +446,8 @@ def run_entries(checkout: Path, entries: list[dict], env: dict, sandbox: list[st
         finally:
             kill_group(proc)
         results.append({"path": e["path"], "exit": code, "tail": tail,
-                        "env_failure": env_failure(tail) if code not in (0, None) else None})
+                        "env_failure": env_failure(tail) if code not in (0, None) else None,
+                        "env_failures": env_failures(tail) if code not in (0, None) else []})
     return results
 
 
@@ -489,6 +490,11 @@ ENV_FAILURE = (
 # not among them: at the base it is often the very failure the range fixes (a test
 # importing a function or running a script the range adds).
 BASE_ENV_FAILURES = frozenset({"no git identity", "offline cargo", "no network", "no disk space"})
+
+
+def env_failures(tail: str) -> list[str]:
+    """Every environment explanation the output carries, in ENV_FAILURE order."""
+    return [name for name, pattern in ENV_FAILURE if pattern.search(tail or "")]
 
 
 def env_failure(tail: str) -> str | None:
@@ -581,7 +587,7 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
         out["status"] = "timeout"
     elif all(r["exit"] == 0 for r in base_runs):
         out["status"] = "passes_at_base"
-    elif any(r["exit"] != 0 and r["env_failure"] in BASE_ENV_FAILURES for r in base_runs):
+    elif any(r["exit"] != 0 and BASE_ENV_FAILURES.intersection(r["env_failures"]) for r in base_runs):
         out["status"] = "env_unrunnable"
     else:
         out["status"] = "eligible"

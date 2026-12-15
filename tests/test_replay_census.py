@@ -620,3 +620,10 @@ def test_a_base_failure_the_environment_explains_is_unknown_not_eligible(repo, t
     r = census.examine(row, repo, tmp_path / "w", 0, [], 60, None)
     assert r["status"] == "env_unrunnable"
     assert r["base_runs"][0]["env_failure"] == "no disk space"
+
+
+def test_env_failures_names_every_explanation():
+    tail = "ModuleNotFoundError: x\nOSError: [Errno 28] No space left on device"
+    assert census.env_failure(tail) == "missing python module"
+    assert census.env_failures(tail) == ["missing python module", "no disk space"]
+    assert census.BASE_ENV_FAILURES.intersection(census.env_failures(tail))

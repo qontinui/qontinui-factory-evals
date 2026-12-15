@@ -103,12 +103,14 @@ def test_candidates_window_land_and_plans(tmp_path):
             citation(CCFG, 14, card("2026-12-12T00:00:00Z"), document=True),           # docs-only
             citation(SCHEMAS, 5, card("2026-12-10T10:00:00Z")),                       # same plan, other repo
             citation("qontinui/qontinui-coord", 9, card("2026-12-10T00:00:00Z")),     # repo not censused
+            citation(CCFG, None, card("2026-12-10T00:00:00Z")),                       # branch-only citation
         ]),
         ("u2", [citation(CCFG, 20, card("2026-12-01T00:00:00Z"))]),
         ("u3", [citation(CCFG, 20, card("2026-12-01T00:00:00Z"))]),
     ]
     snap = write_snapshot(tmp_path, units, rows)
-    start, end, cands, outside = census.candidates_from_snapshot(snap)
+    start, end, cands, outside, skipped = census.candidates_from_snapshot(snap)
+    assert skipped == 1
     assert end.isoformat() == "2026-12-15T00:00:00+00:00"
     assert (end - start).days == 60
     keyed = {(c["repo"], c["pr"]): c for c in cands}
@@ -187,22 +189,32 @@ def test_resolve_range_shapes(repo):
     c2 = commit(repo, "fix: two", {"a.txt": "2"})
     squash = commit(repo, "feat: squashed title (#41)", {"a.txt": "3"})
     publish_main(repo)
-    assert census.resolve_range(repo, c2, "t", ["fix: one", "fix: two"]) == (base, "2 rebased commits", [c1, c2])
-    assert census.resolve_range(repo, squash, "feat: squashed title", ["x", "y"])[:2] == (c2, "squash")
-    assert census.resolve_range(repo, squash, "edited later", ["x", "y"], 41)[:2] == (c2, "squash (#N)")
-    assert census.resolve_range(repo, squash, "edited later", ["x", "y"], 42)[:2] == (None, "range not matched")
-    assert census.resolve_range(repo, "f" * 40, "t", [])[:2] == (None, "tip not in clone")
-    assert census.resolve_range(repo, None, "t", [])[:2] == (None, "no merge_commit")
+    assert census.resolve_range(repo, c2, ["fix: one", "fix: two"]) == (base, "2 rebased commits", [c1, c2])
+    assert census.resolve_range(repo, squash, ["x", "y"], 41)[:2] == (c2, "squash (#N)")
+    assert census.resolve_range(repo, squash, ["x", "y"], 42)[:2] == (None, "range not matched")
+    # A multi-commit land whose subjects do not match is never read as a squash of
+    # its last commit: that base would already hold the earlier commits.
+    assert census.resolve_range(repo, c2, ["fix: one", "fix: two (edited)"], 99)[:2] == (None, "range not matched")
+    assert census.resolve_range(repo, "f" * 40, [])[:2] == (None, "tip not in clone")
+    assert census.resolve_range(repo, None, [])[:2] == (None, "no merge_commit")
     # A commit off main is not a land.
     sh(repo, "git", "checkout", "-q", "-b", "side", base)
     side = commit(repo, "side", {"b.txt": "1"})
-    assert census.resolve_range(repo, side, "side", ["side"])[:2] == (None, "tip not on origin/main")
+    assert census.resolve_range(repo, side, ["side"])[:2] == (None, "tip not on origin/main")
     # A merge commit's range starts at its first parent.
     sh(repo, "git", "checkout", "-q", "main")
     sh(repo, "git", "merge", "-q", "--no-ff", "-m", "Merge side", "side")
     merge = sh(repo, "git", "rev-parse", "HEAD")
     publish_main(repo)
-    assert census.resolve_range(repo, merge, "t", []) == (squash, "merge commit", [side, merge])
+    assert census.resolve_range(repo, merge, []) == (squash, "merge commit", [side, merge])
+
+
+@needs_git
+def test_resolve_range_compares_first_lines(repo):
+    base = commit(repo, "root", {"a.txt": "0"})
+    c1 = commit(repo, "fix: a subject\nthat wraps\n\nbody", {"a.txt": "1"})
+    publish_main(repo)
+    assert census.resolve_range(repo, c1, ["fix: a subject"])[:2] == (base, "1 rebased commits")
 
 
 TEST_SH = """#!/usr/bin/env bash
@@ -219,6 +231,7 @@ def fake_gh(prs: dict[int, dict]):
         if "/commits" in path:
             return [] if "page=2" in path else [{"commit": {"message": m}} for m in pr["messages"]]
         return {"title": pr["title"], "body": pr.get("body"), "labels": [], "commits": len(pr["messages"])}
+    gh_json.prs = prs
     return gh_json
 
 
@@ -277,13 +290,66 @@ def test_examine_timeout_is_unknown(repo, tmp_path, monkeypatch):
     assert census.examine(row, repo, tmp_path / "w", 0, [], 1, None)["status"] == "timeout"
 
 
-def test_run_env_scrubs_credentials(tmp_path, monkeypatch):
-    monkeypatch.setenv("COORD_DEVICE_JWT", "secret")
-    monkeypatch.setenv("GH_TOKEN", "secret")
-    monkeypatch.setenv("SOME_PASSWORD", "secret")
+def test_run_env_inherits_only_its_allowlist(tmp_path, monkeypatch):
+    for name in ("COORD_DEVICE_JWT", "GH_TOKEN", "SOME_PASSWORD", "AWS_PROFILE", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, "secret")
     env = census.run_env(tmp_path, "repo-0")
     assert not any(v == "secret" for v in env.values())
+    inherited = set(env) - {"HOME", "TMPDIR", "LANG", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR",
+                            "PYTHONDONTWRITEBYTECODE", "GIT_CONFIG_NOSYSTEM"}
+    assert inherited <= set(census.ENV_KEEP)
     assert env["HOME"].startswith(str(tmp_path))
+    assert "email = census@invalid" in Path(env["HOME"], ".gitconfig").read_text()
+    assert "PYTHONPATH" not in env
+    checkout = tmp_path / "co"
+    (checkout / "src").mkdir(parents=True)
+    assert census.run_env(tmp_path, "repo-0", checkout)["PYTHONPATH"] == str(checkout / "src")
+
+
+@pytest.mark.parametrize(
+    "tail, expected",
+    [
+        ("Traceback\nModuleNotFoundError: No module named 'pydantic'", "missing python module"),
+        ("ImportError: cannot import name 'x' from 'y'", "missing python module"),
+        ("foo.sh: line 3: jq: command not found", "missing command"),
+        ("*** Please tell me who you are.", "no git identity"),
+        ("error: no matching package named `serde` found", "offline cargo"),
+        ("curl: (6) Could not resolve host: github.com", "no network"),
+        ("AssertionError: expected 3, got 2", None),
+        ("FAIL: the hook did not block", None),
+    ],
+)
+def test_env_failure(tail, expected):
+    assert census.env_failure(tail) == expected
+
+
+@needs_git
+def test_a_tip_failure_the_environment_explains_is_unknown(repo, tmp_path, monkeypatch):
+    commit(repo, "root", {"a.txt": "0"})
+    tip = commit(repo, "test: needs a tool (#8)\n\nSession-Id: x",
+                 {"scripts/tool-test.sh": "no-such-tool-zz --version\n"})
+    publish_main(repo)
+    monkeypatch.setattr(census, "gh_json", fake_gh({8: {"title": "t", "messages": ["m"]}}))
+    row = {"repo": CCFG, "pr": 8, "merged_at": "2026-12-10T00:00:00Z", "merge_commit": tip,
+           "land": "reading", "plan_slugs": [PLAN], "other_repo_lands": []}
+    r = census.examine(row, repo, tmp_path / "w", 0, [], 60, None)
+    assert r["status"] == "env_unrunnable"
+    assert r["tip_runs"][0]["env_failure"] == "missing command"
+    assert "env_unrunnable" in census.UNKNOWN_STATUSES
+
+
+@needs_git
+def test_a_timeout_ends_every_process_the_test_started(repo, tmp_path):
+    marker = tmp_path / "marker"
+    script = f"#!/usr/bin/env bash\n( sleep 3; touch {marker} ) &\nsleep 30\n"
+    (repo / "t-test.sh").write_text(script)
+    entries = [{"path": "t-test.sh", "kind": "bash", "command": ["bash", "t-test.sh"]}]
+    results = census.run_entries(repo, entries, census.run_env(tmp_path, "r-0"), [], 1)
+    assert results[0]["exit"] is None
+    import time
+
+    time.sleep(4)
+    assert not marker.exists(), "a grandchild outlived the timeout"
 
 
 # ---------------------------------------------------------------------------
@@ -295,8 +361,8 @@ def candidates_file(tmp_path: Path, statuses: list[tuple[str, str, str]]) -> Pat
         "census": "replay-eligibility/1", "script_commit": "c" * 40, "script_dirty": False,
         "snapshot": "2026-12-15", "manifest_sha256": "m" * 64,
         "window_start": "2026-10-16T00:00:00+00:00", "window_end": "2026-12-15T00:00:00+00:00",
-        "origin_main": {CCFG: "a" * 40, SCHEMAS: "b" * 40}, "sandbox": "none", "pytest": "absent",
-        "timeout_seconds": 300, "outside_window_land_unknown": {CCFG: 3},
+        "origin_main": {CCFG: "a" * 40, SCHEMAS: "b" * 40}, "sandbox": "none", "venv": "absent",
+        "timeout_seconds": 300, "cited_without_land_time": {CCFG: 3}, "skipped_citations_without_pr": 0,
     }
     path = tmp_path / "candidates.jsonl"
     lines = [json.dumps(header, sort_keys=True)]
@@ -326,14 +392,29 @@ def test_count_tallies_coverage_and_projection(tmp_path):
     wait = THRESHOLDS["replay"]["eligible_wait_weeks"]
     assert c["projection"]["projected_pool"] == int(4 / weeks * wait)
     assert c["projection"]["reaches_min"] is False
-    assert c["design_size"] == {"tasks": int(4 / weeks * wait), "cost_cap_tasks": 30, "bound_by": "projected pool"}
+    size = int(4 / weeks * wait)
+    assert c["design_size"]["tasks"] == size
+    assert c["design_size"]["bound_by"] == "projected pool"
+    assert c["design_size"]["below_min_eligible_tasks"] is True
+    assert c["design_size"]["power_sim"] == (f"python design/power_sim.py --tasks {size}" if size >= 3
+                                             else f"none: {size} tasks is below the 3 design/power_sim.py accepts")
 
 
 def test_count_design_size_bound_by_cap(tmp_path):
     statuses = [(CCFG, "eligible", "2026-11-20T00:00:00Z")] * 100
     c = census.count(candidates_file(tmp_path, statuses), THRESHOLDS)
-    assert c["design_size"] == {"tasks": 30, "cost_cap_tasks": 30, "bound_by": "cost cap"}
+    assert c["design_size"]["tasks"] == 30
+    assert c["design_size"]["registered_tasks_per_run"] == 30
+    assert c["design_size"]["bound_by"] == "registered tasks_per_run"
+    assert c["design_size"]["power_sim"] == "python design/power_sim.py --tasks 30"
+    assert c["design_size"]["below_min_eligible_tasks"] is False
+    assert "not converted" in c["design_size"]["cost_cap"]
     assert c["projection"]["reaches_min"] is True
+
+
+def test_design_size_below_what_power_sim_accepts():
+    d = census.design_size(2, 30, 30)
+    assert d["tasks"] == 2 and d["power_sim"].startswith("none: 2 tasks")
 
 
 def test_count_refuses_an_unknown_status(tmp_path):
@@ -431,3 +512,36 @@ def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
     assert (tmp_path / "a.jsonl").read_bytes() == (tmp_path / "b.jsonl").read_bytes()
     rows = [json.loads(line) for line in (tmp_path / "a.jsonl").read_text().splitlines()[1:]]
     assert [r["status"] for r in rows] == ["eligible"]
+    # Another script commit is another cache: the row is examined again.
+    commit_sha = ["d" * 40]
+
+    def other_git(clone, *args, check=True):
+        if Path(clone) == census.ROOT and args[:1] in (("rev-parse",), ("status",)):
+            return commit_sha[0] + "\n" if args[0] == "rev-parse" else ""
+        return real_git(clone, *args, check=check)
+
+    monkeypatch.setattr(census, "git", other_git)
+    assert census.main(argv + ["--out", str(tmp_path / "c.jsonl")]) == 0
+    assert len(calls) == 2
+    # A transient GitHub failure is recorded but not cached, so a resumed run retries it.
+    commit_sha[0] = "e" * 40
+
+    def failing(path):
+        raise RuntimeError("gh api: HTTP 403 rate limit")
+
+    monkeypatch.setattr(census, "gh_json", failing)
+    assert census.main(argv + ["--out", str(tmp_path / "d.jsonl")]) == 0
+    assert json.loads((tmp_path / "d.jsonl").read_text().splitlines()[1])["status"] == "gh_unreadable"
+    monkeypatch.setattr(census, "gh_json", fake_gh({1: {"title": "t", "messages": ["m"]}}))
+    assert census.main(argv + ["--out", str(tmp_path / "e.jsonl")]) == 0
+    assert len(calls) == 4
+    assert json.loads((tmp_path / "e.jsonl").read_text().splitlines()[1])["status"] == "eligible"
+    # A git fault inside one row is that row's UNKNOWN, and the census still writes its file.
+    commit_sha[0] = "f" * 40
+    monkeypatch.setattr(census, "checkout_at", lambda *a: (_ for _ in ()).throw(RuntimeError("git checkout: boom")))
+    assert census.main(argv + ["--out", str(tmp_path / "f.jsonl")]) == 0
+    row = json.loads((tmp_path / "f.jsonl").read_text().splitlines()[1])
+    assert row["status"] == "examine_error" and "boom" in row["detail"]
+    # The worker clone's origin points nowhere, so no test can push into the given clone.
+    clone = tmp_path / "work" / "clones" / "qontinui-claude-config-0"
+    assert real_git(clone, "remote", "get-url", "origin").strip() == str((tmp_path / "work" / "no-remote").resolve())

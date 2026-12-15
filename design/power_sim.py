@@ -1,9 +1,10 @@
 """The design simulation behind the replay numbers in THRESHOLDS.toml.
 
-It reads no factory data: every input is synthetic. Each trial draws 30 tasks'
-success probabilities from a Beta distribution, draws three replicate results
-per task and arm from them, builds the arms the way DEFINITIONS.md sections 8
-and 9 build them, and runs the comparison of section 8 on them:
+It reads no factory data: every input is synthetic. Each trial draws the
+success probabilities of a run's tasks (30 by default; see `--tasks` below)
+from a Beta distribution, draws three replicate results per task and arm from
+them, builds the arms the way DEFINITIONS.md sections 8 and 9 build them, and
+runs the comparison of section 8 on them:
 
 - the planted regression: the degraded arm fails every replicate on a share of
   the tasks, and the design power is the share of trials in which it falls;

@@ -538,10 +538,25 @@ def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
     assert json.loads((tmp_path / "e.jsonl").read_text().splitlines()[1])["status"] == "eligible"
     # A git fault inside one row is that row's UNKNOWN, and the census still writes its file.
     commit_sha[0] = "f" * 40
+    real_checkout_at = census.checkout_at
     monkeypatch.setattr(census, "checkout_at", lambda *a: (_ for _ in ()).throw(RuntimeError("git checkout: boom")))
     assert census.main(argv + ["--out", str(tmp_path / "f.jsonl")]) == 0
     row = json.loads((tmp_path / "f.jsonl").read_text().splitlines()[1])
     assert row["status"] == "examine_error" and "boom" in row["detail"]
+    # A cache that cannot be written (a full disk) costs the cache, not the census.
+    commit_sha[0] = "1" * 40
+    monkeypatch.setattr(census, "checkout_at", real_checkout_at)
+    real_write = Path.write_text
+
+    def full_disk(self, *a, **k):
+        if self.suffix == ".tmp":
+            raise OSError(28, "No space left on device")
+        return real_write(self, *a, **k)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    assert census.main(argv + ["--out", str(tmp_path / "g.jsonl")]) == 0
+    monkeypatch.setattr(Path, "write_text", real_write)
+    assert json.loads((tmp_path / "g.jsonl").read_text().splitlines()[1])["status"] == "eligible"
     # The worker clone's origin points nowhere, so no test can push into the given clone.
     clone = tmp_path / "work" / "clones" / "qontinui-claude-config-0"
     assert real_git(clone, "remote", "get-url", "origin").strip() == str((tmp_path / "work" / "no-remote").resolve())

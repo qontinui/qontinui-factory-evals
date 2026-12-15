@@ -639,8 +639,12 @@ def collect(args) -> int:
         if result["status"] in RETRY_STATUSES:
             return i, result
         tmp = cached.with_suffix(".tmp")
-        tmp.write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
-        tmp.replace(cached)
+        try:  # the cache is an optimisation: a full disk costs a resume, never the census
+            tmp.write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
+            tmp.replace(cached)
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            print(f"collect: row cache not written for {row['repo']}#{row['pr']}: {exc}", file=sys.stderr)
         return i, result
 
     per_repo_pool = {r: concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) for r in REPOS}

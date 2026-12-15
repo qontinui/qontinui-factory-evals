@@ -98,7 +98,8 @@ about 30 minutes and reads a later, different coord. Plan
 (exit 2) unless the scratch holds one snapshots/<date>/manifest.json, STATUS.md
 and its STATUS.md.pin sidecar (which names R), while the run recorded in
 <scratch>/run.pid is alive and was created at run.pid's started_at (every run
-claims run.pid with O_EXCL, recording its own creation time, and removes it
+claims run.pid with O_EXCL, recording its own creation time (on Linux also
+its boot_id and starttime ticks, compared exactly), and removes it
 when it finishes; a killed one leaves it; a pid since reused by another
 process does not block; a live pid whose creation time cannot be read does,
 until someone confirms the original run is gone and deletes run.pid), and unless
@@ -141,7 +142,7 @@ EXIT CODES (every exit path ends with one `RUN: ...` line)
                            wrote STATUS.new.md prints the snapshot's publish plan with the table withheld
     2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty; under --resume a scratch dir
                            with no snapshot manifest or no STATUS.md.pin, its owning run (run.pid) still alive
-                           or not provably gone, a lost race for run.pid,
+                           or not provably gone, an unreadable run.pid, a lost race for run.pid,
                            E's HEAD not the procedure commit, or origin/main holding a DIFFERENT manifest for the date
     3  RUN: STOPPED owner-tenant <refuted|unknown>   finding posted (its id printed)
     4  RUN: STOPPED owner-tenant <refuted|unknown>   finding NOT posted: its body is printed for the caller
@@ -1201,8 +1202,7 @@ def validate(run: Run, args: argparse.Namespace) -> None:
             raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: {state.problem}")
         live, judged = resume.live_owner(run.scratch / resume.PIDFILE)
         if live is not None:
-            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: the run that owns {run.scratch} may still be running "
-                                     f"({live})")
+            raise Stop(EXIT_REFUSED, f"RUN: REFUSED --resume: {live}")
         run.resume_state = state
     elif run.scratch.exists() and (not run.scratch.is_dir() or any(run.scratch.iterdir())):
         raise Stop(EXIT_REFUSED, f"RUN: REFUSED --scratch {run.scratch} is not an empty or absent directory")

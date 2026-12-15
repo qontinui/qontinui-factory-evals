@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -200,7 +201,8 @@ def inspect(scratch: Path, date: str | None) -> ResumeState:
 #
 # Every run claims <scratch>/run.pid with {"pid", "started_at"}: started_at is the process's creation time in epoch
 # seconds, read the same way a later --resume reads a live pid's, so a pid the kernel has since handed to another
-# process is told apart from the run that wrote the file.
+# process is told apart from the run that wrote the file. On Linux it also records the exact identity, the boot's
+# boot_id and the raw starttime ticks (proc(5) field 22), which are compared exactly instead of the seconds.
 
 START_TOLERANCE_SECS = 2.0  # creation times are whole seconds on macOS and btime-based on Linux
 
@@ -240,20 +242,50 @@ def process_start(pid: int) -> float | None:
     return None
 
 
+def linux_identity(pid: int) -> dict | None:
+    """{"boot_id", "starttime_ticks"} of a Linux process, or None where either cannot be read."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        ticks = int(stat[stat.rindex(")") + 2:].split()[22 - 3])
+        return {"boot_id": current_boot_id(), "starttime_ticks": ticks} if current_boot_id() else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def current_boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except OSError:
+        return None
+
+
 def read_pidfile(path: Path) -> dict | None:
     data = read_json(path)
     return data if data is not None and isinstance(data.get("pid"), int) and data["pid"] > 0 else None
 
 
 def release_stale(path: Path, judged: bytes | None) -> None:
-    """Remove run.pid only if it still holds the bytes judged stale: a claim another run made since is kept."""
+    """Remove run.pid only if it still holds the bytes judged stale, atomically: rename it aside to a unique name,
+    compare what was moved, and unlink it only when it is the stale record. A claim another run made since is put
+    back with os.link and FileExistsError raised (a lost race); when it cannot be put back, the same."""
     if judged is None:
         return
+    aside = path.with_name(f"{path.name}.stale.{os.getpid()}.{secrets.token_hex(6)}")
     try:
-        if path.read_bytes() == judged:
-            path.unlink()
+        os.rename(path, aside)
     except FileNotFoundError:
-        pass
+        return
+    moved = aside.read_bytes()
+    if moved == judged:
+        aside.unlink()
+        return
+    try:
+        os.link(aside, path)
+    finally:
+        aside.unlink()
+    raise FileExistsError(f"{path} was claimed by another run after it was judged stale")
 
 
 def claim_pidfile(path: Path, judged: bytes | None) -> None:
@@ -263,7 +295,7 @@ def claim_pidfile(path: Path, judged: bytes | None) -> None:
     started = process_start(os.getpid())
     record = {"pid": os.getpid(), "started_at": started if started is not None else time.time(),
               "started_source": "process creation time" if started is not None else "time written (creation "
-              "time unreadable)"}
+              "time unreadable)", **(linux_identity(os.getpid()) or {})}
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
@@ -301,30 +333,44 @@ def pid_argv(pid: int) -> list[str] | None:
 
 
 def live_owner(path: Path) -> tuple[str | None, bytes | None]:
-    """(why the run recorded in run.pid may still be running, or None; the pidfile bytes judged).
+    """(why --resume may not take this scratch dir, or None; the pidfile bytes judged).
 
-    Not running: no pidfile, a dead pid, this process, a live pid none of whose arguments is a file named run.py,
-    or a live pid whose creation time differs from the recorded started_at (the pid was reused). Running: a live pid
-    created at started_at. A live pid whose creation time cannot be compared is UNKNOWN and counts as running,
-    because resuming under a live writer would race it; the reason then names the remedy."""
+    Not running: no pidfile, a dead pid, this process, a live pid none of whose arguments is a file named run.py, or
+    a live pid that is another process. On Linux a record carrying boot_id and starttime_ticks is compared exactly:
+    another boot means the recorded pid is dead, the same ticks mean the owner, other ticks a reused pid. Elsewhere
+    the creation time is compared with started_at within START_TOLERANCE_SECS. A live pid that cannot be compared is
+    UNKNOWN and counts as running, because resuming under a live writer would race it; the reason names the remedy.
+    A pidfile that exists and cannot be read refuses with its own reason."""
     try:
         judged = path.read_bytes()
     except FileNotFoundError:
         return None, None
-    except OSError:
-        judged = None
+    except OSError as exc:
+        return (f"{path} exists and cannot be read ({type(exc).__name__}: {exc.strerror or exc}); fix its "
+                "permissions, or confirm the original run is gone and delete it"), None
     rec = read_pidfile(path)
-    if rec is None or rec["pid"] == os.getpid() or not pid_alive(rec["pid"]):
+    if rec is None or rec["pid"] == os.getpid():
         return None, judged
     pid = rec["pid"]
+    exact = isinstance(rec.get("boot_id"), str) and isinstance(rec.get("starttime_ticks"), int)
+    if exact and current_boot_id() not in (None, rec["boot_id"]):
+        return None, judged  # recorded in another boot: that process is gone
+    if not pid_alive(pid):
+        return None, judged
     argv = pid_argv(pid)
     if argv is not None and not any(os.path.basename(a) == "run.py" for a in argv):
         return None, judged
+    owner = (f"the run that owns this scratch dir may still be running: pid {pid} is alive and was created at the "
+             "recorded {what}; resume only once it has died")
+    if exact and (ident := linux_identity(pid)) is not None and ident["boot_id"] == rec["boot_id"]:
+        if ident["starttime_ticks"] != rec["starttime_ticks"]:
+            return None, judged
+        return owner.format(what=f"starttime {rec['starttime_ticks']} in boot {rec['boot_id']}"), judged
     recorded, actual = rec.get("started_at"), process_start(pid)
     if isinstance(recorded, (int, float)) and not isinstance(recorded, bool) and actual is not None:
         if abs(actual - recorded) > START_TOLERANCE_SECS:
             return None, judged
-        return (f"pid {pid} is alive and was created at the recorded started_at {recorded}: it is the run that owns "
-                "this scratch dir; resume only once it has died"), judged
-    return (f"pid {pid} is alive and its creation time cannot be compared with run.pid's started_at "
-            f"({recorded!r}): confirm the original run is gone, then delete {path}"), judged
+        return owner.format(what=f"started_at {recorded}"), judged
+    return (f"the run that owns this scratch dir may still be running: pid {pid} is alive and its creation time "
+            f"cannot be compared with run.pid's started_at ({recorded!r}): confirm the original run is gone, then "
+            f"delete {path}"), judged

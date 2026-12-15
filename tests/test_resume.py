@@ -8,6 +8,7 @@ test kills a run mid-compute with SIGKILL and asserts the resumed publish plan e
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -460,8 +461,8 @@ def _holder(*argv):
     return proc, started
 
 
-def _write_pid(w, pid, started_at):
-    (w["scratch"] / "run.pid").write_text(json.dumps({"pid": pid, "started_at": started_at}) + "\n")
+def _write_pid(w, pid, started_at, **identity):
+    (w["scratch"] / "run.pid").write_text(json.dumps({"pid": pid, "started_at": started_at, **identity}) + "\n")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
@@ -469,11 +470,13 @@ def test_a_resume_while_the_owning_run_is_alive_is_refused(world):
     kill_mid_compute(world)
     holder, started = _holder("weekly/run.py")
     try:
-        _write_pid(world, holder.pid, started)
+        ident = _resume_lib().linux_identity(holder.pid)
+        _write_pid(world, holder.pid, started, **ident)
         r = resume(world)
         assert r.returncode == 2, r.stdout + r.stderr
         line = last_line(r)
         assert "may still be running" in line and f"pid {holder.pid} is alive and was created at" in line
+        assert f"starttime {ident['starttime_ticks']} in boot {ident['boot_id']}" in line
         assert json.loads((world["scratch"] / "run.pid").read_text())["pid"] == holder.pid, "pidfile untouched"
     finally:
         holder.kill()
@@ -567,4 +570,53 @@ def test_every_run_holds_run_pid_while_live_and_removes_it_when_it_finishes(worl
     during = json.loads((world["log"] / "run.pid-during").read_text())
     assert isinstance(during["pid"], int) and during["pid"] > 0
     assert isinstance(during["started_at"], float)
+    if sys.platform.startswith("linux"):
+        assert during["boot_id"] == _resume_lib().current_boot_id()
+        assert isinstance(during["starttime_ticks"], int)
     assert not (world["scratch"] / "run.pid").exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_same_boot_different_starttime_ticks_is_a_reused_pid(world):
+    """The seconds agree (they would refuse), the exact ticks do not: another process, so the resume proceeds."""
+    kill_mid_compute(world)
+    holder, started = _holder("weekly/run.py")
+    try:
+        ident = _resume_lib().linux_identity(holder.pid)
+        _write_pid(world, holder.pid, started, boot_id=ident["boot_id"],
+                   starttime_ticks=ident["starttime_ticks"] - 1)
+        r = resume(world)
+        assert r.returncode == 0, r.stdout + r.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_pid_recorded_in_another_boot_is_dead(world):
+    kill_mid_compute(world)
+    holder, started = _holder("weekly/run.py")
+    try:
+        ident = _resume_lib().linux_identity(holder.pid)
+        _write_pid(world, holder.pid, started, boot_id="00000000-0000-0000-0000-000000000000",
+                   starttime_ticks=ident["starttime_ticks"])
+        r = resume(world)
+        assert r.returncode == 0, r.stdout + r.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_an_unreadable_pidfile_refuses_with_its_own_message(world):
+    kill_mid_compute(world)
+    pidfile = world["scratch"] / "run.pid"
+    pidfile.chmod(0)
+    try:
+        r = resume(world)
+    finally:
+        pidfile.chmod(0o600)
+    assert r.returncode == 2, r.stdout + r.stderr
+    line = last_line(r)
+    assert line.startswith(f"RUN: REFUSED --resume: {pidfile} exists and cannot be read (PermissionError")
+    assert "raced" not in line and "claimed its run.pid first" not in line

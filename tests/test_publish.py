@@ -159,6 +159,9 @@ def test_recall_md_and_the_owed_counts_follow_the_notes(tmp_path):
         "1 stranded, 2 clear, 1 unknown.\n")
     (owed / "2026-12-16.jsonl").unlink()
     assert publish.page_body(tables / "table.md") == "# table\n\nnotes\n\n## recall\n"
+    (owed / "2026-12-16.jsonl").write_text('{"row_verdict": "clear"}\nnot json\n')
+    assert publish.page_body(tables / "table.md").endswith(
+        "\n\nStranded-owed check 2026-12-16: counts UNKNOWN (2026-12-16.jsonl does not parse).\n")
 
 
 def test_publish_payload_keeps_its_identity():

@@ -109,7 +109,10 @@ def owed_summary(table_md: Path) -> str | None:
     owed = table_md.parent.parent.parent / "owed" / f"{date}.jsonl"
     if not owed.is_file():
         return None
-    rows = [json.loads(line) for line in owed.read_bytes().decode("utf-8").split("\n") if line.strip()]
+    try:
+        rows = [json.loads(line) for line in owed.read_bytes().decode("utf-8").split("\n") if line.strip()]
+    except ValueError:  # UnicodeDecodeError and JSONDecodeError both: an unreadable file is UNKNOWN, never zero
+        return f"Stranded-owed check {date}: counts UNKNOWN ({owed.name} does not parse).\n"
     count = {k: sum(1 for r in rows if isinstance(r, dict) and r.get("row_verdict") == k)
              for k in ("stranded", "clear", "unknown")}
     return (f"Stranded-owed check {date}: {len(rows)} chains re-read from coord, {count['stranded']} stranded, "

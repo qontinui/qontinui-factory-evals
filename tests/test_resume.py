@@ -7,6 +7,7 @@ test kills a run mid-compute with SIGKILL and asserts the resumed publish plan e
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -277,6 +278,29 @@ def test_a_snapshot_published_without_its_table_gets_a_table_only_plan(world):
     status = (world["scratch"] / "publish" / "STATUS.md").read_text()
     assert status == published + "\n" + rep["publish"]["table_line"] + "\n"
     assert rep["resume"]["path"] == "table_only"
+
+
+def test_a_table_only_resume_whose_owed_file_differs_from_the_published_one_drops_recall(world):
+    assert run(world).returncode == 0
+    publish_into_origin(world, world["scratch"], lambda path: "/tables/" not in path)
+    # the scratch owed file is whole (its meta names its sha256) but is not the published file
+    owed = world["scratch"] / "owed" / f"{DATE}.jsonl"
+    owed.write_bytes(owed.read_bytes() + b'{"row_verdict": "unknown"}\n')
+    meta = Path(str(owed) + ".meta.json")
+    info = json.loads(meta.read_text())
+    info["sha256"] = hashlib.sha256(owed.read_bytes()).hexdigest()
+    meta.write_text(json.dumps(info))
+    r = resume(world)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "labels owed=ok recall=error" in last_line(r)
+    rep = report_of(world["scratch"])
+    assert rep["labels"]["owed_source"] == "reused" and rep["labels"]["owed_published_differs"] is True
+    assert rep["labels"]["recall"].startswith("error: the scratch owed file differs")
+    files = sorted(f["path"] for f in rep["publish"]["files"])
+    assert files == ["ledgers/horizon/STATUS.md"] + [
+        f"ledgers/horizon/tables/{DATE}/{n}" for n in ("pins.json", "table.json", "table.md")]
+    assert not owed.exists() and not meta.exists()
+    assert not (world["scratch"] / "tables" / DATE / "recall.md").exists()
 
 
 def test_a_failing_verify_is_unknown_exit_12(world):

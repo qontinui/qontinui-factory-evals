@@ -980,9 +980,20 @@ class Run:
             text = (text if text.endswith("\n") else text + "\n") + table_line + "\n"
         owed_line = self.owed_line() if table_dir is not None else None
         owed_rel = f"{OWED_REL}/{self.date}.jsonl"
-        if owed_line and not snapshot and self.blob_at(self.report["resume"]["fresh_ref"], owed_rel) is not None:
+        published = (self.blob_at(self.report["resume"]["fresh_ref"], owed_rel)
+                     if owed_line and not snapshot else None)
+        if published is not None:
             owed_line = None  # published beside the snapshot already: neither the file nor its line again
             self.report["labels"]["owed_already_published"] = True
+            if self.owed_path is None or self.blob_of(self.owed_path) != published:
+                # The scratch owed file is not the published one (re-read from coord on this resume), so the recall
+                # table built from it, and the month page's count line, would describe a file nobody can read.
+                self.report["labels"]["recall"] = ("error: the scratch owed file differs from the one already "
+                                                   "published, so recall is not published from it")
+                self.report["labels"]["owed_published_differs"] = True
+                for name in ("recall.json", "recall.md"):
+                    (table_dir / name).unlink(missing_ok=True)
+                self.drop_owed()
         if owed_line:
             text = (text if text.endswith("\n") else text + "\n") + owed_line + "\n"
         status_out.write_text(text, encoding="utf-8", newline="\n")

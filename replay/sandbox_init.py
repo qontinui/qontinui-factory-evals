@@ -12,6 +12,7 @@ namespace. Standard library only; run with -I so nothing in the test's tree
 is imported.
 """
 
+import json
 import os
 import signal
 import sys
@@ -30,10 +31,13 @@ def main(argv: list[str]) -> int:
         # or a writer to a closed pipe that ignores EPIPE never ends.
         for sig in (signal.SIGPIPE, signal.SIGXFSZ):
             signal.signal(sig, signal.SIG_DFL)
-        # Python's locale coercion (PEP 538) may have exported LC_CTYPE; the
-        # census lists the locale variables the test's environment lacked.
-        for name in filter(None, os.environ.pop("SANDBOX_INIT_UNSET", "").split(",")):
-            os.environ.pop(name, None)
+        # Python's locale coercion (PEP 538) may have set or rewritten
+        # LC_CTYPE: put back the test's own values, as the census passed them.
+        for name, value in json.loads(os.environ.pop("SANDBOX_INIT_LOCALE", "{}")).items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         try:
             os.execvp(argv[0], argv)
         except OSError as exc:

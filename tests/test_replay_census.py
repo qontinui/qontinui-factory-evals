@@ -869,6 +869,12 @@ def test_a_worker_clone_is_private_even_when_the_operators_clone_borrows(repo, t
     publish_main(repo)
     borrower = tmp_path / "borrower"
     subprocess.run(["git", "clone", "-q", "--shared", str(repo), str(borrower)], check=True)
+    # A branch off main whose objects the borrower holds only through its alternates.
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"], check=True)
+    commit(repo, "side", {"s.txt": "s"})
+    subprocess.run(["git", "-C", str(borrower), "fetch", "-q", "origin", "side:side"], check=True)
+    assert not any((borrower / ".git" / "objects").glob("??/*")) and not any(
+        (borrower / ".git" / "objects" / "pack").glob("*.pack"))
     subprocess.run(["git", "-C", str(borrower), "fetch", "-q", str(repo),
                     "+refs/remotes/origin/main:refs/remotes/origin/main"], check=True)
     main = census.git(borrower, "rev-parse", "refs/remotes/origin/main").strip()
@@ -882,4 +888,13 @@ def test_a_worker_clone_is_private_even_when_the_operators_clone_borrows(repo, t
     # Nothing it holds depends on another store: the source's objects can go.
     shutil.rmtree(repo / ".git" / "objects")
     assert census.git_ok(dest, "fsck", "--no-progress")
+
+
+@pytest.mark.parametrize("extra, expected", [({}, "unset"), ({"LC_CTYPE": "C"}, "C")])
+def test_run_entries_gives_a_sandboxed_test_its_own_locale_and_no_stdin(tmp_path, extra, expected):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LC_")} | {"LANG": "C"} | extra
+    entry = {"path": "t.sh", "kind": "bash",
+             "command": ["bash", "-c", 'echo "lc=${LC_CTYPE-unset}"; read -r x; echo "read=$?"']}
+    out = census.run_entries(tmp_path, [entry], env, census.sandbox_prefix(), 30)
+    assert out[0]["exit"] == 0 and out[0]["tail"].split() == [f"lc={expected}", "read=1"], out
 

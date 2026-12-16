@@ -453,12 +453,14 @@ SANDBOX = ["unshare", "-n", "-p", "-m", "--fork", "--kill-child", "--mount-proc"
 SANDBOX_INIT = Path(__file__).with_name("sandbox_init.py")
 
 
+LOCALE_VARS = ("LC_CTYPE", "LC_ALL")
+
+
 def init_env(env: dict) -> dict:
-    """The environment for sandbox_init.py: the test's own, plus the list of
-    locale variables it does not set, which Python's locale coercion would
-    otherwise export into it (sandbox_init.py removes them before exec)."""
-    absent = [k for k in ("LC_CTYPE", "LC_ALL") if k not in env]
-    return {**env, "SANDBOX_INIT_UNSET": ",".join(absent)}
+    """The environment for sandbox_init.py: the test's own, plus the test's
+    own values of the locale variables Python's locale coercion may change
+    (null where unset), which sandbox_init.py puts back before exec."""
+    return {**env, "SANDBOX_INIT_LOCALE": json.dumps({k: env.get(k) for k in LOCALE_VARS})}
 
 
 def sandbox_label(prefix: list[str]) -> str:

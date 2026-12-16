@@ -1,0 +1,47 @@
+"""PID 1 of the census's sandbox (`python -I sandbox_init.py CMD...`).
+
+Under `unshare -p --fork` the first process is PID 1 of a new PID namespace,
+and PID 1 behaves unlike any other process: a signal whose default action
+would end it is ignored when sent from inside the namespace, and it inherits
+every orphan, which a test runner does not reap. So the census runs this as
+PID 1 and the test as its child, which then sees ordinary semantics: it can
+signal itself, and its orphans are reaped here. When the test exits, this
+exits with the test's status, and the kernel ends every process left in the
+namespace. Standard library only; run with -I so nothing in the test's tree
+is imported.
+"""
+
+import os
+import signal
+import sys
+
+FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2)
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print("sandbox_init: no command", file=sys.stderr)
+        return 2
+    child = os.fork()
+    if child == 0:
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as exc:
+            # Named the way Python names it, which the census reads as an
+            # environment failure ("No such file or directory: 'cargo'").
+            print(f"sandbox_init: {exc.strerror}: '{argv[0]}'", file=sys.stderr, flush=True)
+            os._exit(127)
+    for sig in FORWARDED:
+        signal.signal(sig, lambda s, _f: os.kill(child, s))
+    while True:
+        try:
+            pid, status = os.wait()
+        except ChildProcessError:
+            return 1
+        if pid == child:
+            code = os.waitstatus_to_exitcode(status)
+            return code if code >= 0 else 128 - code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

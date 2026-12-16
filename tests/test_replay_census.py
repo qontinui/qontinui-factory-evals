@@ -11,6 +11,7 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -538,14 +539,14 @@ def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
     assert json.loads((tmp_path / "e.jsonl").read_text().splitlines()[1])["status"] == "eligible"
     # A git fault inside one row is that row's UNKNOWN, and the census still writes its file.
     commit_sha[0] = "f" * 40
-    real_checkout_at = census.checkout_at
-    monkeypatch.setattr(census, "checkout_at", lambda *a: (_ for _ in ()).throw(RuntimeError("git checkout: boom")))
+    real_make_run_tree = census.make_run_tree
+    monkeypatch.setattr(census, "make_run_tree", lambda *a: (_ for _ in ()).throw(RuntimeError("git checkout: boom")))
     assert census.main(argv + ["--out", str(tmp_path / "f.jsonl")]) == 0
     row = json.loads((tmp_path / "f.jsonl").read_text().splitlines()[1])
     assert row["status"] == "examine_error" and "boom" in row["detail"]
     # A cache that cannot be written (a full disk) costs the cache, not the census.
     commit_sha[0] = "1" * 40
-    monkeypatch.setattr(census, "checkout_at", real_checkout_at)
+    monkeypatch.setattr(census, "make_run_tree", real_make_run_tree)
     real_write = Path.write_text
 
     def full_disk(self, *a, **k):
@@ -660,7 +661,7 @@ def test_a_test_cannot_plant_git_hooks_or_config_the_census_then_runs(repo, tmp_
     assert not mark.exists()
     assert (repo / ".git" / "config").read_bytes() == config_before
     # Every census git call on the census clone still runs no planted filter.
-    census.checkout_at(repo, tip)
+    census.git(repo, "checkout", "--detach", "--force", "--quiet", tip)
     assert not mark.exists()
     # A hook planted by hand is not run by the census's git either.
     (repo / ".git" / "hooks").mkdir()
@@ -668,7 +669,7 @@ def test_a_test_cannot_plant_git_hooks_or_config_the_census_then_runs(repo, tmp_
     hook.write_text(f'#!/bin/sh\ntouch "{mark}"\n')
     hook.chmod(0o755)
     sh(repo, "git", "config", "core.hooksPath", str(repo / ".git" / "hooks"))
-    census.checkout_at(repo, tip)
+    census.git(repo, "checkout", "--detach", "--force", "--quiet", tip)
     assert not mark.exists()
 
 
@@ -764,7 +765,7 @@ def test_sandbox_has_no_network_and_its_own_pid_namespace(monkeypatch):
     monkeypatch.setattr(census.subprocess, "run", lambda cmd, **k: seen.append(cmd) or
                         subprocess.CompletedProcess(cmd, 0))
     prefix = census.sandbox_prefix()
-    assert prefix[:1] == ["unshare"] and prefix[-1] == "--"
+    assert prefix[:1] == ["unshare"] and prefix[-3:] == [sys.executable, "-I", str(census.SANDBOX_INIT)]
     for flag in ("-n", "-p", "--fork", "--kill-child", "--mount-proc"):
         assert flag in prefix
     assert seen == [prefix + ["true"]]
@@ -790,4 +791,34 @@ def test_a_run_tree_names_no_census_clone_and_is_removed(repo, tmp_path):
     runs = census.runs_in_fresh_tree(repo, [{"path": "t-test.sh", "kind": "bash", "command": ["true"]}], work, "t", [], 30, tip)
     assert [r["exit"] for r in runs] == [0]
     assert sorted(p.name for p in (work / "runs").iterdir()) == sorted([tree.parent.name, base.parent.name])
+
+
+@pytest.mark.parametrize("script, code", [("exit 3", 3), ("kill -TERM $$; sleep 5", 143), ("true", 0)])
+def test_sandbox_init_runs_the_test_as_an_ordinary_child(script, code):
+    out = subprocess.run([sys.executable, "-I", str(census.SANDBOX_INIT), "bash", "-c", script],
+                         capture_output=True, timeout=30)
+    assert out.returncode == code
+
+
+def test_sandbox_init_reports_a_missing_command_as_the_census_reads_it():
+    out = subprocess.run([sys.executable, "-I", str(census.SANDBOX_INIT), "no-such-command-xyz"],
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 127
+    assert census.env_failure(out.stderr.strip()) == "missing command"
+
+
+@needs_git
+def test_a_run_tree_shares_no_object_file_with_the_census_clone(repo, tmp_path):
+    commit(repo, "root", {"a.txt": "a"})
+    tip = commit(repo, "two", {"a.txt": "b"})
+    publish_main(repo)
+    tree = census.make_run_tree(repo, tmp_path / "work", "t", tip)
+    own = [p for p in (tree / ".git" / "objects").rglob("*") if p.is_file() and "info" not in p.parts]
+    assert all(p.stat().st_nlink == 1 for p in own)
+    assert (tree / ".git" / "objects" / "info" / "alternates").exists()
+    # A test emptying every object file it can see in its tree leaves the census clone whole.
+    for p in own:
+        p.chmod(0o600)
+        p.write_bytes(b"")
+    assert census.git_ok(repo, "fsck", "--no-progress")
 

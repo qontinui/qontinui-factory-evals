@@ -31,10 +31,14 @@ set of runs: at the tip, and at the first parent with the range's test files
 laid over it, as the replay's scorer applies the withheld tests. Each run is in
 a fresh HOME and TMPDIR, with credentials scrubbed from the environment and,
 where `unshare` allows it, no network and a PID namespace that ends every
-process the test started. Tests never run in the census's own clones, so
-nothing a test writes into a .git reaches a census git call. There is no
-filesystem isolation: a test that sets out to write outside its tree by
-absolute path can; the replay harness (Phase 11) runs tasks in a container.
+process the test started (sandbox_init.py is its PID 1, so the test itself
+keeps ordinary signal and reaping semantics). Tests never run in the census's
+own clones, and their trees share no object inode with them (`--shared`), so
+nothing a test writes inside its tree reaches a census git call. Not covered:
+there is no filesystem isolation, so a test that sets out to write outside its
+tree by absolute path can, and a unix socket reached by path (a Docker daemon's,
+a user bus) can start work that outlives the run; the replay harness (Phase 11)
+runs tasks in a container.
 It writes one JSON line per candidate pull request holding everything it
 observed.
 
@@ -446,12 +450,23 @@ def run_env(work: Path, tag: str, checkout: Path | None = None) -> dict[str, str
 SANDBOX = ["unshare", "-n", "-p", "-m", "--fork", "--kill-child", "--mount-proc", "--map-current-user", "--"]
 
 
+SANDBOX_INIT = Path(__file__).with_name("sandbox_init.py")
+
+
 def sandbox_prefix() -> list[str]:
-    probe = subprocess.run([*SANDBOX, "true"], capture_output=True)
-    return list(SANDBOX) if probe.returncode == 0 else []
+    """The sandbox, with sandbox_init.py as its PID 1 so the test is an ordinary
+    process; [] (said on stderr, and recorded as `sandbox: none`) where unshare
+    is refused."""
+    prefix = [*SANDBOX, sys.executable, "-I", str(SANDBOX_INIT)]
+    probe = subprocess.run([*prefix, "true"], capture_output=True)
+    if probe.returncode == 0:
+        return prefix
+    print("collect: WARNING no sandbox (unshare refused): tests run with network and no PID namespace",
+          file=sys.stderr)
+    return []
 
 
-def command_for(kind: str, path: str, checkout: Path, venv_python: str | None) -> list[str] | None:
+def command_for(kind: str, path: str, clone: Path, tip: str, venv_python: str | None) -> list[str] | None:
     if kind == "python":
         return [venv_python or "python3", path]
     if kind == "pytest":
@@ -460,8 +475,7 @@ def command_for(kind: str, path: str, checkout: Path, venv_python: str | None) -
         return ["bash", path]
     if kind == "cargo":
         crate = Path(path).parent.parent
-        manifest = checkout / crate / "Cargo.toml"
-        if not manifest.exists():
+        if not git_ok(clone, "cat-file", "-e", f"{tip}:{(crate / 'Cargo.toml').as_posix()}"):
             return None
         return ["cargo", "test", "--offline", "--manifest-path", str(crate / "Cargo.toml"), "--test", Path(path).stem]
     return None
@@ -511,7 +525,10 @@ def make_run_tree(clone: Path, work: Path, tag: str, commit: str, overlay: str |
     holder = Path(tempfile.mkdtemp(prefix=f"{tag}-", dir=root))
     tree = holder / clone.name
     try:
-        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--local", "--no-checkout", "--template=",
+        # --shared: the tree reads the census clone's objects through
+        # objects/info/alternates and links none of them, so nothing a test
+        # does to a file in its own .git reaches an object a census read uses.
+        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--shared", "--no-checkout", "--template=",
                         str(clone), str(tree)], check=True, capture_output=True, env=git_env())
         git(tree, "fetch", "--quiet", str(clone), "+refs/remotes/origin/main:refs/remotes/origin/main")
         git(tree, "remote", "set-url", "origin", str(work / "no-remote"))
@@ -580,11 +597,6 @@ def env_failure(tail: str) -> str | None:
     return None
 
 
-def checkout_at(clone: Path, sha: str) -> None:
-    git(clone, "checkout", "--detach", "--force", "--quiet", sha)
-    git(clone, "clean", "-fdxq")
-
-
 def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str], timeout: int,
             venv_python: str | None) -> dict:
     out = dict(row)
@@ -635,9 +647,8 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
         if kind:
             entries.append({"path": path, "kind": kind})
     tag = f"{row['repo'].split('/')[-1]}-{worker}"
-    checkout_at(clone, tip)
     for e in entries:
-        e["command"] = command_for(e["kind"], e["path"], clone, venv_python)
+        e["command"] = command_for(e["kind"], e["path"], clone, tip, venv_python)
     entries = [e for e in entries if e["command"]]
     out["entry_points"] = [{"path": e["path"], "kind": e["kind"], "command": e["command"]} for e in entries]
     if not entries:
@@ -710,8 +721,10 @@ def collect(args) -> int:
         dest = work / "clones" / f"{repo.split('/')[-1]}-{k}"
         force_rmtree(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-checkout", "--template=", str(sources[repo]),
-                        str(dest)], check=True, env=git_env())
+        # --shared, never hard links: the operator's clone shares no inode
+        # with anything the census or a test touches.
+        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--shared", "--no-checkout", "--template=",
+                        str(sources[repo]), str(dest)], check=True, env=git_env())
         git(dest, "fetch", "--quiet", str(sources[repo]), "+refs/remotes/origin/main:refs/remotes/origin/main")
         got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
         if got != mains[repo]:

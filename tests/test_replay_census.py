@@ -890,8 +890,13 @@ def test_a_worker_clone_is_private_even_when_the_operators_clone_borrows(repo, t
     assert census.git_ok(dest, "fsck", "--no-progress")
 
 
+# The last two cases are CONTROLS: a non-empty LC_ALL disables PEP 538 locale
+# coercion, so the child would see the parent's values even with no restore at
+# all. They pin that the restore puts back what was set rather than inventing a value.
 @pytest.mark.parametrize("extra", [{}, {"LC_CTYPE": "C"}, {"LC_CTYPE": "POSIX"}, {"LC_CTYPE": ""},
-                                   {"LC_ALL": ""}, {"LC_ALL": "C"}, {"LC_ALL": "POSIX", "LC_CTYPE": "C"}])
+                                   {"LC_ALL": ""}, {"LC_ALL": "C"}, {"LC_ALL": "POSIX", "LC_CTYPE": "C"}],
+                         ids=["unset", "ctype-C", "ctype-POSIX", "ctype-empty",
+                              "all-empty", "control-all-C", "control-all-POSIX-ctype-C"])
 def test_run_entries_gives_a_sandboxed_test_its_own_locale_and_no_stdin(tmp_path, extra):
     prefix = census.sandbox_prefix()
     assert prefix, "unshare refused: the sandbox cannot be tested here"

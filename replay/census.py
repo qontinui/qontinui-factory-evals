@@ -944,7 +944,7 @@ def render_md(c: dict) -> str:
         + (" (with uncommitted changes)" if c["script_dirty"] else "") + f"; counted at `{c['count_commit']}`.",
         f"Window {c['window']['start']} to {c['window']['end']} ({c['window']['days']} days); snapshot manifest "
         f"`{c['manifest_sha256']}`; candidates file sha256 `{c['candidates_sha256']}`.",
-        f"origin/main: " + ", ".join(f"{r} `{sha}`" for r, sha in sorted(c["origin_main"].items())) + ".",
+        "origin/main: " + ", ".join(f"{r} `{sha}`" for r, sha in sorted(c["origin_main"].items())) + ".",
         f"Runs: sandbox `{c['sandbox']}`, Python venv {c['venv']}, timeout {c['timeout_seconds']} s,"
         " one run per check.",
         "",
@@ -956,7 +956,7 @@ def render_md(c: dict) -> str:
         lines.append(f"| {status}{mark} | " + " | ".join(str(c["by_repo"][r][status]) for r in sorted(c["by_repo"]))
                      + f" | {s[status]} |")
     lines += [
-        f"| candidates | " + " | ".join(str(sum(c["by_repo"][r].values())) for r in sorted(c["by_repo"]))
+        "| candidates | " + " | ".join(str(sum(c["by_repo"][r].values())) for r in sorted(c["by_repo"]))
         + f" | {c['candidates']} |",
         "",
         f"Coverage: {c['coverage']['decided']} of {c['coverage']['of']} candidates decided"

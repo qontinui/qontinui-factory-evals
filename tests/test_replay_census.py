@@ -627,3 +627,91 @@ def test_env_failures_names_every_explanation():
     assert census.env_failure(tail) == "missing python module"
     assert census.env_failures(tail) == ["missing python module", "no disk space"]
     assert census.BASE_ENV_FAILURES.intersection(census.env_failures(tail))
+
+
+@needs_git
+def test_a_test_cannot_plant_git_hooks_or_config_the_census_then_runs(repo, tmp_path, monkeypatch):
+    """A test that writes a hook and a config entry into its worker clone's .git
+    sees neither run by the census's own checkouts, and the config is restored."""
+    mark = tmp_path / "hook-ran"
+    planter = TEST_SH + (
+        'mkdir -p ../.git/hooks\n'
+        f'printf \'#!/bin/sh\\ntouch "{mark}"\\n\' > ../.git/hooks/post-checkout\n'
+        'chmod +x ../.git/hooks/post-checkout\n'
+        'git config --file ../.git/config core.hooksPath "$(cd ../.git/hooks && pwd)"\n'
+        'git config --file ../.git/config filter.evil.smudge "touch ' + str(mark) + '"\n'
+    )
+    commit(repo, "root", {"lib.txt": "broken"})
+    fleet = "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+    tip = commit(repo, "fix: lib (#1)" + fleet, {"lib.txt": "fixed", "scripts/lib-test.sh": planter})
+    publish_main(repo)
+    monkeypatch.setattr(census, "gh_json", fake_gh({1: {"title": "t", "messages": ["m1"]}}))
+    config_before = (repo / ".git" / "config").read_bytes()
+    row = {"repo": CCFG, "pr": 1, "merged_at": "2026-12-10T00:00:00Z", "merge_commit": tip,
+           "land": "reading", "plan_slugs": [PLAN], "other_repo_lands": [], }
+    out = census.examine(row, repo, tmp_path / "work", 0, [], 60, None)
+    assert out["status"] == "eligible", out
+    assert not mark.exists()
+    assert (repo / ".git" / "config").read_bytes() == config_before
+    assert not (repo / ".git" / "hooks").exists()
+    # A hook planted by hand is not run by the census's git either.
+    (repo / ".git" / "hooks").mkdir()
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f'#!/bin/sh\ntouch "{mark}"\n')
+    hook.chmod(0o755)
+    sh(repo, "git", "config", "core.hooksPath", str(repo / ".git" / "hooks"))
+    census.checkout_at(repo, tip)
+    assert not mark.exists()
+
+
+@needs_git
+def test_a_collect_with_uncommitted_changes_writes_no_cache(repo, tmp_path, monkeypatch):
+    commit(repo, "root", {"lib.txt": "broken"})
+    tip = commit(repo, "fix: lib (#1)\n\nSession-Id: x", {"lib.txt": "fixed", "scripts/lib-test.sh": TEST_SH})
+    publish_main(repo)
+    schemas = tmp_path / "schemas"
+    shutil.copytree(repo, schemas)
+    snap = write_snapshot(tmp_path, {"u1": PLAN}, [("u1", [citation(CCFG, 1, card("2026-12-10T00:00:00Z", tip))])])
+    monkeypatch.setattr(census, "gh_json", fake_gh({1: {"title": "t", "messages": ["m"]}}))
+    monkeypatch.setattr(census, "sandbox_prefix", lambda: [])
+    real_git = census.git
+
+    def dirty_git(clone, *args, check=True):
+        if Path(clone) == census.ROOT and args[:1] in (("rev-parse",), ("status",)):
+            return "c" * 40 + "\n" if args[0] == "rev-parse" else " M replay/census.py\n"
+        return real_git(clone, *args, check=check)
+
+    monkeypatch.setattr(census, "git", dirty_git)
+    calls = []
+    real_examine = census.examine
+    monkeypatch.setattr(census, "examine", lambda *a, **k: calls.append(1) or real_examine(*a, **k))
+    work = tmp_path / "work"
+    (work / "venv" / "bin").mkdir(parents=True)
+    (work / "venv" / "bin" / "python").symlink_to(shutil.which("python3"))
+    argv = ["collect", "--snapshot", str(snap), "--clone", f"{CCFG}={repo}", "--clone", f"{SCHEMAS}={schemas}",
+            "--work", str(work), "--jobs", "1", "--timeout", "60"]
+    assert census.main(argv + ["--out", str(tmp_path / "a.jsonl")]) == 0
+    assert json.loads((tmp_path / "a.jsonl").read_text().splitlines()[0])["script_dirty"] is True
+    assert not any(p.is_file() for p in (work / "rows").rglob("*"))
+    # The same HEAD, clean: nothing the dirty run produced is read back.
+    monkeypatch.setattr(census, "git", lambda clone, *args, check=True: (
+        ("c" * 40 + "\n" if args[0] == "rev-parse" else "")
+        if Path(clone) == census.ROOT and args[:1] in (("rev-parse",), ("status",)) else real_git(clone, *args, check=check)))
+    assert census.main(argv + ["--out", str(tmp_path / "b.jsonl")]) == 0
+    assert len(calls) == 2
+
+
+def test_force_rmtree_removes_a_directory_it_cannot_open(tmp_path):
+    """A test may leave a directory with no permissions: rmtree reports that
+    through os.open, whose retry takes more than a path."""
+    top = tmp_path / "home"
+    locked = top / "a" / "locked"
+    (locked / "inner").mkdir(parents=True)
+    (locked / "inner" / "f").write_text("x")
+    locked.chmod(0)
+    try:
+        census.force_rmtree(top)
+        assert not top.exists()
+    finally:
+        if locked.exists():
+            locked.chmod(0o700)

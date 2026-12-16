@@ -21,7 +21,7 @@ Two steps, so the number reproduces:
 snapshot manifest, this script's commit, the clones' `origin/main`, the
 sandbox, the Python environment and the timeout, so a killed run resumes
 under the same conditions only; a run with uncommitted changes to `replay/`
-uses no cache, and gh_unreadable, timeout and examine_error rows are retried.
+neither reads nor writes the cache, and gh_unreadable, timeout and examine_error rows are retried.
 
 `collect` reads the land records from the snapshot (never live coord: coord's
 `merged_at` as the snapshot recorded it, DEFINITIONS.md section 8), reads each
@@ -300,8 +300,23 @@ def is_fleet(body: str | None, messages: list[str]) -> bool:
 # collect
 
 
+# Every git call the census makes runs with no hooks, no fsmonitor, no system or
+# global config and only the ENV_KEEP environment: a test may have written into
+# its worker clone's .git, and the census's own checkouts run outside the sandbox.
+GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+
+
+def git_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    if "HOME" in os.environ:
+        env["HOME"] = os.environ["HOME"]
+    return env
+
+
 def git(clone: Path, *args: str, check: bool = True) -> str:
-    out = subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+    out = subprocess.run(["git", *GIT_SAFE, "-C", str(clone), *args], capture_output=True, text=True,
+                         env=git_env())
     if check and out.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
     return out.stdout if out.returncode == 0 else ""
@@ -371,7 +386,12 @@ def force_rmtree(path: Path) -> None:
             os.chmod(os.path.dirname(p), stat.S_IRWXU)
             if not os.path.islink(p):  # chmod follows a link: never touch what it points at
                 os.chmod(p, stat.S_IRWXU)
-            func(p)
+            if func in (os.unlink, os.remove, os.rmdir):
+                func(p)
+            elif os.path.isdir(p) and not os.path.islink(p):
+                # A directory rmtree could not open or list (os.open, os.scandir:
+                # their retry needs more than the path): remove it as its own tree.
+                shutil.rmtree(p, onexc=unlock)
         except OSError:
             pass
 
@@ -459,10 +479,30 @@ def release_env(env: dict[str, str]) -> None:
 def runs_in_fresh_env(clone: Path, entries: list[dict], work: Path, tag: str, sandbox: list[str],
                       timeout: int) -> list[dict]:
     env = run_env(work, tag, clone)
+    saved = guard_git_dir(clone)
     try:
         return run_entries(clone, entries, env, sandbox, timeout)
     finally:
+        restore_git_dir(clone, saved)
         release_env(env)
+
+
+def guard_git_dir(clone: Path) -> bytes:
+    """The worker clone's .git/config before a test runs."""
+    return (clone / ".git" / "config").read_bytes()
+
+
+def restore_git_dir(clone: Path, config: bytes) -> None:
+    """Undo what a test may have written into the worker clone's .git that a later
+    git call would act on: its config (filter drivers, hooksPath), hooks and info/attributes."""
+    gitdir = clone / ".git"
+    (gitdir / "config").write_bytes(config)
+    for rel in ("hooks", "info/attributes"):
+        target = gitdir / rel
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            force_rmtree(target)
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -634,7 +674,8 @@ def collect(args) -> int:
         for k in range(args.jobs):
             dest = work / "clones" / f"{repo.split('/')[-1]}-{k}"
             if not dest.exists():
-                subprocess.run(["git", "clone", "--quiet", "--no-checkout", str(source), str(dest)], check=True)
+                subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-checkout", "--template=", str(source), str(dest)],
+                               check=True, env=git_env())
             git(dest, "fetch", "--quiet", str(source), "+refs/remotes/origin/main:refs/remotes/origin/main")
             got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
             if got != main:
@@ -686,6 +727,8 @@ def collect(args) -> int:
             with lock:
                 slots[row["repo"]].append(k)
         if result["status"] in RETRY_STATUSES or result.get("detail") == "tip not in clone":  # see RETRY_STATUSES
+            return i, result
+        if header["script_dirty"]:  # a row from uncommitted code must never be credited to the commit
             return i, result
         tmp = cached.with_suffix(".tmp")
         try:  # the cache is an optimisation: a full disk costs a resume, never the census

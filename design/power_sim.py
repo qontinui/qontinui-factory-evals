@@ -302,6 +302,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20261208)
     parser.add_argument("--tasks", type=int, default=TASKS)
     args = parser.parse_args()
+    if np is None:
+        parser.error("needs numpy")
     if args.tasks < 3:
         parser.error("--tasks must be at least 3")
     set_tasks(args.tasks)

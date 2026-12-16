@@ -715,3 +715,75 @@ def test_force_rmtree_removes_a_directory_it_cannot_open(tmp_path):
     finally:
         if locked.exists():
             locked.chmod(0o700)
+
+
+@needs_git
+def test_restore_beats_a_read_only_or_symlinked_config(repo, tmp_path):
+    commit(repo, "root", {"a.txt": "a"})
+    baseline = census.guard_git_dir(repo)
+    gitdir = repo / ".git"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+    # A read-only config with a filter in it.
+    with open(gitdir / "config", "a") as f:
+        f.write('[filter "x"]\n\tsmudge = touch planted\n')
+    (gitdir / "config").chmod(0o444)
+    (gitdir / "info").mkdir(exist_ok=True)
+    (gitdir / "info" / "attributes").write_text("* filter=x\n")
+    census.restore_git_dir(repo, baseline)
+    assert (gitdir / "config").read_bytes() == baseline
+    assert not (gitdir / "info").exists()
+    # A config replaced by a link to a file outside the clone: the link goes, the target stays.
+    (gitdir / "config").unlink()
+    (gitdir / "config").symlink_to(outside)
+    census.restore_git_dir(repo, baseline)
+    assert not (gitdir / "config").is_symlink()
+    assert (gitdir / "config").read_bytes() == baseline
+    assert outside.read_text() == "keep"
+
+
+def test_a_clone_that_cannot_be_restored_is_tainted(tmp_path, monkeypatch):
+    clone = tmp_path / "c"
+    (clone / ".git").mkdir(parents=True)
+    (clone / ".git" / "config").write_text("[core]\n")
+
+    def refuse(path, *a, **k):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(census.os, "open", refuse)
+    with pytest.raises(census.TaintedClone):
+        census.restore_git_dir(clone, b"[core]\n")
+
+
+@needs_git
+def test_collect_reclones_its_workers_so_a_planted_filter_never_runs(repo, tmp_path, monkeypatch):
+    """A worker clone a killed run left behind, with a filter planted in its .git,
+    is replaced before anything is checked out in it."""
+    commit(repo, "root", {"lib.txt": "broken"})
+    tip = commit(repo, "fix: lib (#1)\n\nSession-Id: x", {"lib.txt": "fixed", "scripts/lib-test.sh": TEST_SH})
+    publish_main(repo)
+    schemas = tmp_path / "schemas"
+    shutil.copytree(repo, schemas)
+    snap = write_snapshot(tmp_path, {"u1": PLAN}, [("u1", [citation(CCFG, 1, card("2026-12-10T00:00:00Z", tip))])])
+    monkeypatch.setattr(census, "gh_json", fake_gh({1: {"title": "t", "messages": ["m"]}}))
+    monkeypatch.setattr(census, "sandbox_prefix", lambda: [])
+    real_git = census.git
+    monkeypatch.setattr(census, "git", lambda clone, *args, check=True: (
+        ("c" * 40 + "\n" if args[0] == "rev-parse" else "")
+        if Path(clone) == census.ROOT and args[:1] in (("rev-parse",), ("status",)) else real_git(clone, *args, check=check)))
+    work = tmp_path / "work"
+    (work / "venv" / "bin").mkdir(parents=True)
+    (work / "venv" / "bin" / "python").symlink_to(shutil.which("python3"))
+    stale = work / "clones" / "qontinui-claude-config-0"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo), str(stale)], check=True)
+    mark = tmp_path / "filter-ran"
+    with open(stale / ".git" / "config", "a") as f:
+        f.write(f'[filter "x"]\n\tsmudge = sh -c \'touch {mark}; cat\'\n')
+    (stale / ".git" / "info").mkdir(exist_ok=True)
+    (stale / ".git" / "info" / "attributes").write_text("* filter=x\n")
+    argv = ["collect", "--snapshot", str(snap), "--clone", f"{CCFG}={repo}", "--clone", f"{SCHEMAS}={schemas}",
+            "--work", str(work), "--jobs", "1", "--timeout", "60", "--out", str(tmp_path / "a.jsonl")]
+    assert census.main(argv) == 0
+    assert json.loads((tmp_path / "a.jsonl").read_text().splitlines()[1])["status"] == "eligible"
+    assert not mark.exists()
+    assert "filter" not in (stale / ".git" / "config").read_text()

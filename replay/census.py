@@ -322,6 +322,12 @@ def git(clone: Path, *args: str, check: bool = True) -> str:
     return out.stdout if out.returncode == 0 else ""
 
 
+def git_ok(clone: Path, *args: str) -> bool:
+    """Whether a git command succeeds, through the same guarded door as git()."""
+    return subprocess.run(["git", *GIT_SAFE, "-C", str(clone), *args], capture_output=True,
+                          env=git_env()).returncode == 0
+
+
 def gh_json(path: str):
     cmd = ["gh", "api", "-H", "Accept: application/vnd.github+json", path]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -349,13 +355,9 @@ def resolve_range(clone: Path, tip: str, pr_subjects: list[str],
     """(base, how, range commits oldest first) for a landed tip; base None when unresolved."""
     if not tip or not re.fullmatch(r"[0-9a-f]{40}", tip):
         return None, "no merge_commit", []
-    if subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{tip}^{{commit}}"],
-                      capture_output=True).returncode != 0:
+    if not git_ok(clone, "cat-file", "-e", f"{tip}^{{commit}}"):
         return None, "tip not in clone", []
-    if subprocess.run(
-        ["git", "-C", str(clone), "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main"],
-        capture_output=True,
-    ).returncode != 0:
+    if not git_ok(clone, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main"):
         return None, "tip not on origin/main", []
     parents = git(clone, "rev-list", "--parents", "-n", "1", tip).split()[1:]
     if len(parents) >= 2:
@@ -381,6 +383,8 @@ def first_line(message: str) -> str:
 
 def force_rmtree(path: Path) -> None:
     """Remove a tree a test may have left read-only (git objects, chmod'd fixtures)."""
+    retried: set[str] = set()
+
     def unlock(func, p, _exc):
         try:
             os.chmod(os.path.dirname(p), stat.S_IRWXU)
@@ -388,7 +392,8 @@ def force_rmtree(path: Path) -> None:
                 os.chmod(p, stat.S_IRWXU)
             if func in (os.unlink, os.remove, os.rmdir):
                 func(p)
-            elif os.path.isdir(p) and not os.path.islink(p):
+            elif os.path.isdir(p) and not os.path.islink(p) and p not in retried:
+                retried.add(p)
                 # A directory rmtree could not open or list (os.open, os.scandir:
                 # their retry needs more than the path): remove it as its own tree.
                 shutil.rmtree(p, onexc=unlock)
@@ -483,26 +488,50 @@ def runs_in_fresh_env(clone: Path, entries: list[dict], work: Path, tag: str, sa
     try:
         return run_entries(clone, entries, env, sandbox, timeout)
     finally:
-        restore_git_dir(clone, saved)
-        release_env(env)
+        try:
+            restore_git_dir(clone, saved)
+        finally:
+            release_env(env)
+
+
+class TaintedClone(RuntimeError):
+    """A worker clone whose .git could not be put back after a test ran: never reused."""
+
+
+# The .git/config each worker clone had when collect set it up, before any test
+# ran in it; a clone collect did not set up (the tests' own) records its config
+# as it is before the first run.
+GIT_BASELINE: dict[str, bytes] = {}
 
 
 def guard_git_dir(clone: Path) -> bytes:
-    """The worker clone's .git/config before a test runs."""
-    return (clone / ".git" / "config").read_bytes()
+    key = str(clone.resolve())
+    if key not in GIT_BASELINE:
+        GIT_BASELINE[key] = (clone / ".git" / "config").read_bytes()
+    return GIT_BASELINE[key]
 
 
 def restore_git_dir(clone: Path, config: bytes) -> None:
     """Undo what a test may have written into the worker clone's .git that a later
-    git call would act on: its config (filter drivers, hooksPath), hooks and info/attributes."""
+    git call would act on: its config (filter drivers, hooksPath), hooks and info/.
+    Each is unlinked before it is replaced, so a read-only file or a symlink
+    (never followed) is no obstacle; a clone that cannot be put back is tainted."""
     gitdir = clone / ".git"
-    (gitdir / "config").write_bytes(config)
-    for rel in ("hooks", "info/attributes"):
-        target = gitdir / rel
-        if target.is_symlink() or target.is_file():
-            target.unlink()
-        elif target.is_dir():
-            force_rmtree(target)
+    try:
+        os.chmod(gitdir, stat.S_IRWXU)
+        for rel in ("config", "hooks", "info"):
+            target = gitdir / rel
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                force_rmtree(target)
+            if os.path.lexists(target):
+                raise OSError(f"{target} survived removal")
+        fd = os.open(gitdir / "config", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(config)
+    except OSError as exc:
+        raise TaintedClone(f"{clone}: .git not restored: {exc}") from exc
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -666,24 +695,32 @@ def collect(args) -> int:
     start, end, rows, outside, skipped = candidates_from_snapshot(snapshot)
     sandbox = sandbox_prefix()
     venv_python, venv_digest = make_venv(work / "venv", Path(clones["qontinui/qontinui-schemas"]).resolve())
-    # One scratch clone per worker per repository, cloned from the given clone.
+    # One scratch clone per worker per repository, cloned afresh from the given
+    # clone by every collect: a clone a killed run left behind may carry what a
+    # test wrote into its .git.
     worker_clones: dict[tuple[str, int], Path] = {}
+    sources = {repo: Path(clones[repo]).resolve() for repo in REPOS}
+    mains = {repo: git(sources[repo], "rev-parse", "refs/remotes/origin/main").strip() for repo in REPOS}
+
+    def make_worker_clone(repo: str, k: int) -> Path:
+        dest = work / "clones" / f"{repo.split('/')[-1]}-{k}"
+        force_rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-checkout", "--template=", str(sources[repo]),
+                        str(dest)], check=True, env=git_env())
+        git(dest, "fetch", "--quiet", str(sources[repo]), "+refs/remotes/origin/main:refs/remotes/origin/main")
+        got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
+        if got != mains[repo]:
+            raise RuntimeError(f"{dest}: origin/main {got} != {mains[repo]}")
+        # Nothing a test runs can push into the operator's clone: the remote
+        # URL points nowhere, while its main ref stays for the range reads.
+        git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
+        GIT_BASELINE[str(dest.resolve())] = (dest / ".git" / "config").read_bytes()
+        return dest
+
     for repo in REPOS:
-        source = Path(clones[repo]).resolve()
-        main = git(source, "rev-parse", "refs/remotes/origin/main").strip()
         for k in range(args.jobs):
-            dest = work / "clones" / f"{repo.split('/')[-1]}-{k}"
-            if not dest.exists():
-                subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-checkout", "--template=", str(source), str(dest)],
-                               check=True, env=git_env())
-            git(dest, "fetch", "--quiet", str(source), "+refs/remotes/origin/main:refs/remotes/origin/main")
-            got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
-            if got != main:
-                raise RuntimeError(f"{dest}: origin/main {got} != {main}")
-            # Nothing a test runs can push into the operator's clone: the remote
-            # URL points nowhere, while its main ref stays for the range reads.
-            git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
-            worker_clones[(repo, k)] = dest
+            worker_clones[(repo, k)] = make_worker_clone(repo, k)
     header = {
         "census": CENSUS_ID,
         "script_commit": git(ROOT, "rev-parse", "HEAD").strip(),
@@ -723,6 +760,8 @@ def collect(args) -> int:
             result = examine(row, worker_clones[(row["repo"], k)], work, k, sandbox, args.timeout, venv_python)
         except Exception as exc:  # one row's fault is that row's UNKNOWN, never the whole census
             result = dict(row, status="examine_error", detail=f"{type(exc).__name__}: {exc}"[:500])
+            if isinstance(exc, TaintedClone):
+                worker_clones[(row["repo"], k)] = make_worker_clone(row["repo"], k)
         finally:
             with lock:
                 slots[row["repo"]].append(k)

@@ -32,9 +32,9 @@ laid over it, as the replay's scorer applies the withheld tests. Each run is in
 a fresh HOME and TMPDIR, with credentials scrubbed from the environment and,
 where `unshare` allows it, no network and a PID namespace that ends every
 process the test started (sandbox_init.py is its PID 1, so the test itself
-keeps ordinary signal and reaping semantics). Tests never run in the census's
+is not PID 1, runs with default signal dispositions and has its orphans reaped). Tests never run in the census's
 own clones, and their trees share no object inode with them (`--shared`), so
-nothing a test writes inside its tree reaches a census git call. Not covered:
+nothing a test writes inside its tree changes what a census git call reads. Not covered:
 there is no filesystem isolation, so a test that sets out to write outside its
 tree by absolute path can, and a unix socket reached by path (a Docker daemon's,
 a user bus) can start work that outlives the run; the replay harness (Phase 11)
@@ -453,6 +453,15 @@ SANDBOX = ["unshare", "-n", "-p", "-m", "--fork", "--kill-child", "--mount-proc"
 SANDBOX_INIT = Path(__file__).with_name("sandbox_init.py")
 
 
+def sandbox_label(prefix: list[str]) -> str:
+    """The sandbox as the header records it: no local path (the label is part
+    of the row-cache key and the published report), the init by content."""
+    if not prefix:
+        return "none"
+    init = hashlib.sha256(SANDBOX_INIT.read_bytes()).hexdigest()[:12]
+    return " ".join(SANDBOX) + f" python -I sandbox_init.py@{init}"
+
+
 def sandbox_prefix() -> list[str]:
     """The sandbox, with sandbox_init.py as its PID 1 so the test is an ordinary
     process; [] (said on stderr, and recorded as `sandbox: none`) where unshare
@@ -526,8 +535,9 @@ def make_run_tree(clone: Path, work: Path, tag: str, commit: str, overlay: str |
     tree = holder / clone.name
     try:
         # --shared: the tree reads the census clone's objects through
-        # objects/info/alternates and links none of them, so nothing a test
-        # does to a file in its own .git reaches an object a census read uses.
+        # objects/info/alternates and links none of them, so no write to a file
+        # in its own .git changes an object a census read uses (git may still
+        # freshen an alternate pack's mtime; its content is never written).
         subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--shared", "--no-checkout", "--template=",
                         str(clone), str(tree)], check=True, capture_output=True, env=git_env())
         git(tree, "fetch", "--quiet", str(clone), "+refs/remotes/origin/main:refs/remotes/origin/main")
@@ -721,9 +731,10 @@ def collect(args) -> int:
         dest = work / "clones" / f"{repo.split('/')[-1]}-{k}"
         force_rmtree(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # --shared, never hard links: the operator's clone shares no inode
-        # with anything the census or a test touches.
-        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--shared", "--no-checkout", "--template=",
+        # A private copy (--no-hardlinks): it shares no inode with the
+        # operator's clone and does not read its packs, so neither a test nor
+        # a gc in the operator's clone during a run changes what the census reads.
+        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--template=",
                         str(sources[repo]), str(dest)], check=True, env=git_env())
         git(dest, "fetch", "--quiet", str(sources[repo]), "+refs/remotes/origin/main:refs/remotes/origin/main")
         got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
@@ -746,7 +757,7 @@ def collect(args) -> int:
         "window_start": start.isoformat(),
         "window_end": end.isoformat(),
         "origin_main": {r: git(Path(clones[r]).resolve(), "rev-parse", "refs/remotes/origin/main").strip() for r in REPOS},
-        "sandbox": " ".join(sandbox) or "none",
+        "sandbox": sandbox_label(sandbox),
         "venv": venv_digest,
         "timeout_seconds": args.timeout,
         "cited_without_land_time": outside,

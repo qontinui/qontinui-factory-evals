@@ -24,6 +24,11 @@ def main(argv: list[str]) -> int:
         return 2
     child = os.fork()
     if child == 0:
+        # Python starts with SIGPIPE and SIGXFSZ ignored, and an ignored signal
+        # survives exec: put back the defaults any shell-started process has,
+        # or `yes | head -1` never ends.
+        for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(sig, signal.SIG_DFL)
         try:
             os.execvp(argv[0], argv)
         except OSError as exc:

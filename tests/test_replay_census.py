@@ -793,7 +793,9 @@ def test_a_run_tree_names_no_census_clone_and_is_removed(repo, tmp_path):
     assert sorted(p.name for p in (work / "runs").iterdir()) == sorted([tree.parent.name, base.parent.name])
 
 
-@pytest.mark.parametrize("script, code", [("exit 3", 3), ("kill -TERM $$; sleep 5", 143), ("true", 0)])
+@pytest.mark.parametrize("script, code", [("exit 3", 3), ("kill -TERM $$; sleep 5", 143), ("true", 0),
+                                          ("yes | head -1 >/dev/null", 0),
+                                          ("grep -q 0000000000000000 <(grep SigIgn /proc/self/status)", 0)])
 def test_sandbox_init_runs_the_test_as_an_ordinary_child(script, code):
     out = subprocess.run([sys.executable, "-I", str(census.SANDBOX_INIT), "bash", "-c", script],
                          capture_output=True, timeout=30)
@@ -813,12 +815,36 @@ def test_a_run_tree_shares_no_object_file_with_the_census_clone(repo, tmp_path):
     tip = commit(repo, "two", {"a.txt": "b"})
     publish_main(repo)
     tree = census.make_run_tree(repo, tmp_path / "work", "t", tip)
+    def inodes(root):
+        return {(p.stat().st_dev, p.stat().st_ino) for p in (root / ".git" / "objects").rglob("*") if p.is_file()}
+    census_objects = inodes(repo)
+    assert census_objects and (tree / ".git" / "objects" / "info" / "alternates").exists()
+    # A test writing objects into its tree: the tree's object files are its own.
+    subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=tree, input=b"new", check=True, capture_output=True)
     own = [p for p in (tree / ".git" / "objects").rglob("*") if p.is_file() and "info" not in p.parts]
-    assert all(p.stat().st_nlink == 1 for p in own)
-    assert (tree / ".git" / "objects" / "info" / "alternates").exists()
-    # A test emptying every object file it can see in its tree leaves the census clone whole.
+    assert own and not inodes(tree) & census_objects
+    # Emptying every object file the tree holds leaves the census clone whole.
     for p in own:
         p.chmod(0o600)
         p.write_bytes(b"")
     assert census.git_ok(repo, "fsck", "--no-progress")
+
+
+def test_the_sandbox_label_names_no_local_path():
+    label = census.sandbox_label(list(census.SANDBOX) + [sys.executable, "-I", str(census.SANDBOX_INIT)])
+    assert str(census.SANDBOX_INIT.parent) not in label and sys.executable not in label
+    assert label.startswith("unshare ") and "sandbox_init.py@" in label
+    assert census.sandbox_label([]) == "none"
+
+
+@pytest.mark.skipif(subprocess.run(["sh", "-c", "command -v unshare"], capture_output=True).returncode != 0
+                    or subprocess.run([*census.SANDBOX, "true"], capture_output=True).returncode != 0,
+                    reason="unshare refused here")
+def test_in_the_real_sandbox_the_test_is_not_pid_1_and_its_orphans_are_reaped():
+    script = 'echo pid=$$; (sleep 0.2 &); sleep 1; ps -eo stat= | grep -c "^Z" || true; yes | head -1 >/dev/null; kill -TERM $$; sleep 5'
+    out = subprocess.run([*census.SANDBOX, sys.executable, "-I", str(census.SANDBOX_INIT), "bash", "-c", script],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 143, out
+    lines = out.stdout.split()
+    assert lines[0] == "pid=2" and lines[1] == "0"
 

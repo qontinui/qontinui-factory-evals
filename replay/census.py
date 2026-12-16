@@ -26,12 +26,17 @@ neither reads nor writes the cache, and gh_unreadable, timeout and examine_error
 `collect` reads the land records from the snapshot (never live coord: coord's
 `merged_at` as the snapshot recorded it, DEFINITIONS.md section 8), reads each
 candidate pull request from GitHub with `gh api`, resolves its landed range in
-a local clone, and runs the range's tests in a scratch checkout: at the tip,
-and at the first parent with the range's test files laid over it, as the
-replay's scorer applies the withheld tests. Each run is in a fresh HOME and
-TMPDIR, with credentials scrubbed from the environment and, where
-`unshare -n` works, no network. It writes one JSON line per candidate pull
-request holding everything it observed.
+a local clone, and runs the range's tests in a disposable clone made for each
+set of runs: at the tip, and at the first parent with the range's test files
+laid over it, as the replay's scorer applies the withheld tests. Each run is in
+a fresh HOME and TMPDIR, with credentials scrubbed from the environment and,
+where `unshare` allows it, no network and a PID namespace that ends every
+process the test started. Tests never run in the census's own clones, so
+nothing a test writes into a .git reaches a census git call. There is no
+filesystem isolation: a test that sets out to write outside its tree by
+absolute path can; the replay harness (Phase 11) runs tasks in a container.
+It writes one JSON line per candidate pull request holding everything it
+observed.
 
 `count` reads only the candidates file, the snapshot manifest and
 THRESHOLDS.toml, and writes `census.json` and `census.md`, byte for byte the
@@ -301,8 +306,8 @@ def is_fleet(body: str | None, messages: list[str]) -> bool:
 
 
 # Every git call the census makes runs with no hooks, no fsmonitor, no system or
-# global config and only the ENV_KEEP environment: a test may have written into
-# its worker clone's .git, and the census's own checkouts run outside the sandbox.
+# global config and only the ENV_KEEP environment (credentials scrubbed). Tests
+# never run in a clone the census later reads (make_run_tree).
 GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 
 
@@ -400,7 +405,11 @@ def force_rmtree(path: Path) -> None:
         except OSError:
             pass
 
-    shutil.rmtree(path, onexc=unlock) if path.exists() else None
+    try:
+        if os.path.lexists(path):
+            shutil.rmtree(path, onexc=unlock)
+    except OSError:  # an unsearchable parent: nothing this cleanup can do
+        pass
 
 
 def run_env(work: Path, tag: str, checkout: Path | None = None) -> dict[str, str]:
@@ -431,9 +440,15 @@ def run_env(work: Path, tag: str, checkout: Path | None = None) -> dict[str, str
     return env
 
 
+# No network, and a PID namespace of its own: when the test's first process
+# exits, every process it started (a setsid'd daemon included) is killed, and
+# /proc shows only the namespace's processes.
+SANDBOX = ["unshare", "-n", "-p", "-m", "--fork", "--kill-child", "--mount-proc", "--map-current-user", "--"]
+
+
 def sandbox_prefix() -> list[str]:
-    probe = subprocess.run(["unshare", "-n", "--map-current-user", "true"], capture_output=True)
-    return ["unshare", "-n", "--map-current-user"] if probe.returncode == 0 else []
+    probe = subprocess.run([*SANDBOX, "true"], capture_output=True)
+    return list(SANDBOX) if probe.returncode == 0 else []
 
 
 def command_for(kind: str, path: str, checkout: Path, venv_python: str | None) -> list[str] | None:
@@ -478,60 +493,51 @@ def run_entries(checkout: Path, entries: list[dict], env: dict, sandbox: list[st
 
 def release_env(env: dict[str, str]) -> None:
     for key in ("HOME", "TMPDIR"):
-        force_rmtree(Path(env[key]))
-
-
-def runs_in_fresh_env(clone: Path, entries: list[dict], work: Path, tag: str, sandbox: list[str],
-                      timeout: int) -> list[dict]:
-    env = run_env(work, tag, clone)
-    saved = guard_git_dir(clone)
-    try:
-        return run_entries(clone, entries, env, sandbox, timeout)
-    finally:
         try:
-            restore_git_dir(clone, saved)
+            force_rmtree(Path(env[key]))
+        except OSError:  # a leftover costs disk, never the census
+            pass
+
+
+def make_run_tree(clone: Path, work: Path, tag: str, commit: str, overlay: str | None = None,
+                  paths: tuple[str, ...] = ()) -> Path:
+    """A disposable clone for one set of test runs, at `commit` (with `paths` taken
+    from `overlay`), set up entirely before any test runs in it. Tests never run
+    in the census's own clone, so nothing a test writes into a .git is ever read
+    by a census git call: the tree is only deleted afterwards. Its reflog and
+    FETCH_HEAD, which name the census clone, are removed."""
+    root = work / "runs"
+    root.mkdir(parents=True, exist_ok=True)
+    holder = Path(tempfile.mkdtemp(prefix=f"{tag}-", dir=root))
+    tree = holder / clone.name
+    try:
+        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--local", "--no-checkout", "--template=",
+                        str(clone), str(tree)], check=True, capture_output=True, env=git_env())
+        git(tree, "fetch", "--quiet", str(clone), "+refs/remotes/origin/main:refs/remotes/origin/main")
+        git(tree, "remote", "set-url", "origin", str(work / "no-remote"))
+        git(tree, "checkout", "--detach", "--force", "--quiet", commit)
+        if overlay:
+            git(tree, "checkout", overlay, "--", *paths)
+        force_rmtree(tree / ".git" / "logs")
+        (tree / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+    except BaseException:
+        force_rmtree(holder)
+        raise
+    return tree
+
+
+def runs_in_fresh_tree(clone: Path, entries: list[dict], work: Path, tag: str, sandbox: list[str],
+                       timeout: int, commit: str, overlay: str | None = None,
+                       paths: tuple[str, ...] = ()) -> list[dict]:
+    tree = make_run_tree(clone, work, tag, commit, overlay, paths)
+    try:
+        env = run_env(work, tag, tree)
+        try:
+            return run_entries(tree, entries, env, sandbox, timeout)
         finally:
             release_env(env)
-
-
-class TaintedClone(RuntimeError):
-    """A worker clone whose .git could not be put back after a test ran: never reused."""
-
-
-# The .git/config each worker clone had when collect set it up, before any test
-# ran in it; a clone collect did not set up (the tests' own) records its config
-# as it is before the first run.
-GIT_BASELINE: dict[str, bytes] = {}
-
-
-def guard_git_dir(clone: Path) -> bytes:
-    key = str(clone.resolve())
-    if key not in GIT_BASELINE:
-        GIT_BASELINE[key] = (clone / ".git" / "config").read_bytes()
-    return GIT_BASELINE[key]
-
-
-def restore_git_dir(clone: Path, config: bytes) -> None:
-    """Undo what a test may have written into the worker clone's .git that a later
-    git call would act on: its config (filter drivers, hooksPath), hooks and info/.
-    Each is unlinked before it is replaced, so a read-only file or a symlink
-    (never followed) is no obstacle; a clone that cannot be put back is tainted."""
-    gitdir = clone / ".git"
-    try:
-        os.chmod(gitdir, stat.S_IRWXU)
-        for rel in ("config", "hooks", "info"):
-            target = gitdir / rel
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-            elif target.is_dir():
-                force_rmtree(target)
-            if os.path.lexists(target):
-                raise OSError(f"{target} survived removal")
-        fd = os.open(gitdir / "config", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(config)
-    except OSError as exc:
-        raise TaintedClone(f"{clone}: .git not restored: {exc}") from exc
+    finally:
+        force_rmtree(tree.parent)
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -637,7 +643,7 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
     if not entries:
         out["status"] = "tests_not_runnable"
         return out
-    tip_runs = runs_in_fresh_env(clone, entries, work, tag, sandbox, timeout)
+    tip_runs = runs_in_fresh_tree(clone, entries, work, tag, sandbox, timeout, tip)
     out["tip_runs"] = tip_runs
     if any(r["exit"] is None for r in tip_runs):
         out["status"] = "timeout"
@@ -648,9 +654,7 @@ def examine(row: dict, clone: Path, work: Path, worker: int, sandbox: list[str],
         failed = [r for r in tip_runs if r["exit"] != 0]
         out["status"] = "env_unrunnable" if any(r["env_failure"] for r in failed) else "fails_at_tip"
         return out
-    checkout_at(clone, base)
-    git(clone, "checkout", tip, "--", *changed)
-    base_runs = runs_in_fresh_env(clone, entries, work, tag, sandbox, timeout)
+    base_runs = runs_in_fresh_tree(clone, entries, work, tag, sandbox, timeout, base, tip, tuple(changed))
     out["base_runs"] = base_runs
     if any(r["exit"] is None for r in base_runs):
         out["status"] = "timeout"
@@ -696,8 +700,8 @@ def collect(args) -> int:
     sandbox = sandbox_prefix()
     venv_python, venv_digest = make_venv(work / "venv", Path(clones["qontinui/qontinui-schemas"]).resolve())
     # One scratch clone per worker per repository, cloned afresh from the given
-    # clone by every collect: a clone a killed run left behind may carry what a
-    # test wrote into its .git.
+    # clone by every collect. No test ever runs in it: each set of runs gets a
+    # disposable clone of it (make_run_tree).
     worker_clones: dict[tuple[str, int], Path] = {}
     sources = {repo: Path(clones[repo]).resolve() for repo in REPOS}
     mains = {repo: git(sources[repo], "rev-parse", "refs/remotes/origin/main").strip() for repo in REPOS}
@@ -715,7 +719,6 @@ def collect(args) -> int:
         # Nothing a test runs can push into the operator's clone: the remote
         # URL points nowhere, while its main ref stays for the range reads.
         git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
-        GIT_BASELINE[str(dest.resolve())] = (dest / ".git" / "config").read_bytes()
         return dest
 
     for repo in REPOS:
@@ -760,8 +763,6 @@ def collect(args) -> int:
             result = examine(row, worker_clones[(row["repo"], k)], work, k, sandbox, args.timeout, venv_python)
         except Exception as exc:  # one row's fault is that row's UNKNOWN, never the whole census
             result = dict(row, status="examine_error", detail=f"{type(exc).__name__}: {exc}"[:500])
-            if isinstance(exc, TaintedClone):
-                worker_clones[(row["repo"], k)] = make_worker_clone(row["repo"], k)
         finally:
             with lock:
                 slots[row["repo"]].append(k)

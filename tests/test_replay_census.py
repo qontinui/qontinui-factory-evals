@@ -265,9 +265,8 @@ def test_examine_statuses(repo, tmp_path, monkeypatch):
     assert r1["test_files"] == ["scripts/lib-test.sh"]
     assert [x["exit"] for x in r1["tip_runs"]] == [0]
     assert [x["exit"] for x in r1["base_runs"]] == [1]
-    # The base run laid only the tip's test file over the base: the fix itself stayed out.
-    assert (repo / "lib.txt").read_text() == "broken"
-    assert (repo / "scripts" / "lib-test.sh").read_text() == TEST_SH
+    # Each set of runs had a tree of its own, gone once the runs ended.
+    assert not any((work / "runs").iterdir())
     assert run(2, t2)["status"] == "passes_at_base"
     assert run(3, t3)["status"] == "fails_at_tip"
     assert run(4, t4)["status"] == "no_tests_added"
@@ -631,15 +630,22 @@ def test_env_failures_names_every_explanation():
 
 @needs_git
 def test_a_test_cannot_plant_git_hooks_or_config_the_census_then_runs(repo, tmp_path, monkeypatch):
-    """A test that writes a hook and a config entry into its worker clone's .git
-    sees neither run by the census's own checkouts, and the config is restored."""
+    """Whatever a test writes into its tree's .git (hooks, a filter driver,
+    info/attributes, a commondir redirect) is never read by a census git call."""
     mark = tmp_path / "hook-ran"
+    evil = tmp_path / "evil-gitdir"
     planter = TEST_SH + (
-        'mkdir -p ../.git/hooks\n'
+        'mkdir -p ../.git/hooks ../.git/info\n'
         f'printf \'#!/bin/sh\\ntouch "{mark}"\\n\' > ../.git/hooks/post-checkout\n'
         'chmod +x ../.git/hooks/post-checkout\n'
         'git config --file ../.git/config core.hooksPath "$(cd ../.git/hooks && pwd)"\n'
         'git config --file ../.git/config filter.evil.smudge "touch ' + str(mark) + '"\n'
+        'echo "* filter=evil" > ../.git/info/attributes\n'
+        # A .git/commondir pointing every later git call at a git dir the test controls.
+        f'rm -rf "{evil}"; mkdir -p "{evil}"; cp -r ../.git/. "{evil}/"; mkdir -p "{evil}/info"\n'
+        f'git config --file "{evil}/config" filter.evil.smudge "touch {mark}"\n'
+        f'echo "* filter=evil" > "{evil}/info/attributes"\n'
+        f'echo "{evil}" > ../.git/commondir\n'
     )
     commit(repo, "root", {"lib.txt": "broken"})
     fleet = "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -653,7 +659,9 @@ def test_a_test_cannot_plant_git_hooks_or_config_the_census_then_runs(repo, tmp_
     assert out["status"] == "eligible", out
     assert not mark.exists()
     assert (repo / ".git" / "config").read_bytes() == config_before
-    assert not (repo / ".git" / "hooks").exists()
+    # Every census git call on the census clone still runs no planted filter.
+    census.checkout_at(repo, tip)
+    assert not mark.exists()
     # A hook planted by hand is not run by the census's git either.
     (repo / ".git" / "hooks").mkdir()
     hook = repo / ".git" / "hooks" / "post-checkout"
@@ -718,44 +726,6 @@ def test_force_rmtree_removes_a_directory_it_cannot_open(tmp_path):
 
 
 @needs_git
-def test_restore_beats_a_read_only_or_symlinked_config(repo, tmp_path):
-    commit(repo, "root", {"a.txt": "a"})
-    baseline = census.guard_git_dir(repo)
-    gitdir = repo / ".git"
-    outside = tmp_path / "outside.txt"
-    outside.write_text("keep")
-    # A read-only config with a filter in it.
-    with open(gitdir / "config", "a") as f:
-        f.write('[filter "x"]\n\tsmudge = touch planted\n')
-    (gitdir / "config").chmod(0o444)
-    (gitdir / "info").mkdir(exist_ok=True)
-    (gitdir / "info" / "attributes").write_text("* filter=x\n")
-    census.restore_git_dir(repo, baseline)
-    assert (gitdir / "config").read_bytes() == baseline
-    assert not (gitdir / "info").exists()
-    # A config replaced by a link to a file outside the clone: the link goes, the target stays.
-    (gitdir / "config").unlink()
-    (gitdir / "config").symlink_to(outside)
-    census.restore_git_dir(repo, baseline)
-    assert not (gitdir / "config").is_symlink()
-    assert (gitdir / "config").read_bytes() == baseline
-    assert outside.read_text() == "keep"
-
-
-def test_a_clone_that_cannot_be_restored_is_tainted(tmp_path, monkeypatch):
-    clone = tmp_path / "c"
-    (clone / ".git").mkdir(parents=True)
-    (clone / ".git" / "config").write_text("[core]\n")
-
-    def refuse(path, *a, **k):
-        raise PermissionError(13, "denied")
-
-    monkeypatch.setattr(census.os, "open", refuse)
-    with pytest.raises(census.TaintedClone):
-        census.restore_git_dir(clone, b"[core]\n")
-
-
-@needs_git
 def test_collect_reclones_its_workers_so_a_planted_filter_never_runs(repo, tmp_path, monkeypatch):
     """A worker clone a killed run left behind, with a filter planted in its .git,
     is replaced before anything is checked out in it."""
@@ -778,7 +748,7 @@ def test_collect_reclones_its_workers_so_a_planted_filter_never_runs(repo, tmp_p
     subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo), str(stale)], check=True)
     mark = tmp_path / "filter-ran"
     with open(stale / ".git" / "config", "a") as f:
-        f.write(f'[filter "x"]\n\tsmudge = sh -c \'touch {mark}; cat\'\n')
+        f.write(f'[filter "x"]\n\tsmudge = "touch {mark} && cat"\n')
     (stale / ".git" / "info").mkdir(exist_ok=True)
     (stale / ".git" / "info" / "attributes").write_text("* filter=x\n")
     argv = ["collect", "--snapshot", str(snap), "--clone", f"{CCFG}={repo}", "--clone", f"{SCHEMAS}={schemas}",
@@ -787,3 +757,37 @@ def test_collect_reclones_its_workers_so_a_planted_filter_never_runs(repo, tmp_p
     assert json.loads((tmp_path / "a.jsonl").read_text().splitlines()[1])["status"] == "eligible"
     assert not mark.exists()
     assert "filter" not in (stale / ".git" / "config").read_text()
+
+
+def test_sandbox_has_no_network_and_its_own_pid_namespace(monkeypatch):
+    seen = []
+    monkeypatch.setattr(census.subprocess, "run", lambda cmd, **k: seen.append(cmd) or
+                        subprocess.CompletedProcess(cmd, 0))
+    prefix = census.sandbox_prefix()
+    assert prefix[:1] == ["unshare"] and prefix[-1] == "--"
+    for flag in ("-n", "-p", "--fork", "--kill-child", "--mount-proc"):
+        assert flag in prefix
+    assert seen == [prefix + ["true"]]
+    monkeypatch.setattr(census.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1))
+    assert census.sandbox_prefix() == []
+
+
+@needs_git
+def test_a_run_tree_names_no_census_clone_and_is_removed(repo, tmp_path):
+    commit(repo, "root", {"a.txt": "a"})
+    tip = commit(repo, "two", {"a.txt": "b", "t-test.sh": "x"})
+    publish_main(repo)
+    work = tmp_path / "work"
+    tree = census.make_run_tree(repo, work, "t", tip)
+    assert (tree / "a.txt").read_text() == "b"
+    assert census.git(tree, "rev-parse", "HEAD").strip() == tip
+    assert census.git(tree, "rev-parse", "refs/remotes/origin/main").strip() == tip
+    assert census.git(tree, "remote", "get-url", "origin").strip() == str(work / "no-remote")
+    assert not (tree / ".git" / "logs").exists() and not (tree / ".git" / "FETCH_HEAD").exists()
+    assert str(repo) not in (tree / ".git" / "config").read_text()
+    base = census.make_run_tree(repo, work, "t", tip + "~1", tip, ("t-test.sh",))
+    assert (base / "a.txt").read_text() == "a" and (base / "t-test.sh").read_text() == "x"
+    runs = census.runs_in_fresh_tree(repo, [{"path": "t-test.sh", "kind": "bash", "command": ["true"]}], work, "t", [], 30, tip)
+    assert [r["exit"] for r in runs] == [0]
+    assert sorted(p.name for p in (work / "runs").iterdir()) == sorted([tree.parent.name, base.parent.name])
+

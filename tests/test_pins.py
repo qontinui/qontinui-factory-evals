@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -203,10 +205,31 @@ def coord():
         s.close()
 
 
+def has_mcp_json_above(d):
+    return any(Path(x, ".mcp.json").exists() for x in [d, *d.parents])
+
+
+def mcp_free_dir(tmp_path):
+    """A working directory with no .mcp.json at or above it.
+
+    tmp_path is used when it qualifies (CI). On a developer box whose TMPDIR
+    sits under a home or workspace that holds a .mcp.json, a fresh directory is
+    made under the first system temp root that qualifies; with none, the test
+    is skipped rather than failed, because the precondition is the box's, not
+    the code's."""
+    if not has_mcp_json_above(tmp_path):
+        cwd = tmp_path / "nowhere"
+        cwd.mkdir()
+        return cwd
+    for root in (Path("/tmp"), Path("/var/tmp")):
+        if root.is_dir() and not has_mcp_json_above(root):
+            return Path(tempfile.mkdtemp(prefix="pins-nowhere-", dir=root))
+    pytest.skip("no temp root on this box is free of a .mcp.json above it")
+
+
 def run_live(tmp_path, *extra, bearer=BEARER):
     """`python -m pins.ratified --live` from a directory with no .mcp.json at or above it."""
-    cwd = tmp_path / "nowhere"
-    cwd.mkdir()
+    cwd = mcp_free_dir(tmp_path)
     status = tmp_path / "STATUS.md"
     status.write_text("registration: x\n")
     hdr = tmp_path / "bearer.hdr"
@@ -216,8 +239,12 @@ def run_live(tmp_path, *extra, bearer=BEARER):
     argv = [sys.executable, "-m", "pins.ratified", "--live", "--status", str(status), "--out", str(out), *extra]
     argv = [a.replace("{hdr}", str(hdr)) for a in argv]
     env = dict(os.environ, PYTHONPATH=str(ROOT))
-    p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
-    assert not any(Path(d, ".mcp.json").exists() for d in [cwd, *cwd.parents])
+    try:
+        p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+        assert not has_mcp_json_above(cwd)
+    finally:
+        if cwd != tmp_path / "nowhere":
+            shutil.rmtree(cwd, ignore_errors=True)
     return p, (json.loads(out.read_text()) if out.exists() else None), out
 
 

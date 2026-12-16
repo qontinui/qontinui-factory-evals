@@ -204,6 +204,52 @@ die_here("after-table-json")
 (out / "table.md").write_text("# table\n")
 '''
 
+OWED = r'''
+import argparse, hashlib, json, os, sys
+from pathlib import Path
+log = Path(os.environ["FAKE_LOG"])
+(log / "argv-owed.json").write_text(json.dumps(sys.argv[1:]))
+(log / "owed-env.json").write_text(json.dumps({
+    "jwt_is_run_bearer": os.environ.get("COORD_DEVICE_JWT") == os.environ["FAKE_TOKEN"],
+    "coord_http_url": os.environ.get("COORD_HTTP_URL")}))
+with open(log / "owed-runs", "a") as runs:
+    runs.write("ran\n")
+ap = argparse.ArgumentParser()
+ap.add_argument("snapshot_dir")
+for a in ("--out", "--as-of", "--coord", "--script-commit", "--rows", "--workers"):
+    ap.add_argument(a)
+a = ap.parse_args()
+assert (Path(a.snapshot_dir) / "manifest.json").is_file()
+if os.environ.get("FAKE_OWED_EXIT"):
+    sys.exit(int(os.environ["FAKE_OWED_EXIT"]))
+out = Path(a.out)
+rows = [{"intervention_id": "00000001-0000-4000-8000-000000000001", "row_verdict": "stranded"},
+        {"intervention_id": "00000002-0000-4000-8000-000000000002", "row_verdict": "clear"}]
+out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+meta = {"sha256": hashlib.sha256(out.read_bytes()).hexdigest(), "rows": 2,
+        "row_verdicts": {"stranded": 1, "clear": 1, "unknown": 0}}
+Path(str(out) + ".meta.json").write_text(json.dumps(meta, sort_keys=True) + "\n")
+'''
+
+RECALL = r'''
+import argparse, json, os, sys
+from pathlib import Path
+log = Path(os.environ["FAKE_LOG"])
+(log / "argv-recall.json").write_text(json.dumps(sys.argv[1:]))
+(log / "recall-env").write_text("jwt" if os.environ.get("COORD_DEVICE_JWT") else "no-jwt")
+ap = argparse.ArgumentParser()
+ap.add_argument("snapshot_dir")
+for a in ("--out", "--script-commit", "--operator-caught", "--operator-caught-unavailable", "--owed"):
+    ap.add_argument(a)
+a = ap.parse_args()
+if os.environ.get("FAKE_RECALL_EXIT"):
+    (Path(a.out) / "recall.json").write_text("partial")
+    sys.exit(int(os.environ["FAKE_RECALL_EXIT"]))
+(Path(a.out) / "recall.json").write_text(json.dumps({"owed": a.owed is not None}) + "\n")
+(Path(a.out) / "recall.md").write_text("## recall\n")
+'''
+OPERATOR_CAUGHT = '{"schema": "horizon-operator-caught/1", "rows": []}\n'
+
 
 class McpStub:
     """coord's POST /mcp, answering coord_post_finding."""
@@ -251,6 +297,9 @@ def world(tmp_path):
     write(e / "pins" / "ratified.py", RATIFIED)
     write(e / "horizon" / "__init__.py", "")
     write(e / "horizon" / "compute.py", COMPUTE)
+    write(e / "labels" / "__init__.py", "")
+    write(e / "labels" / "owed.py", OWED)
+    write(e / "labels" / "recall.py", RECALL)
     git("init", "-q", cwd=e)
     git("add", "-A", cwd=e)
     git("commit", "-qm", "fake evals", cwd=e)
@@ -267,6 +316,7 @@ def world(tmp_path):
         table: 2026-12-09 script={'1' * 40} manifest={'2' * 64} pins="ratified in session, not recorded in coord" drift=3
         """)
     (seed / "ledgers" / "horizon" / "snapshots" / "2026-12-09").mkdir(parents=True)
+    write(seed / "ledgers" / "horizon" / "recall" / "operator-caught.json", OPERATOR_CAUGHT)
     (seed / "ledgers" / "horizon" / "snapshots" / "2026-12-09" / "manifest.json").write_bytes(PREV_MANIFEST)
     git("init", "-q", cwd=seed)
     git("add", "-A", cwd=seed)
@@ -421,16 +471,37 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     assert files["ledgers/horizon/STATUS.md"]["based_on"] == blob
     assert f"--based-on ledgers/horizon/STATUS.md={blob}" in p.stdout
     for rel in ("snapshots/2027-01-04/manifest.json", "snapshots/2027-01-04/work-units.jsonl.gz",
-                "tables/2027-01-04/table.md", "tables/2027-01-04/table.json", "tables/2027-01-04/pins.json"):
+                "tables/2027-01-04/table.md", "tables/2027-01-04/table.json", "tables/2027-01-04/pins.json",
+                "tables/2027-01-04/recall.json", "tables/2027-01-04/recall.md", "owed/2027-01-04.jsonl",
+                "owed/2027-01-04.jsonl.meta.json"):
         assert files[f"ledgers/horizon/{rel}"]["based_on"] == "new"
-    assert len(files) == 6
+    assert len(files) == 10
     manifest_sha = report["publish"]["table_line"].split("manifest=")[1].split()[0]
     line = report["publish"]["table_line"]
     assert re.fullmatch(rf'table: 2027-01-04 script={evals_head} manifest=[0-9a-f]{{64}} '
                         r'pins="ratified in session, not recorded in coord" drift=3', line)
     status = (world["scratch"] / "publish" / "STATUS.md").read_text()
-    assert status.endswith(line + "\n") and f"snapshot: 2027-01-04 manifest={manifest_sha}" in status
+    owed_sha = files["ledgers/horizon/owed/2027-01-04.jsonl"]["sha256"]
+    owed_line = report["publish"]["owed_line"]
+    assert owed_line == (f"owed: 2027-01-04 sha256={owed_sha} manifest={manifest_sha} script={evals_head} rows=2 "
+                         "stranded=1 clear=1 unknown=0")
+    assert status.endswith(line + "\n" + owed_line + "\n")
+    assert f"snapshot: 2027-01-04 manifest={manifest_sha}" in status
     assert "plumbing-push.sh" in p.stdout
+
+    # the labels: owed under the run's bearer and coord, recall offline with the frozen list read at R
+    assert report["labels"]["owed"] == "ok" and report["labels"]["recall"] == "ok"
+    assert report["labels"]["operator_caught"]["state"] == "FOUND"
+    assert json.loads((world["log"] / "owed-env.json").read_text()) == {
+        "jwt_is_run_bearer": True, "coord_http_url": world["stub"].url}
+    assert (world["log"] / "recall-env").read_text() == "no-jwt"
+    owed_argv = json.loads((world["log"] / "argv-owed.json").read_text())
+    assert owed_argv[owed_argv.index("--as-of") + 1] == report["started_at"]
+    assert owed_argv[owed_argv.index("--script-commit") + 1] == evals_head
+    recall_argv = json.loads((world["log"] / "argv-recall.json").read_text())
+    assert recall_argv[recall_argv.index("--owed") + 1] == str(world["scratch"] / "owed" / "2027-01-04.jsonl")
+    assert recall_argv[recall_argv.index("--operator-caught") + 1] == str(world["scratch"] / "operator-caught.json")
+    assert last_line(p).endswith("; labels owed=ok recall=ok")
 
     gates = report["gates"]["register"]
     assert [g["phase_name"] for g in gates] == ["Phase 4 weekly work 2", "Phase 4 weekly check 2"]
@@ -596,6 +667,8 @@ def test_every_child_argv_parses_under_the_real_parser(world, monkeypatch):
         "status": ("weekly.snapshot", json.loads((world["log"] / "argv-status.json").read_text())),
         "pins": ("pins.ratified", json.loads((world["log"] / "argv-pins.json").read_text())),
         "compute": ("horizon.compute", json.loads((world["log"] / "argv-compute.json").read_text())),
+        "owed": ("labels.owed", json.loads((world["log"] / "argv-owed.json").read_text())),
+        "recall": ("labels.recall", json.loads((world["log"] / "argv-recall.json").read_text())),
         "publish": ("horizon.publish", publish[3:]),
     }
     original = argparse.ArgumentParser.parse_args
@@ -620,3 +693,54 @@ def test_every_child_argv_parses_under_the_real_parser(world, monkeypatch):
             pytest.fail(f"{current}: the real {module} parser refused {argv}: exit {exc.code}")
         assert current in parsed, f"{current}: {module}.main returned before parsing"
     assert parsed["take"].cmd == "take" and parsed["status"].cmd == "status"
+
+
+# --- the labels (plan Phase 7) ----------------------------------------------------------------------------------
+
+def test_a_failing_owed_check_is_not_fatal_and_is_not_published(world):
+    p = run(world, FAKE_OWED_EXIT="1")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: ok 2027-01-04 snapshot manifest=")
+    assert last_line(p).endswith("; labels owed=error recall=ok (not fatal; run.json labels says why)")
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["owed"] == "error: labels.owed exited 1" and report["labels"]["recall"] == "ok"
+    paths = [f["path"] for f in report["publish"]["files"]]
+    assert not any("/owed/" in x for x in paths) and report["publish"]["owed_line"] is None
+    assert "ledgers/horizon/tables/2027-01-04/recall.json" in paths
+    assert "--owed" not in json.loads((world["log"] / "argv-recall.json").read_text())
+    assert "owed:" not in (world["scratch"] / "publish" / "STATUS.md").read_text()
+
+
+def test_a_failing_recall_is_not_fatal_and_leaves_no_partial_file(world):
+    p = run(world, FAKE_RECALL_EXIT="1")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "labels owed=ok recall=error" in last_line(p)
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert not any("recall" in f["path"] for f in report["publish"]["files"])
+    assert not (world["scratch"] / "tables" / "2027-01-04" / "recall.json").exists()
+    assert any("/owed/" in f["path"] for f in report["publish"]["files"])
+
+
+def test_a_missing_operator_caught_file_runs_recall_without_it(world):
+    clone = world["tmp"] / "pusher"
+    git("clone", "-q", str(world["origin"]), str(clone), cwd=world["tmp"])
+    git("rm", "-q", "ledgers/horizon/recall/operator-caught.json", cwd=clone)
+    git("commit", "-qm", "drop", cwd=clone)
+    git("push", "-q", "origin", "main", cwd=clone)
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["operator_caught"]["state"] == "MISSING_AT_REF"
+    argv = json.loads((world["log"] / "argv-recall.json").read_text())
+    assert "--operator-caught" not in argv
+    assert argv[argv.index("--operator-caught-unavailable") + 1].startswith(
+        "MISSING_AT_REF: ledgers/horizon/recall/operator-caught.json is not at qontinui-dev-notes ")
+    assert report["labels"]["recall"] == "ok"
+
+
+def test_no_labels_run_when_the_table_is_withheld(world):
+    p = run(world, FAKE_DOOR="dead")
+    assert p.returncode == 9
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"] is None and not (world["log"] / "argv-owed.json").exists()
+    assert "labels" not in last_line(p)

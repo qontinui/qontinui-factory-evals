@@ -12,7 +12,9 @@ The page is a plan-library `investigation_report` with slug
 `factory-horizon-<YYYY-MM>`. Its body is `table.md`, followed by the table
 directory's `NOTES.md` when one exists, separated by one blank line
 (`page_body`; the 2026-12-09 page, export sha256 10366170..., is that join).
-A row's identity is `(organization, kind, slug, source_repo)`, so
+A table directory's `recall.md` (plan Phase 7) follows, and a line counting
+the week's stranded-owed verdicts when `owed/<date>.jsonl` sits beside
+`tables/`. A row's identity is `(organization, kind, slug, source_repo)`, so
 `SOURCE_REPO` is a constant: a changed `source_repo` would create a second row
 instead of updating the first. Every field is sent, because the write door
 defaults an omitted one to empty and rewrites the stored row with it.
@@ -100,12 +102,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
+def owed_summary(table_md: Path) -> str | None:
+    """One line counting the week's stranded-owed verdicts, from `owed/<date>.jsonl` beside `tables/` (the layout
+    of qontinui-dev-notes ledgers/horizon/ and of the weekly run's scratch dir), or None when there is none."""
+    date = table_md.parent.name
+    owed = table_md.parent.parent.parent / "owed" / f"{date}.jsonl"
+    if not owed.is_file():
+        return None
+    rows = [json.loads(line) for line in owed.read_bytes().decode("utf-8").split("\n") if line.strip()]
+    count = {k: sum(1 for r in rows if isinstance(r, dict) and r.get("row_verdict") == k)
+             for k in ("stranded", "clear", "unknown")}
+    return (f"Stranded-owed check {date}: {len(rows)} chains re-read from coord, {count['stranded']} stranded, "
+            f"{count['clear']} clear, {count['unknown']} unknown.\n")
+
+
 def page_body(table_md: Path) -> str:
-    """`table.md`, then the directory's `NOTES.md` after one blank line when it exists; bytes kept as committed."""
+    """`table.md`, then the directory's `NOTES.md`, then its `recall.md`, then the week's owed verdict counts
+    (owed_summary), each after one blank line and only when it exists; bytes kept as committed."""
     body = table_md.read_bytes().decode("utf-8")
-    notes = table_md.parent / "NOTES.md"
-    if notes.is_file():
-        body = body.rstrip("\n") + "\n\n" + notes.read_bytes().decode("utf-8")
+    for extra in (table_md.parent / "NOTES.md", table_md.parent / "recall.md"):
+        if extra.is_file():
+            body = body.rstrip("\n") + "\n\n" + extra.read_bytes().decode("utf-8")
+    summary = owed_summary(table_md)
+    if summary is not None:
+        body = body.rstrip("\n") + "\n\n" + summary
     return body
 
 

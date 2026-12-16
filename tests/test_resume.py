@@ -106,7 +106,9 @@ def test_a_run_killed_mid_compute_resumes_to_the_uninterrupted_plan(world):
     assert check != original_new and b"2027-01-09T23:59:59" in check
     assert (b / "STATUS.new.md").read_bytes() == original_new
     table_line = report_of(b)["publish"]["table_line"]
-    assert (b / "publish" / "STATUS.md").read_bytes() == original_new + table_line.encode() + b"\n"
+    owed_line = report_of(b)["publish"]["owed_line"]
+    assert (b / "publish" / "STATUS.md").read_bytes() == (original_new + table_line.encode() + b"\n"
+                                                          + owed_line.encode() + b"\n")
     assert not (b / "run.pid").exists(), "the resumed run removes its pidfile when it finishes"
     assert last_line(pb).startswith(f"RUN: ok {DATE} snapshot manifest=")
     assert last_line(pb).endswith("resumed (take skipped; compute ran)")
@@ -201,9 +203,28 @@ def test_a_present_pins_json_makes_no_pin_check_and_no_coord_call(world):
     r = resume(world)
     assert r.returncode == 0, r.stdout + r.stderr
     assert not (world["log"] / "argv-pins.json").exists(), "the pin check ran"
-    assert not (world["log"] / "ctc_called").exists(), "the owner was resolved"
+    # the killed run never reached the labels: the owner is resolved once, for the stranded-owed check alone, and
+    # nothing is posted
+    assert len((world["log"] / "ctc_called").read_text().splitlines()) == 1
     assert world["stub"].calls == []
-    assert report_of(world["scratch"])["resume"]["artifacts"]["pins.json"] == "reused"
+    rep = report_of(world["scratch"])
+    assert rep["resume"]["artifacts"]["pins.json"] == "reused"
+    assert rep["labels"]["owed"] == "ok" and rep["labels"]["owed_source"] == "ran"
+    assert json.loads((world["log"] / "owed-env.json").read_text())["jwt_is_run_bearer"] is True
+
+
+def test_a_resume_reuses_a_whole_owed_file_and_reads_no_coord(world):
+    assert run(world).returncode == 0
+    first = (world["scratch"] / "owed" / f"{DATE}.jsonl").read_bytes()
+    reset_markers(world)
+    (world["log"] / "owed-runs").unlink()
+    r = resume(world)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rep = report_of(world["scratch"])
+    assert rep["labels"]["owed_source"] == "reused" and rep["labels"]["owed"] == "ok"
+    assert not (world["log"] / "owed-runs").exists() and not (world["log"] / "ctc_called").exists()
+    assert (world["scratch"] / "owed" / f"{DATE}.jsonl").read_bytes() == first
+    assert rep["publish"]["owed_line"] is not None
 
 
 def test_a_pins_json_that_does_not_parse_is_rerun(world):
@@ -246,8 +267,11 @@ def test_a_snapshot_published_without_its_table_gets_a_table_only_plan(world):
     files = {f["path"]: f for f in rep["publish"]["files"]}
     blob = git("rev-parse", f"{head}:ledgers/horizon/STATUS.md", cwd=world["origin"])
     assert files["ledgers/horizon/STATUS.md"]["based_on"] == blob
+    # the owed file went out with the snapshot, so neither it nor its STATUS line is published again
     assert sorted(files) == ["ledgers/horizon/STATUS.md"] + [
-        f"ledgers/horizon/tables/{DATE}/{n}" for n in ("pins.json", "table.json", "table.md")]
+        f"ledgers/horizon/tables/{DATE}/{n}" for n in ("pins.json", "recall.json", "recall.md", "table.json",
+                                                         "table.md")]
+    assert rep["labels"]["owed_already_published"] is True and rep["publish"]["owed_line"] is None
     assert all(files[p]["based_on"] == "new" for p in files if "/tables/" in p)
     published = git("show", f"{head}:ledgers/horizon/STATUS.md", cwd=world["origin"])
     status = (world["scratch"] / "publish" / "STATUS.md").read_text()

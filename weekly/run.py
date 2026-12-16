@@ -68,16 +68,45 @@ are used where they are, never vendored). The run:
     `python -m horizon.compute <scratch>/ledger/snapshots <date> --script-commit
     P --pins pins.json` over a ledger-shaped directory holding every snapshot
     published at R plus the new one.
+ 4b. once the table is computed, the labels (plan Phase 7), as children like
+    the rest: `python -m labels.owed <snapshot> --out <scratch>/owed/<date>.jsonl
+    --as-of <run start> --coord <coord> --script-commit P` under the owner's
+    bearer (the stranded-owed check: coord_pr_status and coord_gate_inspect
+    reads only; its provenance in <date>.jsonl.meta.json), then
+    `ledgers/horizon/recall/operator-caught.json` read at R through
+    pinned-read.sh, then `python -m labels.recall <snapshot> --out
+    <scratch>/tables/<date> --script-commit P --operator-caught <it> --owed
+    <the owed file>` (offline: recall.json and recall.md). An operator-caught
+    file MISSING_AT_REF (or unreadable) runs recall with
+    --operator-caught-unavailable <why> instead. Neither step is fatal: a
+    failure is recorded in run.json `labels` and named in the RUN line's
+    `labels owed=... recall=...` suffix, and that step's files are left out of
+    the publish plan while the snapshot and table stay publishable. A --resume
+    reuses a whole owed file (its .meta.json names its sha256) rather than
+    reading coord again; a resume that reused pins.json resolves the owner
+    first, posting nothing.
  5. prints, without running them, the plumbing-push.sh command that publishes
     STATUS.md (based on the blob read at R, with the `table:` line appended as
-    `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`), the
-    snapshot's files and tables/<date>/{table.md,table.json,pins.json}, all
-    `new`; the horizon.publish command for the month's page when no `table:`
+    `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`, and
+    after it, when the owed check ran, `owed: <date> sha256=<owed file sha256>
+    manifest=<snapshot manifest sha256> script=<P> rows=<n> stranded=<k>
+    clear=<c> unknown=<u>`), the snapshot's files,
+    tables/<date>/{table.md,table.json,pins.json} (and recall.json and
+    recall.md when recall ran) and ledgers/horizon/owed/<date>.jsonl with its
+    .meta.json, all `new`; the horizon.publish command for the month's page when no `table:`
     line at R is dated in this month; and the next week's gate pair (plan
     Phase 4 step 7). Then the Phase 4 session pushes (trusting only the
     PUSHED line), runs `weekly/snapshot.py verify --root D --date <date>
     --evals-root E` after a fresh fetch, publishes the page, registers the two
     gates and reads them back with `will_dispatch: true`.
+
+DECISION (plan Phase 7): the owed file is bound to its week by the STATUS.md
+`owed:` line, which names the snapshot manifest's sha256 beside the file's own.
+It is deliberately NOT added to the snapshot manifest: the owed reads are made
+after the take, from a later coord, and putting them in the manifest would bump
+horizon-snapshot/10 and the recount rules of `status` and `verify`. A table-only
+resume whose owed file is already at origin/main publishes neither it nor its
+line again.
 
 The week number n is the count of `snapshot:` lines in STATUS.md at R (the
 Phase 1 baseline is one, so the first weekly run is week 1 and registers the
@@ -228,6 +257,9 @@ Per call (who makes it) -- handler -- write on read:
     User, with no JIT provisioning and no last_login.
   * POST /mcp coord_post_finding (this run, only on an unproven owner or a pin check no door answered) -- a
     write by design: one coord.findings row.
+  * POST /mcp coord_pr_status and coord_gate_inspect, GET /health (labels.owed, added with plan Phase 7 and not
+    part of the delegated audit): coord_pr_status as under take above; coord_gate_inspect is a read of one gate
+    row. Re-read both handlers before relying on either being write-free.
 
 This audit was delegated to a fresh-context reader, given the call list and not this file. Its three conditional
 writes were then checked against the lines cited.
@@ -281,6 +313,8 @@ DEFAULT_API = "https://api.qontinui.io"
 STATUS_REL = "ledgers/horizon/STATUS.md"
 SNAP_REL = "ledgers/horizon/snapshots"
 TABLE_REL = "ledgers/horizon/tables"
+OWED_REL = "ledgers/horizon/owed"
+OPERATOR_CAUGHT_REL = "ledgers/horizon/recall/operator-caught.json"
 FINDING_TOPIC = "factory-horizon"
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -427,6 +461,7 @@ class Run:
         self.started = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         self.date = args.date or self.started.date().isoformat()
         self.ctc_tmp: Path | None = None
+        self.owed_path: Path | None = None
         self._token: str | None = None
         self.tenant: str | None = None
         self.report: dict = {
@@ -435,7 +470,7 @@ class Run:
             "evals_root": str(self.evals), "dev_notes": str(self.dev_notes), "ccfg": str(self.ccfg),
             "coord": None, "plan_library_api": None, "procedure_commit": None, "dev_notes_ref": None,
             "owner": None, "steps": [], "findings": [], "publish": None, "gates": None, "monthly_page": None,
-            "outcome": None}
+            "labels": None, "outcome": None}
 
     # --- plumbing ---------------------------------------------------------------------------------------------
 
@@ -502,15 +537,19 @@ class Run:
         self.report["procedure_commit"] = head
         self.log(f"run: evaluator {self.evals} clean at {head}")
 
-    def resolve_owner(self) -> None:
+    def owner_fields(self, post: bool) -> tuple[list[str], dict]:
+        """Run ctc_owner_tenant in a fresh private CTC_TMP; (the NUL fields, the owner record). On `proven` with a
+        usable bearer for that tenant the run's token and tenant are set."""
+        if self.ctc_tmp is not None:
+            shutil.rmtree(self.ctc_tmp, ignore_errors=True)
         self.ctc_tmp = Path(tempfile.mkdtemp(prefix="horizon-run-ctc-"))
         os.chmod(self.ctc_tmp, 0o700)
         env = dict(os.environ, CTC_TMP=str(self.ctc_tmp), CTC_COORD_URL=self.report["coord"],
                    COORD_HTTP_URL=self.report["coord"])
         try:
-            p = subprocess.run(["bash", "-c", OWNER_SH, "horizon-run", str(self.ctc_lib), OWNER_REPO, "post",
-                                self.args.finding_tenant or ""], env=env, capture_output=True, timeout=600,
-                               check=False)
+            p = subprocess.run(["bash", "-c", OWNER_SH, "horizon-run", str(self.ctc_lib), OWNER_REPO,
+                                "post" if post else "nopost", self.args.finding_tenant or ""], env=env,
+                               capture_output=True, timeout=600, check=False)
             fields = p.stdout.decode("utf-8", "replace").split("\0")
         except (subprocess.TimeoutExpired, OSError) as exc:
             fields = ["unknown", "", f"ctc_owner_tenant did not finish ({type(exc).__name__})", ""]
@@ -529,7 +568,12 @@ class Run:
                 owner.update(state="unknown", note=note + "; the staged bearer claims another tenant")
             else:
                 self._token, self.tenant = token, tenant
-                return
+        return fields, owner
+
+    def resolve_owner(self) -> None:
+        fields, owner = self.owner_fields(post=True)
+        if self._token is not None:
+            return
         post = {"state": fields[4].strip() or "unknown", "tenant": fields[5].strip() or None,
                 "note": " ".join(fields[6].split()), "bearer_source": fields[7].strip() or None}
         state = owner["state"]
@@ -772,6 +816,114 @@ class Run:
         partial.rename(out)
         return out
 
+    # --- the labels (plan Phase 7) -------------------------------------------------------------------------------
+
+    def labels(self, table_dir: Path) -> None:
+        """run_labels, with any fault it raises recorded as the labels' error: the labels never end the run."""
+        try:
+            self.run_labels(table_dir)
+        except Exception as exc:  # noqa: BLE001 - the snapshot and table stay publishable whatever the labels do
+            rep = self.report.setdefault("labels", None) or {}
+            self.report["labels"] = rep
+            why = f"error: internal fault {type(exc).__name__}: {self.scrub(str(exc))[:200]}"
+            for key in ("owed", "recall"):
+                if rep.get(key) != "ok":
+                    rep[key] = why
+            if rep.get("recall") != "ok":
+                for name in ("recall.json", "recall.md"):
+                    (table_dir / name).unlink(missing_ok=True)
+            self.log(f"run: labels faulted (not fatal): {why}")
+
+    def run_labels(self, table_dir: Path) -> None:
+        """The stranded-owed check (labels.owed, live coord reads under the owner's bearer) into
+        <scratch>/owed/<date>.jsonl, then the recall table (labels.recall, offline) into the table dir. Neither is
+        fatal: a failure is recorded in report["labels"] and the RUN line, and its files are not published."""
+        rep: dict = {"owed": None, "recall": None}
+        self.report["labels"] = rep
+        owed = self.scratch / "owed" / f"{self.date}.jsonl"
+        meta = Path(str(owed) + ".meta.json")
+        owed.parent.mkdir(exist_ok=True)
+        self.owed_path = None
+        reusable = resume.read_json(meta) if self.args.resume and owed.is_file() and meta.is_file() else None
+        if isinstance(reusable, dict) and reusable.get("sha256") == sha256_file(owed):
+            rep["owed_source"] = "reused"
+            self.log(f"run: resume: {owed} reused (its .meta.json names its sha256)")
+        else:
+            owed.unlink(missing_ok=True)
+            meta.unlink(missing_ok=True)
+            rep["owed_source"] = "ran"
+            if self._token is None:  # a resume that reused pins.json resolved no owner: resolve it, posting nothing
+                self.owner_fields(post=False)
+            if self._token is None:
+                rep["owed"] = (f"error: the owner of {OWNER_REPO} is {self.report['owner']['state']}, so no bearer "
+                               "may read coord for the stranded-owed check")
+            else:
+                p = self.run("labels-owed", [self.py, "-s", "-E", "-m", "labels.owed", str(self.snap_dir), "--out",
+                                             str(owed), "--as-of", self.report["started_at"], "--coord",
+                                             self.report["coord"], "--script-commit", self.commit],
+                             cwd=self.evals, credential=True, capture=True)
+                if p.returncode != 0 or not meta.is_file():
+                    rep["owed"] = f"error: labels.owed exited {p.returncode}"
+                    self.log("run: labels.owed failed (not fatal)\n" + self.tail(p))
+                    owed.unlink(missing_ok=True)
+                    meta.unlink(missing_ok=True)
+        if rep["owed"] is None:
+            info = resume.read_json(meta)
+            if not isinstance(info, dict) or info.get("sha256") != sha256_file(owed):
+                rep["owed"] = "error: the owed file's .meta.json does not name its sha256"
+            else:
+                verdicts = info.get("row_verdicts") or {}
+                rep["owed"] = "ok"
+                rep["owed_detail"] = {"path": str(owed), "sha256": info["sha256"], "rows": info.get("rows"),
+                                      "stranded": verdicts.get("stranded"), "clear": verdicts.get("clear"),
+                                      "unknown": verdicts.get("unknown"), "reads": info.get("reads")}
+                self.owed_path = owed
+        # The frozen operator-caught list, read at R.
+        oc = self.scratch / "operator-caught.json"
+        oc.unlink(missing_ok=True)
+        c = self.run("read-operator-caught", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat",
+                                              self.ref, OPERATOR_CAUGHT_REL, "--save", str(oc)])
+        if c.returncode == 0 and oc.is_file():
+            oc_args = ["--operator-caught", str(oc)]
+            rep["operator_caught"] = {"state": "FOUND", "ref": self.ref, "sha256": sha256_file(oc)}
+        else:
+            why = (f"MISSING_AT_REF: {OPERATOR_CAUGHT_REL} is not at qontinui-dev-notes {self.ref}"
+                   if c.returncode == 1 else
+                   f"UNKNOWN: pinned-read.sh could not read {OPERATOR_CAUGHT_REL} at {self.ref} (exit {c.returncode})")
+            oc_args = ["--operator-caught-unavailable", why]
+            rep["operator_caught"] = {"state": why.split(":")[0], "why": why}
+        for name in ("recall.json", "recall.md"):
+            (table_dir / name).unlink(missing_ok=True)
+        p = self.run("labels-recall", [self.py, "-s", "-E", "-m", "labels.recall", str(self.snap_dir), "--out",
+                                       str(table_dir), "--script-commit", self.commit, *oc_args,
+                                       *(["--owed", str(self.owed_path)] if self.owed_path else [])],
+                     cwd=self.evals, capture=True)
+        if p.returncode == 0 and all((table_dir / n).is_file() for n in ("recall.json", "recall.md")):
+            rep["recall"] = "ok"
+        else:
+            rep["recall"] = f"error: labels.recall exited {p.returncode}"
+            self.log("run: labels.recall failed (not fatal)\n" + self.tail(p))
+            for name in ("recall.json", "recall.md"):
+                (table_dir / name).unlink(missing_ok=True)
+        self.log(f"run: labels owed={rep['owed']} recall={rep['recall']}")
+
+    def labels_suffix(self) -> str:
+        rep = self.report.get("labels")
+        if not rep:
+            return ""
+        failed = any(str(rep.get(k)).startswith("error") for k in ("owed", "recall"))
+        return (f"; labels owed={'ok' if rep['owed'] == 'ok' else 'error'} "
+                f"recall={'ok' if rep['recall'] == 'ok' else 'error'}"
+                + (" (not fatal; run.json labels says why)" if failed else ""))
+
+    def owed_line(self) -> str | None:
+        detail = (self.report.get("labels") or {}).get("owed_detail")
+        if not detail:
+            return None
+        return (f"owed: {self.date} sha256={detail['sha256']} manifest={self.manifest_sha} script={self.commit} "
+                f"rows={detail['rows']} stranded={detail['stranded']} clear={detail['clear']} "
+                f"unknown={detail['unknown']}")
+
     # --- the plan -----------------------------------------------------------------------------------------------
 
     def publish_plan(self, table_dir: Path | None, pins: dict | None, *, snapshot: bool = True) -> None:
@@ -787,6 +939,13 @@ class Run:
             table_line = (f"table: {self.date} script={self.commit} manifest={self.manifest_sha} "
                           f'pins="{pins.get("state")}" drift={"UNKNOWN" if drift is None else drift}')
             text = (text if text.endswith("\n") else text + "\n") + table_line + "\n"
+        owed_line = self.owed_line() if table_dir is not None else None
+        owed_rel = f"{OWED_REL}/{self.date}.jsonl"
+        if owed_line and not snapshot and self.blob_at(self.report["resume"]["fresh_ref"], owed_rel) is not None:
+            owed_line = None  # published beside the snapshot already: neither the file nor its line again
+            self.report["labels"]["owed_already_published"] = True
+        if owed_line:
+            text = (text if text.endswith("\n") else text + "\n") + owed_line + "\n"
         status_out.write_text(text, encoding="utf-8", newline="\n")
         puts = [(STATUS_REL, status_out, self.status_blob)]
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -797,6 +956,12 @@ class Run:
         if table_dir is not None:
             for name in ("table.md", "table.json", "pins.json"):
                 puts.append((f"{TABLE_REL}/{self.date}/{name}", table_dir / name, "new"))
+            if (self.report.get("labels") or {}).get("recall") == "ok":
+                for name in ("recall.json", "recall.md"):
+                    puts.append((f"{TABLE_REL}/{self.date}/{name}", table_dir / name, "new"))
+        if owed_line and self.owed_path is not None:
+            puts.append((owed_rel, self.owed_path, "new"))
+            puts.append((owed_rel + ".meta.json", Path(str(self.owed_path) + ".meta.json"), "new"))
         msg = self.scratch / "commit-msg.txt"
         msg.write_text((f"chore: horizon weekly snapshot {self.date}"
                         f"{' and table' if table_dir is not None else ''}" if snapshot
@@ -809,7 +974,7 @@ class Run:
         for rel, src, base in puts:
             argv += ["--put", f"{rel}={src}", "--based-on", f"{rel}={base}"]
         files = [{"path": rel, "source": str(src), "based_on": base, "sha256": sha256_file(src)} for rel, src, base in puts]
-        self.report["publish"] = {"command": argv, "files": files, "table_line": table_line,
+        self.report["publish"] = {"command": argv, "files": files, "table_line": table_line, "owed_line": owed_line,
                                   "table_withheld": table_dir is None}
         self.log("\nPUBLISH (not done; run it through gitr, trust only its PUSHED line):")
         head = argv[:argv.index("--put")] if "--put" in argv else argv
@@ -818,10 +983,13 @@ class Run:
         self.log("  " + " \\\n    ".join(rows))
         if table_line:
             self.log(f"  STATUS.md gains: {table_line}")
+        if owed_line:
+            self.log(f"  STATUS.md gains: {owed_line}")
         month = self.date[:7]
         if table_dir is not None and not any(d.startswith(month) for d in self.table_dates):
-            # The page body is table.md plus its directory's NOTES.md, if any (publish.py page_body): publish from
-            # the pushed copy when a NOTES.md is added beside it before the push.
+            # The page body is table.md plus its directory's NOTES.md and recall.md, if any, and the week's owed
+            # verdict counts (publish.py page_body): publish from the pushed copy when a NOTES.md is added beside it
+            # before the push.
             cmd = [self.py, "-m", "horizon.publish", str(table_dir / "table.md"), "--month", month, "--door", "api",
                    "--bearer-file", "<a header file staged by ctc_owner_tenant qontinui/qontinui-dev-notes>"]
             self.report["monthly_page"] = {"first_run_of_month": True, "command": cmd, "cwd": str(self.evals)}
@@ -893,8 +1061,10 @@ class Run:
         self.status_for_pins = self.status_new
         pins = self.pin_check()
         table_dir = self.compute(pins["path"]) if pins["ok"] else None
+        if table_dir is not None:
+            self.labels(table_dir)
         self.publish_plan(table_dir, pins.get("result") if table_dir is not None else None)
-        return self.conclude(pins, table_dir)
+        return self.conclude(pins, table_dir, self.labels_suffix())
 
     def conclude(self, pins: dict, table_dir: Path | None, suffix: str = "") -> tuple[int, str]:
         """The final line once the plan is printed: a pin check no door answered, a withheld table, or ok."""
@@ -992,9 +1162,12 @@ class Run:
         self.log(f"run: resume: snapshot {self.manifest_sha} re-checked by status; STATUS.new.md "
                  f"{artifacts['STATUS.new.md']}")
         pins, table_dir, compute_word = self.resume_table(st, artifacts)
+        if table_dir is not None:
+            self.labels(table_dir)
         self.publish_plan(table_dir, pins.get("result") if table_dir is not None else None)
         artifacts["publish"] = "rebuilt"
-        return self.conclude(pins, table_dir, f"; resumed (take skipped; compute {compute_word})")
+        return self.conclude(pins, table_dir,
+                             self.labels_suffix() + f"; resumed (take skipped; compute {compute_word})")
 
     def blob_at(self, ref: str, rel: str) -> str | None:
         p = subprocess.run(["git", "-C", str(self.dev_notes), "rev-parse", "--verify", "-q", f"{ref}:{rel}"],
@@ -1094,12 +1267,14 @@ class Run:
             return EXIT_TABLE, (f"RUN: PARTIAL table -- {why}; snapshot {self.manifest_sha} already published, "
                                 "table withheld")
         self.status_blob = blob
+        self.labels(table_dir)
         self.publish_plan(table_dir, pins["result"], snapshot=False)
         artifacts["publish"] = "rebuilt"
         return EXIT_OK, (f"RUN: ok {self.date} table-only publish plan and gates printed -- snapshot "
                          f"manifest={self.manifest_sha} is at origin/main {fresh_ref}, its table is not; pins=\""
                          f"{pins['result'].get('state')}\" drift={pins['result'].get('drift')}; run.json at "
-                         f"{self.scratch / 'run.json'}; resumed (take skipped; compute {compute_word})")
+                         f"{self.scratch / 'run.json'}{self.labels_suffix()}; resumed (take skipped; compute "
+                         f"{compute_word})")
 
     def salvage(self) -> str:
         """After an internal fault: the snapshot part of the publish plan, when that is sound, as a suffix for the

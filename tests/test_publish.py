@@ -144,6 +144,23 @@ def test_without_notes_the_body_is_table_md_alone(table):
     assert publish.page_body(table) == "# table\n\nrow\n"
 
 
+def test_recall_md_and_the_owed_counts_follow_the_notes(tmp_path):
+    tables = tmp_path / "ledgers" / "horizon" / "tables" / "2026-12-16"
+    tables.mkdir(parents=True)
+    (tables / "table.md").write_text("# table\n")
+    (tables / "NOTES.md").write_text("notes\n")
+    (tables / "recall.md").write_text("## recall\n")
+    owed = tmp_path / "ledgers" / "horizon" / "owed"
+    owed.mkdir()
+    (owed / "2026-12-16.jsonl").write_text("".join(json.dumps({"row_verdict": v}) + "\n"
+                                                   for v in ("stranded", "clear", "clear", "unknown")))
+    assert publish.page_body(tables / "table.md") == (
+        "# table\n\nnotes\n\n## recall\n\nStranded-owed check 2026-12-16: 4 chains re-read from coord, "
+        "1 stranded, 2 clear, 1 unknown.\n")
+    (owed / "2026-12-16.jsonl").unlink()
+    assert publish.page_body(tables / "table.md") == "# table\n\nnotes\n\n## recall\n"
+
+
 def test_publish_payload_keeps_its_identity():
     p = publish.payload("body\n", "2026-12")
     assert p["source_repo"] == "qontinui-dev-notes/ledgers/horizon"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import gzip
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -492,6 +493,8 @@ def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
     snap = write_snapshot(tmp_path, units, [("u1", [citation(CCFG, 1, card("2026-12-10T00:00:00Z", tip))])])
     monkeypatch.setattr(census, "gh_json", fake_gh({1: {"title": "t", "messages": ["m"]}}))
     monkeypatch.setattr(census, "sandbox_prefix", lambda: [])
+    # The header records the label, never the prefix itself (which holds local paths).
+    monkeypatch.setattr(census, "sandbox_label", lambda prefix: f"label-of-{len(prefix)}")
     real_git = census.git
 
     def fake_git(clone, *args, check=True):  # the script's own commit, clean
@@ -511,7 +514,9 @@ def test_collect_resumes_from_its_row_cache(repo, tmp_path, monkeypatch):
     assert census.main(argv + ["--out", str(tmp_path / "b.jsonl")]) == 0
     assert len(calls) == 1
     assert (tmp_path / "a.jsonl").read_bytes() == (tmp_path / "b.jsonl").read_bytes()
-    rows = [json.loads(line) for line in (tmp_path / "a.jsonl").read_text().splitlines()[1:]]
+    lines = (tmp_path / "a.jsonl").read_text().splitlines()
+    assert json.loads(lines[0])["sandbox"] == "label-of-0"
+    rows = [json.loads(line) for line in lines[1:]]
     assert [r["status"] for r in rows] == ["eligible"]
     # Another script commit is another cache: the row is examined again.
     commit_sha = ["d" * 40]
@@ -794,7 +799,7 @@ def test_a_run_tree_names_no_census_clone_and_is_removed(repo, tmp_path):
 
 
 @pytest.mark.parametrize("script, code", [("exit 3", 3), ("kill -TERM $$; sleep 5", 143), ("true", 0),
-                                          ("yes | head -1 >/dev/null", 0),
+                                          ("kill -PIPE $$; sleep 5", 141),
                                           ("grep -q 0000000000000000 <(grep SigIgn /proc/self/status)", 0)])
 def test_sandbox_init_runs_the_test_as_an_ordinary_child(script, code):
     out = subprocess.run([sys.executable, "-I", str(census.SANDBOX_INIT), "bash", "-c", script],
@@ -837,14 +842,44 @@ def test_the_sandbox_label_names_no_local_path():
     assert census.sandbox_label([]) == "none"
 
 
-@pytest.mark.skipif(subprocess.run(["sh", "-c", "command -v unshare"], capture_output=True).returncode != 0
-                    or subprocess.run([*census.SANDBOX, "true"], capture_output=True).returncode != 0,
-                    reason="unshare refused here")
+def test_a_refused_sandbox_is_said_on_stderr_and_recorded_as_none(monkeypatch, capsys):
+    monkeypatch.setattr(census, "SANDBOX", ("false",))
+    assert census.sandbox_prefix() == []
+    assert "WARNING no sandbox" in capsys.readouterr().err
+    assert census.sandbox_label([]) == "none"
+
+
 def test_in_the_real_sandbox_the_test_is_not_pid_1_and_its_orphans_are_reaped():
-    script = 'echo pid=$$; (sleep 0.2 &); sleep 1; ps -eo stat= | grep -c "^Z" || true; yes | head -1 >/dev/null; kill -TERM $$; sleep 5'
-    out = subprocess.run([*census.SANDBOX, sys.executable, "-I", str(census.SANDBOX_INIT), "bash", "-c", script],
+    """Runs the real sandbox: CI enables unprivileged user namespaces for it."""
+    script = ('echo pid=$$; (sleep 0.2 &); sleep 1; ps -eo stat= | grep -c "^Z" || true; '
+              'echo "lc=${LC_CTYPE-unset}"; kill -TERM $$; sleep 5')
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LC_")} | {"LANG": "C"}
+    prefix = census.sandbox_prefix()
+    assert prefix, "unshare refused: the sandbox cannot be tested here"
+    out = subprocess.run([*prefix, "bash", "-c", script], env=census.init_env(env),
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 143, out
-    lines = out.stdout.split()
-    assert lines[0] == "pid=2" and lines[1] == "0"
+    assert out.stdout.split() == ["pid=2", "0", "lc=unset"], out
+
+
+@needs_git
+def test_a_worker_clone_is_private_even_when_the_operators_clone_borrows(repo, tmp_path):
+    commit(repo, "root", {"a.txt": "a"})
+    commit(repo, "two", {"a.txt": "b"})
+    publish_main(repo)
+    borrower = tmp_path / "borrower"
+    subprocess.run(["git", "clone", "-q", "--shared", str(repo), str(borrower)], check=True)
+    subprocess.run(["git", "-C", str(borrower), "fetch", "-q", str(repo),
+                    "+refs/remotes/origin/main:refs/remotes/origin/main"], check=True)
+    main = census.git(borrower, "rev-parse", "refs/remotes/origin/main").strip()
+    dest = census.make_worker_clone(borrower, tmp_path / "work" / "clones" / "w-0", main, tmp_path / "work")
+    assert not (dest / ".git" / "objects" / "info" / "alternates").exists()
+
+    def inodes(root):
+        return {(p.stat().st_dev, p.stat().st_ino) for p in (root / ".git" / "objects").rglob("*") if p.is_file()}
+    assert not inodes(dest) & (inodes(repo) | inodes(borrower))
+    assert census.git(dest, "rev-parse", "refs/remotes/origin/main").strip() == main
+    # Nothing it holds depends on another store: the source's objects can go.
+    shutil.rmtree(repo / ".git" / "objects")
+    assert census.git_ok(dest, "fsck", "--no-progress")
 

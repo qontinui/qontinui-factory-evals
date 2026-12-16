@@ -453,6 +453,14 @@ SANDBOX = ["unshare", "-n", "-p", "-m", "--fork", "--kill-child", "--mount-proc"
 SANDBOX_INIT = Path(__file__).with_name("sandbox_init.py")
 
 
+def init_env(env: dict) -> dict:
+    """The environment for sandbox_init.py: the test's own, plus the list of
+    locale variables it does not set, which Python's locale coercion would
+    otherwise export into it (sandbox_init.py removes them before exec)."""
+    absent = [k for k in ("LC_CTYPE", "LC_ALL") if k not in env]
+    return {**env, "SANDBOX_INIT_UNSET": ",".join(absent)}
+
+
 def sandbox_label(prefix: list[str]) -> str:
     """The sandbox as the header records it: no local path (the label is part
     of the row-cache key and the published report), the init by content."""
@@ -496,8 +504,9 @@ def run_entries(checkout: Path, entries: list[dict], env: dict, sandbox: list[st
         cmd = e["command"]
         # Its own process group, so a timeout ends every process the test started,
         # not only the direct child, before the clone is checked out again.
-        proc = subprocess.Popen(sandbox + cmd, cwd=checkout, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+        proc = subprocess.Popen(sandbox + cmd, cwd=checkout, env=init_env(env) if sandbox else env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", start_new_session=True)
         try:
             output, _ = proc.communicate(timeout=timeout)
             code = proc.returncode
@@ -708,6 +717,28 @@ def make_venv(venv: Path, schemas: Path) -> tuple[str | None, str]:
     return str(py), "pip-freeze sha256 " + hashlib.sha256(freeze.encode()).hexdigest()
 
 
+def make_worker_clone(source: Path, dest: Path, main: str, work: Path) -> Path:
+    """A private copy of the operator's clone: no shared inode, no alternates
+    (borrowed objects are repacked in), so neither a test nor a gc in the
+    operator's clone during a run changes what the census reads."""
+    force_rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--template=",
+                    str(source), str(dest)], check=True, env=git_env())
+    alternates = dest / ".git" / "objects" / "info" / "alternates"
+    if alternates.exists():
+        git(dest, "repack", "-a", "-d", "-q")
+        alternates.unlink()
+    git(dest, "fetch", "--quiet", str(source), "+refs/remotes/origin/main:refs/remotes/origin/main")
+    got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
+    if got != main:
+        raise RuntimeError(f"{dest}: origin/main {got} != {main}")
+    # Nothing a test runs can push into the operator's clone: the remote
+    # URL points nowhere, while its main ref stays for the range reads.
+    git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
+    return dest
+
+
 def collect(args) -> int:
     snapshot = Path(args.snapshot)
     clones = dict(c.split("=", 1) for c in args.clone)
@@ -727,27 +758,10 @@ def collect(args) -> int:
     sources = {repo: Path(clones[repo]).resolve() for repo in REPOS}
     mains = {repo: git(sources[repo], "rev-parse", "refs/remotes/origin/main").strip() for repo in REPOS}
 
-    def make_worker_clone(repo: str, k: int) -> Path:
-        dest = work / "clones" / f"{repo.split('/')[-1]}-{k}"
-        force_rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # A private copy (--no-hardlinks): it shares no inode with the
-        # operator's clone and does not read its packs, so neither a test nor
-        # a gc in the operator's clone during a run changes what the census reads.
-        subprocess.run(["git", *GIT_SAFE, "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--template=",
-                        str(sources[repo]), str(dest)], check=True, env=git_env())
-        git(dest, "fetch", "--quiet", str(sources[repo]), "+refs/remotes/origin/main:refs/remotes/origin/main")
-        got = git(dest, "rev-parse", "refs/remotes/origin/main").strip()
-        if got != mains[repo]:
-            raise RuntimeError(f"{dest}: origin/main {got} != {mains[repo]}")
-        # Nothing a test runs can push into the operator's clone: the remote
-        # URL points nowhere, while its main ref stays for the range reads.
-        git(dest, "remote", "set-url", "origin", str(work / "no-remote"))
-        return dest
-
     for repo in REPOS:
         for k in range(args.jobs):
-            worker_clones[(repo, k)] = make_worker_clone(repo, k)
+            worker_clones[(repo, k)] = make_worker_clone(
+                sources[repo], work / "clones" / f"{repo.split('/')[-1]}-{k}", mains[repo], work)
     header = {
         "census": CENSUS_ID,
         "script_commit": git(ROOT, "rev-parse", "HEAD").strip(),

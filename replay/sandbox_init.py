@@ -4,8 +4,9 @@ Under `unshare -p --fork` the first process is PID 1 of a new PID namespace,
 and PID 1 behaves unlike any other process: a signal whose default action
 would end it is ignored when sent from inside the namespace, and it inherits
 every orphan, which a test runner does not reap. So the census runs this as
-PID 1 and the test as its child, which then sees ordinary semantics: it can
-signal itself, and its orphans are reaped here. When the test exits, this
+PID 1 and the test as its child: it is not PID 1, so it can signal itself,
+its orphans are reaped here, and it starts with default signal dispositions
+and without the locale variables Python's own start-up would have added. When the test exits, this
 exits with the test's status, and the kernel ends every process left in the
 namespace. Standard library only; run with -I so nothing in the test's tree
 is imported.
@@ -26,9 +27,13 @@ def main(argv: list[str]) -> int:
     if child == 0:
         # Python starts with SIGPIPE and SIGXFSZ ignored, and an ignored signal
         # survives exec: put back the defaults any shell-started process has,
-        # or `yes | head -1` never ends.
+        # or a writer to a closed pipe that ignores EPIPE never ends.
         for sig in (signal.SIGPIPE, signal.SIGXFSZ):
             signal.signal(sig, signal.SIG_DFL)
+        # Python's locale coercion (PEP 538) may have exported LC_CTYPE; the
+        # census lists the locale variables the test's environment lacked.
+        for name in filter(None, os.environ.pop("SANDBOX_INIT_UNSET", "").split(",")):
+            os.environ.pop(name, None)
         try:
             os.execvp(argv[0], argv)
         except OSError as exc:

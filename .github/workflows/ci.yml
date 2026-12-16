@@ -52,6 +52,12 @@ jobs:
           "$RUNNER_TEMP/poetry/bin/poetry" check --lock
           "$RUNNER_TEMP/poetry/bin/poetry" install --no-interaction
 
+      - name: Allow unprivileged user namespaces
+        # Ubuntu 24.04's AppArmor refuses unprivileged user namespaces, which
+        # the census's test sandbox (`unshare -n -p ...`) needs; the suite
+        # runs that sandbox for real, so it is allowed for this job.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run the tests
         # Fails unless each test file that guards a registered file (and the
         # labels' two suites, tests/test_recall.py and tests/test_owed.py) ran tests,
@@ -66,7 +72,7 @@ jobs:
         # weekly run itself uses the real reader (weekly/run.py --ccfg).
         # MIN_TESTS is every test the suite holds: none is skipped here.
         env:
-          MIN_TESTS: "396"
+          MIN_TESTS: "398"
           SNAPTEST_PINNED_READ: ${{ github.workspace }}/ci/pinned-read.sh
         run: |
           "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml

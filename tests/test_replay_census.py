@@ -890,11 +890,27 @@ def test_a_worker_clone_is_private_even_when_the_operators_clone_borrows(repo, t
     assert census.git_ok(dest, "fsck", "--no-progress")
 
 
-@pytest.mark.parametrize("extra, expected", [({}, "unset"), ({"LC_CTYPE": "C"}, "C")])
-def test_run_entries_gives_a_sandboxed_test_its_own_locale_and_no_stdin(tmp_path, extra, expected):
+@pytest.mark.parametrize("extra", [{}, {"LC_CTYPE": "C"}, {"LC_CTYPE": "POSIX"}, {"LC_CTYPE": ""},
+                                   {"LC_ALL": ""}, {"LC_ALL": "C"}, {"LC_ALL": "POSIX", "LC_CTYPE": "C"}])
+def test_run_entries_gives_a_sandboxed_test_its_own_locale_and_no_stdin(tmp_path, extra):
+    prefix = census.sandbox_prefix()
+    assert prefix, "unshare refused: the sandbox cannot be tested here"
     env = {k: v for k, v in os.environ.items() if not k.startswith("LC_")} | {"LANG": "C"} | extra
-    entry = {"path": "t.sh", "kind": "bash",
-             "command": ["bash", "-c", 'echo "lc=${LC_CTYPE-unset}"; read -r x; echo "read=$?"']}
-    out = census.run_entries(tmp_path, [entry], env, census.sandbox_prefix(), 30)
-    assert out[0]["exit"] == 0 and out[0]["tail"].split() == [f"lc={expected}", "read=1"], out
+    script = ('echo "ctype=${LC_CTYPE-unset}" "all=${LC_ALL-unset}"; '
+              'read -r x; echo "read=$?"')
+    entry = {"path": "t.sh", "kind": "bash", "command": ["bash", "-c", script]}
+    # fd 0 holds a line while the census runs, so a test that inherited it would read it.
+    r, w = os.pipe()
+    os.write(w, b"x\n")
+    os.close(w)
+    saved = os.dup(0)
+    os.dup2(r, 0)
+    try:
+        out = census.run_entries(tmp_path, [entry], env, prefix, 30)
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(r)
+    want = [f"ctype={extra.get('LC_CTYPE', 'unset')}", f"all={extra.get('LC_ALL', 'unset')}", "read=1"]
+    assert out[0]["exit"] == 0 and out[0]["tail"].split("\n")[0].split(" ") + out[0]["tail"].split()[-1:] == want, out
 

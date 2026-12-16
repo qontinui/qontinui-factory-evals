@@ -16,7 +16,7 @@ RECIPE (a Phase 4 session)
     cd E   # a clean qontinui-factory-evals checkout at the commit to run (origin's main, fetched)
     python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
         [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--api https://api.qontinui.io] \\
-        [--week <n>] \\
+        [--week <n>] [--owed-timeout <seconds>] \\
         [--work-unit-id <this plan's coord work unit>] [--finding-tenant <uuid>] [--until owner|pins | --resume]
 
 D is a qontinui-dev-notes checkout and C a qontinui-claude-config checkout
@@ -81,7 +81,12 @@ are used where they are, never vendored). The run:
     --operator-caught-unavailable <why> instead. Neither step is fatal: a
     failure is recorded in run.json `labels` and named in the RUN line's
     `labels owed=... recall=...` suffix, and that step's files are left out of
-    the publish plan while the snapshot and table stay publishable. A --resume
+    the publish plan (and an owed file that is not published is deleted from
+    the scratch dir, so the month's page never counts it) while the snapshot
+    and table stay publishable. labels.owed is killed after --owed-timeout
+    seconds (default 20 minutes): `error: labels.owed timed out`. labels.owed
+    refuses (exit 4) unless its device JWT names the owner tenant this run
+    exports as QONTINUI_TENANT_ID. A --resume
     reuses a whole owed file (its .meta.json names its sha256) rather than
     reading coord again; a resume that reused pins.json resolves the owner
     first, posting nothing.
@@ -323,6 +328,9 @@ DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SNAPSHOT_LINE = re.compile(r"^snapshot:\s+(\d{4}-\d{2}-\d{2})\s+manifest=([0-9a-f]{64})\b")
 TABLE_LINE = re.compile(r"^table:\s+(\d{4}-\d{2}-\d{2})\b")
 WEEK_SECS = 7 * 86400
+# labels.owed reads coord once per distinct reference (a few hundred reads a week): far longer than that is a hung
+# door, and the stranded-owed check is not worth holding the run's publish plan for. Default for --owed-timeout.
+OWED_TIMEOUT_SECS = 20 * 60
 CHECK_SECS = 9 * 86400
 
 EXIT_OK, EXIT_UNKNOWN, EXIT_REFUSED = 0, 1, 2
@@ -496,19 +504,29 @@ class Run:
         return env
 
     def run(self, name: str, argv: list[str], *, cwd: Path | None = None, credential: bool = False,
-            capture: bool = False, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-        """Run one child, its output kept (scrubbed of the bearer) at <scratch>/logs/<name>.log."""
+            capture: bool = False, extra_env: dict[str, str] | None = None,
+            timeout: float | None = None) -> subprocess.CompletedProcess:
+        """Run one child, its output kept (scrubbed of the bearer) at <scratch>/logs/<name>.log. A child still running
+        after `timeout` seconds is killed and reaped; it returns with returncode None and `timed_out` set."""
         logs = self.scratch / "logs"
         logs.mkdir(exist_ok=True)
         log = logs / f"{name}.log"
+        timed_out = False
         with tempfile.TemporaryFile() as out:
-            p = subprocess.run(argv, cwd=cwd or self.scratch, env=self.child_env(credential=credential, extra=extra_env),
-                               stdout=subprocess.PIPE if capture else out, stderr=out, check=False)
+            try:
+                p = subprocess.run(argv, cwd=cwd or self.scratch,
+                                   env=self.child_env(credential=credential, extra=extra_env),
+                                   stdout=subprocess.PIPE if capture else out, stderr=out, check=False,
+                                   timeout=timeout)
+            except subprocess.TimeoutExpired as exc:  # subprocess.run has killed and reaped the child
+                timed_out = True
+                p = subprocess.CompletedProcess(argv, None, exc.stdout or b"", None)  # type: ignore[arg-type]
             out.seek(0)
             text = self.scrub(out.read().decode("utf-8", "replace"))
         stdout = self.scrub(p.stdout.decode("utf-8", "replace")) if capture else ""
         log.write_text((stdout + "\n" if capture else "") + text, encoding="utf-8")
-        self.report["steps"].append({"step": name, "exit": p.returncode, "log": str(log)})
+        self.report["steps"].append({"step": name, "exit": "timeout" if timed_out else p.returncode, "log": str(log)})
+        p.timed_out = timed_out  # type: ignore[attr-defined]
         p.stdout = stdout  # type: ignore[assignment]
         p.stderr = text  # type: ignore[assignment]
         return p
@@ -829,6 +847,13 @@ class Run:
             for key in ("owed", "recall"):
                 if rep.get(key) != "ok":
                     rep[key] = why
+            if rep.get("owed") != "ok":
+                rep.pop("owed_detail", None)
+                try:
+                    self.drop_owed()
+                except OSError as drop:
+                    self.log(f"run: the scratch owed file could not be removed ({type(drop).__name__}); it is not "
+                             "in the publish plan, but horizon.publish would count it: delete it before a page")
             if rep.get("recall") != "ok":
                 for name in ("recall.json", "recall.md"):
                     (table_dir / name).unlink(missing_ok=True)
@@ -849,8 +874,7 @@ class Run:
             rep["owed_source"] = "reused"
             self.log(f"run: resume: {owed} reused (its .meta.json names its sha256)")
         else:
-            owed.unlink(missing_ok=True)
-            meta.unlink(missing_ok=True)
+            self.drop_owed()
             rep["owed_source"] = "ran"
             if self._token is None:  # a resume that reused pins.json resolved no owner: resolve it, posting nothing
                 self.owner_fields(post=False)
@@ -861,16 +885,20 @@ class Run:
                 p = self.run("labels-owed", [self.py, "-s", "-E", "-m", "labels.owed", str(self.snap_dir), "--out",
                                              str(owed), "--as-of", self.report["started_at"], "--coord",
                                              self.report["coord"], "--script-commit", self.commit],
-                             cwd=self.evals, credential=True, capture=True)
-                if p.returncode != 0 or not meta.is_file():
+                             cwd=self.evals, credential=True, capture=True, timeout=self.args.owed_timeout)
+                if getattr(p, "timed_out", False):
+                    rep["owed"] = "error: labels.owed timed out"
+                    self.log(f"run: labels.owed ran past {self.args.owed_timeout} s and was killed (not fatal)")
+                    self.drop_owed()
+                elif p.returncode != 0 or not meta.is_file():
                     rep["owed"] = f"error: labels.owed exited {p.returncode}"
                     self.log("run: labels.owed failed (not fatal)\n" + self.tail(p))
-                    owed.unlink(missing_ok=True)
-                    meta.unlink(missing_ok=True)
+                    self.drop_owed()
         if rep["owed"] is None:
             info = resume.read_json(meta)
             if not isinstance(info, dict) or info.get("sha256") != sha256_file(owed):
                 rep["owed"] = "error: the owed file's .meta.json does not name its sha256"
+                self.drop_owed()
             else:
                 verdicts = info.get("row_verdicts") or {}
                 rep["owed"] = "ok"
@@ -906,6 +934,17 @@ class Run:
             for name in ("recall.json", "recall.md"):
                 (table_dir / name).unlink(missing_ok=True)
         self.log(f"run: labels owed={rep['owed']} recall={rep['recall']}")
+
+    def drop_owed(self) -> None:
+        """Delete the scratch owed file and its meta, whatever they are: an owed file that is not published must not
+        sit where horizon.publish's owed_summary would count it on the month's page."""
+        self.owed_path = None
+        owed = self.scratch / "owed" / f"{self.date}.jsonl"
+        for path in (owed, Path(str(owed) + ".meta.json")):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
 
     def labels_suffix(self) -> str:
         rep = self.report.get("labels")
@@ -1337,6 +1376,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
                     "is not proven (default $QONTINUI_TENANT_ID, else the device's sole binding)")
     ap.add_argument("--until", choices=("owner", "pins"), default=None,
                     help="stop after the owner resolution, or after the pin check (no suite, no take)")
+    ap.add_argument("--owed-timeout", type=float, default=OWED_TIMEOUT_SECS,
+                    help=f"seconds labels.owed may run before it is killed (default {OWED_TIMEOUT_SECS}); a timeout "
+                    "is reported as the labels' error, never the run's")
     ap.add_argument("--resume", action="store_true",
                     help="resume an interrupted run on its own --scratch: reuse its snapshot, re-check every "
                     "artifact, re-emit the publish plan (no suite, no take)")

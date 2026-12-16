@@ -20,8 +20,10 @@ of scope is still read and marked `in_scope: false`.
 ITEMS RE-READ: the owed items whose state starts "owed" or "unproven". References are parsed from the item's JSON
 text: `owner/repo#N`; `repo#N` (owner qontinui); a bare `#N`, resolved against the row's evidence.prs only when
 exactly one repo is plausible there (else an unresolved reference, which makes the item UNKNOWN unless another
-reference settles it); full uuids, read as gate ids (the row's own session and intervention ids excepted); and 8-hex
-prefixes, resolved against the uuids anywhere in the row's evidence when exactly one matches (else no reference).
+reference settles it); full uuids in a gate context, read as gate ids: under a key naming a gate (gate_id,
+open_gate_ids, wait_gates, proof.gate ...) or preceded within 40 characters by the word "gate" (the row's own
+session and intervention ids excepted; any other uuid is no reference); and 8-hex prefixes, resolved against the
+gate-context uuids of the row's evidence when exactly one matches (else no reference).
 
 ITEM VERDICT, from every reference read:
   landed       a referenced PR coord reports landed (land_stamp terminal, current_head or terminal_uncorroborated,
@@ -42,10 +44,16 @@ ITEM VERDICT, from every reference read:
 Row verdict: `stranded` when any item is not_watched, else `unknown` when any is UNKNOWN, else `clear`.
 
 OUTPUT: one JSON object per chain, sorted by intervention_id, ASCII, sorted keys; the run's provenance (as_of, coord,
-coord's build from /health, the script commit, the snapshot manifest's sha256, counts, door failures) goes to the
+coord's build from /health, the tenant the reads acted in, the script commit, the snapshot manifest's sha256, counts, door failures) goes to the
 sibling `<out>.meta.json`, written last: a meta file means the row file is whole.
 
-EXIT: 0 written; 1 an input could not be read; 2 usage; 3 written, but no read was answered (every door failed).
+EXIT: 0 written; 1 an input could not be read; 2 usage; 3 written, but no read was answered (every door failed);
+4 refused before any read, nothing written: the device JWT does not name the tenant $QONTINUI_TENANT_ID names (or
+that variable is unset, or no token is usable).
+
+A coord answer that is an error about the reference (isError: a gate coord does not hold, a PR it cannot serve) is
+an ANSWER: the reference reads UNKNOWN, it is not counted as a door failure, and it counts as answered for exit 3.
+Each reference is read once; a row naming a reference whose read is in flight waits for that read.
 """
 
 from __future__ import annotations
@@ -81,6 +89,7 @@ PREFIX_RE = re.compile(r"(?<![0-9a-zA-Z-])[0-9a-f]{8}(?![0-9a-zA-Z-])")
 OWNER_REPO_PR_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9][\w.-]*)/([A-Za-z0-9][\w.-]*)#(\d+)\b")
 REPO_PR_RE = re.compile(r"(?<![\w./-])([A-Za-z][\w.-]*)#(\d+)\b")
 NOT_REPOS = frozenset({"pr", "prs", "pull", "issue", "issues", "item", "phase", "step"})  # `PR#12` is a bare #12
+GATE_WINDOW = 40  # characters before a uuid in which the word "gate" makes it a gate reference
 BARE_PR_RE = re.compile(r"(?<![\w/#.-])#(\d+)\b")
 
 
@@ -179,6 +188,22 @@ def _repos_in(value: object) -> list[tuple[str, int]]:
     return out
 
 
+def gate_uuids(value: object, in_gate_field: bool = False) -> set[str]:
+    """The uuids in a JSON value that stand in a gate context: any uuid under a key naming a gate (gate_id,
+    open_gate_ids, wait_gates, proof.gate, ...), and in any other string a uuid the word "gate" precedes within
+    GATE_WINDOW characters. Every other uuid (a session, a finding, a worktree) is no gate reference."""
+    if isinstance(value, dict):
+        return set().union(*(gate_uuids(v, in_gate_field or "gate" in str(k).lower()) for k, v in value.items()))
+    if isinstance(value, list):
+        return set().union(*(gate_uuids(v, in_gate_field) for v in value))
+    if not isinstance(value, str):
+        return set()
+    if in_gate_field:
+        return set(UUID_RE.findall(value))
+    return {m.group(0) for m in UUID_RE.finditer(value)
+            if "gate" in value[max(0, m.start() - GATE_WINDOW):m.start()].lower()}
+
+
 def refs_of(item: dict, row: dict) -> tuple[list[dict], list[str]]:
     """(references, unresolved) parsed from one owed item's JSON text, against its row's evidence."""
     text = json.dumps(item, sort_keys=True)
@@ -197,10 +222,9 @@ def refs_of(item: dict, row: dict) -> tuple[list[dict], list[str]]:
         else:
             unresolved.append(f"#{n}: {len(plausible)} repos plausible in evidence.prs")
     own = {str(row.get(k)) for k in ("claude_code_session_id", "session_id", "intervention_id", "id")}
-    full = set(UUID_RE.findall(text)) - own
-    for gid in sorted(full):
+    for gid in sorted(gate_uuids(item) - own):
         refs[("gate", gid)] = {"kind": "gate", "gate_id": gid}
-    known = sorted(set(UUID_RE.findall(json.dumps(ev, sort_keys=True))) - own)
+    known = sorted(gate_uuids(ev) - own)
     for prefix in sorted(set(PREFIX_RE.findall(UUID_RE.sub(" ", text)))):
         matches = [u for u in known if u.startswith(prefix)]
         if len(matches) == 1:
@@ -274,42 +298,97 @@ def read_gate(gate: dict) -> tuple[str, str]:
     return "UNKNOWN", f"gate verdict {str(verdict)[:40]!r} is not one this check reads"
 
 
+def call_tool(coord, name: str, arguments: dict) -> tuple[str, object]:
+    """One coord MCP tools/call over POST /mcp, through the transport's request(): (outcome, value).
+
+    `ok` with the structured answer; `refused` with coord's text when coord ANSWERED with isError (a gate it does not
+    hold, a PR it cannot serve): an answer, about that reference, and no fault of the door; `failed` with the reason
+    when no answer was had (no HTTP answer, a non-200, a JSON-RPC error, an unparseable result)."""
+    status, doc = coord.request("POST", "/mcp", body={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
+    }, door=f"mcp:{name}")
+    if status is None:
+        return "failed", f"no answer: {str(doc)[:300]}"
+    if status != 200 or not isinstance(doc, dict):
+        return "failed", f"http {status}: {str(doc)[:300]}"
+    if "error" in doc:
+        return "failed", "jsonrpc error: " + json.dumps(doc["error"])[:300]
+    result = doc.get("result")
+    if not isinstance(result, dict):
+        return "failed", "the reply carries no result"
+    text = "".join(c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict))
+    if result.get("isError"):
+        return "refused", text[:300] or "isError"
+    structured = result.get("structuredContent")
+    if structured is None:
+        try:
+            structured = json.loads(text)
+        except ValueError:
+            return "failed", "unparseable tool result"
+    if not isinstance(structured, dict):
+        return "failed", "the tool result is not an object"
+    return "ok", structured
+
+
 class Reader:
-    """The reads, each made once per reference, under one coord transport."""
+    """The reads, each made ONCE per reference under one coord transport: a later caller for a reference whose read
+    is in flight waits for it, so every row naming that reference gets the same reading."""
 
     def __init__(self, coord):
         self.coord = coord
         self.cache: dict[tuple, dict] = {}
+        self.inflight: dict[tuple, threading.Event] = {}
         self.lock = threading.Lock()
         self.failures: collections.Counter = collections.Counter()
         self.answered = 0
+        self.refused = 0
 
     def read(self, ref: dict) -> dict:
         key = (ref["kind"], ref.get("repo"), ref.get("number"), ref.get("gate_id"))
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
+            pending = self.inflight.get(key)
+            if pending is None:
+                self.inflight[key] = threading.Event()
+        if pending is not None:
+            pending.wait()
+            with self.lock:
+                return self.cache[key]
+        result = {"door": "coord_pr_status" if ref["kind"] == "pr" else "coord_gate_inspect", "args": None,
+                  "verdict": "UNKNOWN", "why": "the read was cut short", "answered": False}
+        try:
+            result = self._read(ref)
+        except Exception as exc:  # noqa: BLE001 - one unreadable reference must not end every other read
+            result = dict(result, why=f"read failed: the reader raised {type(exc).__name__}")
+        finally:
+            with self.lock:
+                self.cache[key] = result
+                if result["answered"]:
+                    self.answered += 1
+                    self.refused += result.get("refused", False)
+                else:
+                    self.failures[result["door"]] += 1
+                self.inflight.pop(key).set()
+        return result
+
+    def _read(self, ref: dict) -> dict:
         if ref["kind"] == "pr":
             door, args = "coord_pr_status", {"repo": ref["repo"], "number": ref["number"]}
         else:
             door, args = "coord_gate_inspect", {"gate_id": ref["gate_id"]}
         try:
-            doc, err = self.coord.tool(door, args)
+            outcome, value = call_tool(self.coord, door, args)
         except Exception as exc:  # noqa: BLE001 - one unreadable reference must not end every other read
-            doc, err = None, f"reader raised {type(exc).__name__}"
-        if doc is None:
-            result = {"door": door, "args": args, "verdict": "UNKNOWN", "why": f"read failed: {str(err)[:300]}",
-                      "answered": False}
-        else:
-            verdict, why = (read_pr if ref["kind"] == "pr" else read_gate)(doc)
-            result = {"door": door, "args": args, "verdict": verdict, "why": why, "answered": True}
-        with self.lock:
-            self.cache[key] = result
-            if result["answered"]:
-                self.answered += 1
-            else:
-                self.failures[door] += 1
-        return result
+            outcome, value = "failed", f"reader raised {type(exc).__name__}"
+        if outcome == "failed":
+            return {"door": door, "args": args, "verdict": "UNKNOWN", "why": f"read failed: {str(value)[:300]}",
+                    "answered": False}
+        if outcome == "refused":
+            return {"door": door, "args": args, "verdict": "UNKNOWN", "answered": True, "refused": True,
+                    "why": f"coord answered with an error about this reference: {str(value)[:300]}"}
+        verdict, why = (read_pr if ref["kind"] == "pr" else read_gate)(value)  # type: ignore[arg-type]
+        return {"door": door, "args": args, "verdict": verdict, "why": why, "answered": True}
 
 
 def item_verdict(reads: list[dict], refs: list[dict], unresolved: list[str]) -> str:
@@ -352,7 +431,7 @@ def select(chains: list[dict], as_of: dt.datetime, listed: list[str] | None) -> 
 
 
 def run(snapshot: Path, out: Path, as_of: dt.datetime, coord, *, listed: list[str] | None, workers: int,
-        coord_url: str, coord_build: object, script_commit: str | None) -> int:
+        coord_url: str, coord_build: object, script_commit: str | None, tenant_id: str | None = None) -> int:
     chains = read_chains(snapshot)
     chosen, missing = select(chains, as_of, listed)
     reader = Reader(coord)
@@ -380,7 +459,9 @@ def run(snapshot: Path, out: Path, as_of: dt.datetime, coord, *, listed: list[st
         "row_verdicts": {k: verdicts.get(k, 0) for k in ("stranded", "unknown", "clear")},
         "item_verdicts": {k: sum(r["counts"][k] for r in rows) for k in ("landed", "watched", "not_watched",
                                                                          "unknown")},
-        "reads": {"distinct": reads, "answered": reader.answered, "door_failures": dict(sorted(reader.failures.items()))},
+        "reads": {"distinct": reads, "answered": reader.answered, "refused_by_coord": reader.refused,
+                  "door_failures": dict(sorted(reader.failures.items()))},
+        "tenant_id": tenant_id,
         "sha256": hashlib.sha256(out.read_bytes()).hexdigest(), "finished_at": now_iso(),
     }
     meta_path = Path(str(out) + ".meta.json")
@@ -433,7 +514,26 @@ def coord_url_ok(url: str) -> bool:
         and not (parts.username or parts.password or parts.query or parts.fragment) and parts.path in ("", "/")
 
 
-def main(argv: list[str] | None = None, coord=None) -> int:
+def credential_tenant(cred) -> tuple[str | None, str | None]:
+    """(the tenant the credential's token names, or None; why it is refused, or None). The token must name the
+    tenant $QONTINUI_TENANT_ID names (weekly/run.py exports the proven owner of qontinui-dev-notes there): a
+    fallback to another tenant's token would read coord there, where a gate or PR is not found and an item could
+    read not_watched falsely."""
+    expected = os.environ.get("QONTINUI_TENANT_ID", "").strip()
+    if not expected:
+        return None, "QONTINUI_TENANT_ID is unset, so the tenant the reads must act in is unknown"
+    try:
+        cred.token()
+    except Exception as exc:  # noqa: BLE001 - snapshot.CredentialError, or a token that cannot be read at all
+        return None, f"no usable device JWT ({type(exc).__name__}: {str(exc)[:200]})"
+    tenant = getattr(cred, "tenant_id", None)
+    if tenant != expected:
+        return tenant, (f"the device JWT names tenant {tenant}, not QONTINUI_TENANT_ID {expected}: its reads would "
+                        "act in another tenant")
+    return tenant, None
+
+
+def main(argv: list[str] | None = None, coord=None, cred=None) -> int:
     args = parse(argv)
     as_of = ts(args.as_of)
     if as_of is None:
@@ -445,12 +545,18 @@ def main(argv: list[str] | None = None, coord=None) -> int:
         return 2
     try:
         listed = read_listed(Path(args.rows)) if args.rows else None
+        snap = _load_snapshot() if cred is None or coord is None else None
+        if cred is None:
+            cred = snap.Credential()
+        tenant, refusal = credential_tenant(cred)
+        if refusal is not None:
+            print(f"owed: REFUSED -- {refusal}; nothing written", file=sys.stderr)
+            return 4
         if coord is None:
-            snap = _load_snapshot()
-            coord = snap.Coord(snap.Credential(), url)
+            coord = snap.Coord(cred, url)
         return run(Path(args.snapshot_dir), Path(args.out), as_of, coord, listed=listed, workers=args.workers,
                    coord_url=url, coord_build=coord_build(coord),
-                   script_commit=args.script_commit or head_commit())
+                   script_commit=args.script_commit or head_commit(), tenant_id=tenant)
     except OwedError as exc:
         print(f"owed: {exc}", file=sys.stderr)
         return 1

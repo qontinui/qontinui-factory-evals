@@ -222,11 +222,20 @@ a = ap.parse_args()
 assert (Path(a.snapshot_dir) / "manifest.json").is_file()
 if os.environ.get("FAKE_OWED_EXIT"):
     sys.exit(int(os.environ["FAKE_OWED_EXIT"]))
+if os.environ.get("FAKE_OWED_SLEEP"):
+    (log / "owed-pid").write_text(str(os.getpid()))
+    import time
+    time.sleep(float(os.environ["FAKE_OWED_SLEEP"]))
 out = Path(a.out)
+if os.environ.get("FAKE_OWED_DIR"):  # an owed "file" run.py cannot hash: its labels step faults
+    out.mkdir()
+    Path(str(out) + ".meta.json").write_text('{"sha256": "0"}')
+    sys.exit(0)
 rows = [{"intervention_id": "00000001-0000-4000-8000-000000000001", "row_verdict": "stranded"},
         {"intervention_id": "00000002-0000-4000-8000-000000000002", "row_verdict": "clear"}]
 out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
-meta = {"sha256": hashlib.sha256(out.read_bytes()).hexdigest(), "rows": 2,
+meta = {"sha256": "f" * 64 if os.environ.get("FAKE_OWED_BADMETA") else hashlib.sha256(out.read_bytes()).hexdigest(),
+        "rows": 2,
         "row_verdicts": {"stranded": 1, "clear": 1, "unknown": 0}}
 Path(str(out) + ".meta.json").write_text(json.dumps(meta, sort_keys=True) + "\n")
 '''
@@ -744,3 +753,48 @@ def test_no_labels_run_when_the_table_is_withheld(world):
     report = json.loads((world["scratch"] / "run.json").read_text())
     assert report["labels"] is None and not (world["log"] / "argv-owed.json").exists()
     assert "labels" not in last_line(p)
+
+
+def _owed_gone(world):
+    """No owed file or meta is left in the scratch dir, so horizon.publish's page cannot count one."""
+    from horizon import publish
+    owed = world["scratch"] / "owed" / "2027-01-04.jsonl"
+    assert not owed.exists() and not Path(str(owed) + ".meta.json").exists()
+    assert publish.owed_summary(world["scratch"] / "tables" / "2027-01-04" / "table.md") is None
+
+
+def test_an_owed_meta_that_does_not_name_the_files_sha256_drops_the_file(world):
+    p = run(world, FAKE_OWED_BADMETA="1")
+    assert p.returncode == 0, p.stdout + p.stderr
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["owed"] == "error: the owed file's .meta.json does not name its sha256"
+    assert not any("/owed/" in f["path"] for f in report["publish"]["files"])
+    assert "--owed" not in json.loads((world["log"] / "argv-recall.json").read_text())
+    _owed_gone(world)
+
+
+def test_a_fault_in_the_labels_step_drops_the_owed_file_and_is_not_fatal(world):
+    p = run(world, FAKE_OWED_DIR="1")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "; labels owed=error recall=error (not fatal" in last_line(p)
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["owed"].startswith("error: internal fault IsADirectoryError")
+    assert not any("/owed/" in f["path"] or "recall" in f["path"] for f in report["publish"]["files"])
+    assert any(f["path"].endswith("/table.json") for f in report["publish"]["files"])
+    _owed_gone(world)
+
+
+def test_a_hung_owed_check_is_killed_at_its_timeout(world):
+    import time
+    started = time.monotonic()
+    p = run(world, "--owed-timeout", "2", FAKE_OWED_SLEEP="120")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert time.monotonic() - started < 60
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["owed"] == "error: labels.owed timed out"
+    assert [s["exit"] for s in report["steps"] if s["step"] == "labels-owed"] == ["timeout"]
+    pid = int((world["log"] / "owed-pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert report["labels"]["recall"] == "ok"
+    _owed_gone(world)

@@ -982,3 +982,11 @@ def test_only_impossible_tasks_and_replicates_in_range_count_toward_coverage():
     doc["shortfall"] = [{"arm": "g1", "task_id": r["task_id"], "replicate": 2, "kind": "task", "reason": "cap"}
                         for r in doc["impossible"] if r["arm"] == "g1" and r["replicate"] == 0]
     assert compare.controls(doc, TH)["impossible"]["per_arm"]["g1"]["missing_replicates"] == 3
+
+
+def test_the_verdict_cli_refuses_a_cleartext_coord_base_by_name(tmp_path, capsys, monkeypatch):
+    """A COORD_HTTP_URL that is not https://host[:port] is a named refusal (exit 2), not a traceback."""
+    monkeypatch.setenv("COORD_HTTP_URL", "http://coord.example")
+    rc = verdict.main(["--out", str(tmp_path / "out")], mirror=object())
+    assert rc == 2 and "refused (coord_base)" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()

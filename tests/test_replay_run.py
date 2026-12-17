@@ -2427,3 +2427,11 @@ def test_a_last_attempt_whose_push_landed_unanswered_counts_the_run_carried_out(
     status = subprocess.run(["git", "-C", str(remote), "show", f"main:{R.STATUS_PATH}"], capture_output=True,
                             text=True).stdout
     assert status.splitlines().count(line) == 1
+
+
+def test_main_refuses_a_cleartext_coord_base_by_name_before_any_read(monkeypatch, capsys, tmp_path):
+    """A COORD_HTTP_URL that is not https://host[:port] is a named refusal (exit 2), not a traceback."""
+    monkeypatch.setenv("COORD_HTTP_URL", "http://coord.example")
+    code = rr.main(["--registration", "r", "--ledger", str(tmp_path / "l.json")])
+    assert code == rr.EXIT_USAGE == 2
+    assert "refused (coord_base)" in capsys.readouterr().err

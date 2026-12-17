@@ -57,11 +57,10 @@ agent arms x `replicates_per_arm` x (tasks + impossible tasks), each at its
 most. Once arming succeeds, the execution is opened in coord and mirrored
 ("Execute once"), and the ledger gets its entry at once, `state: open`, with an
 `execution` id and an append-only `executions` event log; every ledger update
-holds an exclusive lock file (`ledger_lock`), which records its pid, host and
-time: a lock whose pid is dead on this host (on Windows, only when
-OpenProcess fails with ERROR_INVALID_PARAMETER), or older than an hour, is
-recovered with a note, by renaming it aside and removing it only when it still
-holds the bytes judged stale. The finally retries closing the entry; if it still
+holds an exclusive OS lock (`ledger_lock`: `flock` on POSIX, a byte-range
+`msvcrt.locking` on Windows) on `<ledger>.lock`, a file never deleted; the OS
+releases it when its holder exits, so nothing is ever taken over, and the pid,
+host and time it holds are diagnostics only. The finally retries closing the entry; if it still
 cannot, the run's `error` says so and it exits 5. Everything after runs inside one try/finally whose
 finally completes the entry: a refusal or a crash anywhere after it (an arm
 with no materialiser at its commit, a failed agent setup, writing an output, a
@@ -92,11 +91,15 @@ off a fresh `ls-remote` and fetch (`DevNotesOrigin.append_execution`). A prior
 execution line for that (registration, source) on origin refuses
 (`already_executed`, before arming when it is a drand line), and so does one
 found on the new base inside any retry of the push, with nothing written; a
-line not pushed refuses (`execution_unmirrored`, no agent job runs). Once a
-push returned 0 the run counts: every failure after it (the line not reading
-back, the read-back failing, an earlier line, the ledger) is flagged
-`carried_out` (exit 5), and its ledger entry is opened and closed void with
-that failure. The closing
+line not pushed refuses (`execution_unmirrored`, no agent job runs). A retry
+that finds only lines carrying THIS execution's id on the new base learns that
+an earlier attempt's push landed though it did not return 0: the run counts
+(`ExecutionPushed`). Once a push returned 0 the run counts: every failure
+after it (the line not reading back, the read-back failing, an earlier line,
+the ledger) is flagged `carried_out` (exit 5), and its ledger entry is opened
+and closed void with that failure when the ledger can be written; when it
+cannot, the refusal's detail says so, and the mirrored line alone puts the run
+in replay/verdict.py's count. The closing
 names its execution id (`execution`), and replay/verdict.py counts the lines:
 more than one per source voids the run, and a closing that does not name the
 first line's id for its source is void. Unlike coord's list, the mirror's
@@ -319,6 +322,7 @@ import dataclasses
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -1510,146 +1514,75 @@ def _save_ledger(path: Path, doc: dict) -> None:
 
 
 LEDGER_LOCK_TIMEOUT = 120.0
-LEDGER_LOCK_STALE = 3600.0
-LOCK_NOTES: list[str] = []  # recoveries of a stale lock, for the run's notes and the operator
+LOCK_OFFSET = 1 << 30  # the byte the OS lock covers on Windows: past the diagnostics written at offset 0
 
 
-def _pid_alive(pid: int) -> bool | None:
-    """Whether process `pid` is alive on this host (None when that cannot be told)."""
-    if pid <= 0:
-        return False
+def _try_os_lock(fd: int) -> bool:
+    """Take the OS lock on the open lock file `fd` without blocking: `fcntl.flock(LOCK_EX | LOCK_NB)` on
+    POSIX (per open file description, so a second open in the same process conflicts too), `msvcrt.locking`
+    of one byte at `LOCK_OFFSET` (`LK_NBLCK`) on Windows (per handle). False while another holds it."""
     if os.name == "nt":
-        import ctypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            # ERROR_INVALID_PARAMETER (87): no process has that id. Any other failure (access denied, ...)
-            # says nothing about whether it lives.
-            return _windows_open_failure(ctypes.get_last_error())
+        import msvcrt
+        os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
         try:
-            code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return None
-            return code.value == 259  # STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
         return True
-    except OSError:
-        return None
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        import errno
+        if exc.errno in (errno.EAGAIN, errno.EACCES):
+            return False
+        raise
     return True
 
 
-def _windows_open_failure(error: int) -> bool | None:
-    """What an OpenProcess failure says about the pid: dead only for ERROR_INVALID_PARAMETER (87)."""
-    return False if error == 87 else None
-
-
-def _read_lock(lock: Path) -> tuple[bytes, float] | None:
-    """The lock file's bytes and mtime, or None when it is gone."""
-    try:
-        return lock.read_bytes(), lock.stat().st_mtime
-    except OSError:
-        return None
-
-
-def _stale_lock(lock: Path, now: float, alive: Callable[[int], bool | None],
-                seen: tuple[bytes, float] | None = None) -> str | None:
-    """Why the lock at `lock` (read as `seen`, else now) is stale (its holder is dead on this host, or it is
-    older than an hour), or None while it may be held. A lock that cannot be read is judged by its file's age
-    alone."""
-    seen = seen if seen is not None else _read_lock(lock)
-    if seen is None:
-        return None
-    data, mtime = seen
-    try:
-        doc = json.loads(data.decode("utf-8"))
-        pid, host, made = int(doc["pid"]), str(doc["host"]), float(doc["time"])
-    except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError):
-        made = mtime
-        pid, host = None, None
-    if now - made > LEDGER_LOCK_STALE:
-        return f"it is {int(now - made)} s old (over {int(LEDGER_LOCK_STALE)} s)"
-    if pid is not None and host == socket.gethostname() and alive(pid) is False:
-        return f"its holder, pid {pid} on this host, is dead"
-    return None
+def _os_unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
-def ledger_lock(path: Path, timeout: float = LEDGER_LOCK_TIMEOUT,
-                alive: Callable[[int], bool | None] = _pid_alive, clock: Callable[[], float] = time.time):
-    """An exclusive lock on the runs ledger for one read-modify-write: `<ledger>.lock`, created with
-    O_CREAT | O_EXCL (atomic on every platform the run executes on) and removed after. It records
-    `{"pid", "host", "time"}`. A lock whose pid is dead on this host, or older than an hour, is stale: it is
-    recovered (`_take_stale`: renamed aside atomically and removed only when the renamed file holds
-    the bytes judged stale, so two writers recovering at once never remove a lock a third took), with a
-    note in `LOCK_NOTES`. A live lock not released within `timeout`
-    seconds refuses (`ledger_locked`) rather than writing unlocked."""
+def ledger_lock(path: Path, timeout: float = LEDGER_LOCK_TIMEOUT, clock: Callable[[], float] = time.time):
+    """An exclusive lock on the runs ledger for one read-modify-write: an OS lock (`_try_os_lock`: an advisory
+    `flock` on POSIX, a byte-range `msvcrt.locking` on Windows) on `<ledger>.lock`, a file that is created
+    once and never deleted, so no writer can remove a lock another holds or recreate one beside it. The OS
+    releases the lock when its holder exits, however it exits, so a dead writer leaves nothing to recover.
+    While held, the file's content is `{"pid", "host", "time"}` of the holder: diagnostics for the operator
+    only, never read to decide anything. A lock not released within `timeout` seconds refuses
+    (`ledger_locked`) rather than writing unlocked."""
     lock = Path(path).with_name(Path(path).name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            seen = _read_lock(lock)
-            stale = _stale_lock(lock, clock(), alive, seen) if seen is not None else None
-            if stale is not None:
-                if _take_stale(lock, seen[0]):
-                    LOCK_NOTES.append(f"recovered the stale ledger lock {lock}: {stale}")
-                continue
-            if seen is None:  # released between the create and the read: try again at once
-                continue
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        deadline = time.monotonic() + timeout
+        while not _try_os_lock(fd):
             if time.monotonic() >= deadline:
-                raise Refused("ledger_locked", f"{lock} is held; remove it only once no run is writing the ledger")
+                raise Refused("ledger_locked", f"{lock} is held by another writer (its content names it); "
+                                               "the OS releases it when that writer exits")
             time.sleep(0.05)
-            continue
-        break
-    try:
-        os.write(fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
-                                 "time": clock()}).encode())
-        os.close(fd)
-        yield
+        try:
+            try:  # diagnostics only: who holds it
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.write(fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "time": clock()}).encode())
+            except OSError:
+                pass
+            yield
+        finally:
+            _os_unlock(fd)
     finally:
-        try:
-            os.unlink(lock)
-        except FileNotFoundError:
-            pass
-
-
-def _take_stale(lock: Path, judged: bytes) -> bool:
-    """Remove the lock judged stale, by an atomic rename-and-compare: rename `lock` to a name of this
-    process's own, then delete it only when it holds the bytes that were judged (`judged`). When it holds
-    others, another writer took the lock between the judgement and the rename: it is put back (never over a
-    lock created since) and nothing is removed. True when the judged lock was removed."""
-    aside = lock.with_name(f"{lock.name}.stale-{os.getpid()}-{uuid.uuid4().hex}")
-    try:
-        os.rename(lock, aside)
-    except OSError:  # gone already, or renamed by another writer: judge again
-        return False
-    try:
-        data = aside.read_bytes()
-    except OSError:
-        data = None
-    if data == judged:
-        try:
-            os.unlink(aside)
-        except OSError:
-            pass
-        return True
-    try:  # someone else's live lock: restore it unless a newer one exists
-        os.link(aside, lock)
-    except OSError:
-        pass
-    try:
-        os.unlink(aside)
-    except OSError:
-        pass
-    return False
+        os.close(fd)
 
 
 def _beacon_of(entry: dict) -> str | None:
@@ -1913,9 +1846,11 @@ class DevNotesOrigin:
 
     def append_execution(self, line: str, attempts: int = 4) -> str:
         """Commit `line` on origin/main (class doc). Inside every attempt the new base's STATUS.md history is
-        read again, and a line already there for the same (registration, source) aborts with nothing written
+        read again. When every line already there for the same (registration, source) carries THIS line's
+        execution id, an earlier attempt's push landed although it did not return 0: `ExecutionPushed` (the
+        run counts as carried out; nothing more is written). Any other line there aborts with nothing written
         (`ExecutionAlreadyMirrored`). Once a push returned 0 the line may be on main, so any later failure
-        raises `ExecutionPushed` (the run counts as carried out)."""
+        raises `ExecutionPushed` too."""
         parsed = R.parse_execution_line(line)
         if parsed is None:
             raise R.MirrorError(f"{line!r} is not an execution line")
@@ -1924,6 +1859,11 @@ class DevNotesOrigin:
             base = R.resolve_remote_main(self.repo, self.remote)
             prior = [x for x in R.DevNotesMirror(self.repo, ref=base).executions(parsed["registration"])
                      if x["source"] == parsed["source"]]
+            if prior and all(x["execution"] == parsed["execution"] for x in prior):
+                raise ExecutionPushed(prior[0].get("commit") or base,
+                                      f"origin/main {base} already holds this execution's line for "
+                                      f"{parsed['registration']} on the {parsed['source']} beacon: an earlier "
+                                      f"attempt's push landed ({last or 'it did not return 0'})")
             if prior:
                 raise ExecutionAlreadyMirrored(
                     f"origin/main {base} already holds execution line(s) {[x['execution'] for x in prior]} of "
@@ -2043,16 +1983,26 @@ SINGLE_SHOT_PURPOSES = ("interim", "verdict")
 
 def purpose_not_spent(registration: str, reg: dict, *, reader, store: BodyStore | None, origin, thresholds: dict,
                       now: float, p: dict) -> dict | None:
-    """SEAL.md section 2 step 3a, before arming (nothing is spent): among the run registrations of its
-    programme (the definitions registration its freezes name), read from the mirror on dev-notes origin/main
-    and coord (replay/verdict.py `programme_ranks`: ordered by coord's `created_at`, those superseded before
-    their round, or whose mirror had not reached main before it, set aside), a calibration must be among the
-    first `replay.max_calibration_runs` and an interim or verdict run the first of its purpose. Refuses
-    `purpose_spent` (exit 3, not carried out) otherwise, and `purpose_order_unknown` (exit 2) when the
-    programme's registrations cannot be read. Returns this registration's rank (None when its freezes do not
-    read: arming refuses that itself)."""
+    """SEAL.md section 2 step 3a, before arming (nothing is spent): this run's rank among the run
+    registrations of its programme (the definitions registration its freezes name) and purpose, FIXED AT
+    ITS OWN ROUND (replay/verdict.py `programme_ranks` / `_purpose_ranks`). It reads the mirror on dev-notes
+    origin/main (every mirrored run registration), GitHub's activity record of that main (read once: when
+    each registration's mirror line and verified body reached main, `mirror_state`; `math.inf` when the
+    record shows it never did) and coord (each registration's `created_at`, and whether it and what it
+    names stood, `R.stood_at`). Another registration is ahead of this run when, at this run's round (or at
+    its own, when that came first), its mirror had reached main and it stood, and it was created before
+    this run by coord's `created_at` or had already taken its purpose at its own round. A calibration must
+    have fewer than `replay.max_calibration_runs` ahead of it, an interim or verdict run none.
+
+    Refuses `purpose_spent` (exit 3, not carried out) when it does not, and `purpose_order_unknown` (exit 2)
+    when that cannot be decided: the programme's registrations, the activity record or a standing cannot
+    be read, or what was read leaves the rank undecided. Before the round is published the rank is not yet
+    fixed: None (arming refuses an unpublished round itself). Returns this registration's rank (None when
+    its freezes do not read: arming refuses that itself)."""
     from replay import verdict as V
 
+    if now < drand.round_time(reg["round"], p):
+        return None
     try:
         closure = R.names_closure(reg, FallbackReader(reader, store or BodyStore(None)))
     except Exception as exc:
@@ -2085,7 +2035,9 @@ def purpose_not_spent(registration: str, reg: dict, *, reader, store: BodyStore 
             m = state(rid)
         except Exception:
             return None
-        return m.get("pushed_at") if m.get("state") == "mirrored" else None
+        if m.get("state") == "mirrored":
+            return m.get("pushed_at")
+        return math.inf if m.get("state") == "not_mirrored" else None
 
     mine = None
     for root in roots:
@@ -2096,12 +2048,17 @@ def purpose_not_spent(registration: str, reg: dict, *, reader, store: BodyStore 
             raise Refused("purpose_order_unknown", f"the run registrations of programme {root} could not be read: "
                                                    f"{type(exc).__name__}: {exc}") from exc
         got = ranks.get(registration)
-        if got is not None and got["excess"]:
+        if got is not None and got["excess"] is True:
             what = (f"replay.max_calibration_runs ({got['limit']}) calibrations"
                     if reg["purpose"] == "calibration" else f"a {reg['purpose']} run")
             raise Refused("purpose_spent", f"{registration} was registered after {what} of programme {root} "
-                                           f"({', '.join(got['earlier'])}): it is not run, and nothing is spent "
-                                           "(SEAL.md section 2, step 3a)")
+                                           f"({', '.join(got['earlier'])}), standing and mirrored at its round: it "
+                                           "is not run, and nothing is spent (SEAL.md section 2, step 3a)")
+        if got is not None and got["excess"] is None:
+            raise Refused("purpose_order_unknown", f"whether {registration} takes its purpose in programme {root} "
+                                                   f"cannot be decided: {', '.join(got['undecided'])} may have "
+                                                   "been ahead of it at its round (a standing, a mirror time or a "
+                                                   "creation order could not be read)")
         mine = mine or got
     return mine
 
@@ -2121,25 +2078,41 @@ def planned_agent_jobs(reg: dict, eligible_ids: list[str], rp: dict) -> int:
 # --- the NIST settle (SEAL.md section 4) -------------------------------------------------------------
 
 
-def attested_log_reader(artifacts: Path | None, verify: Callable[..., bool] | None = None,
-                        evaluator: str | None = None):
-    """`attested_log(run) -> bytes | None` over a directory of downloaded settle artifacts:
-    `<artifacts>/<run id>/settle-log.json`, returned only when `verify(path, run_id=, evaluator=)` passes
-    (default `gh_attestation_verify`: GitHub's artifact attestation of that file, signed by this repository's
-    settle workflow from a tag, at `evaluator`, on a GitHub-hosted runner, by attempt 1 of that very run).
-    With no evaluator nothing verifies: a log whose commit cannot be pinned is never read."""
-    verify = verify or gh_attestation_verify
+class AttestedLogs:
+    """`attested_log(run) -> bytes | None` over a directory of downloaded settle artifacts (`attested_log_reader`),
+    with `anomalies`: what the verifications that passed recorded about the OTHER attestations of the same
+    digest (`gh_attestation_verify`), each `"settle run <id>: ..."`. Its caller publishes them with the read
+    they belong to (the settling read, the closing's validity, the verdict's anomalies); they never reject."""
 
-    def read(run: Mapping[str, Any]) -> bytes | None:
-        if artifacts is None or evaluator is None:
+    def __init__(self, artifacts: Path | None, verify: Callable[..., bool], evaluator: str | None):
+        self.artifacts = artifacts
+        self.verify = verify
+        self.evaluator = evaluator
+        self.anomalies: list[str] = []
+
+    def __call__(self, run: Mapping[str, Any]) -> bytes | None:
+        if self.artifacts is None or self.evaluator is None:
             return None
-        path = Path(artifacts) / str(run["run_id"]) / "settle-log.json"
+        path = Path(self.artifacts) / str(run["run_id"]) / "settle-log.json"
         tag = run.get("head_branch")  # GitHub's name of the tag the run was dispatched from, when it serves one
         extra = {"tag": str(tag)} if tag else {}
-        if not path.is_file() or not verify(path, run_id=run["run_id"], evaluator=evaluator, **extra):
+        notes: list[str] = []
+        if not path.is_file() or not self.verify(path, run_id=run["run_id"], evaluator=self.evaluator,
+                                                 anomalies=notes, **extra):
             return None
+        self.anomalies.extend(n for n in notes if n not in self.anomalies)
         return path.read_bytes()
-    return read
+
+
+def attested_log_reader(artifacts: Path | None, verify: Callable[..., bool] | None = None,
+                        evaluator: str | None = None) -> AttestedLogs:
+    """`attested_log(run) -> bytes | None` (an `AttestedLogs`) over a directory of downloaded settle artifacts:
+    `<artifacts>/<run id>/settle-log.json`, returned only when `verify(path, run_id=, evaluator=, anomalies=)`
+    passes (default `gh_attestation_verify`: GitHub's artifact attestation of that file, signed by this
+    repository's settle workflow from a tag, at `evaluator`, on a GitHub-hosted runner, by attempt 1 of that
+    very run); what it appends to `anomalies` is kept on the reader's `anomalies`. With no evaluator nothing
+    verifies: a log whose commit cannot be pinned is never read."""
+    return AttestedLogs(artifacts, verify or gh_attestation_verify, evaluator)
 
 
 EVALS_REPO = "qontinui/qontinui-factory-evals"
@@ -2200,9 +2173,6 @@ def attestation_matches(results: Any, *, run_id: Any, evaluator: str, log_attemp
     return None
 
 
-ATTESTATION_ANOMALIES: list[str] = []  # other attestations of a verified log's digest, published, not rejections
-
-
 def _log_attempt(path: Path) -> str:
     """The attempt the settle log itself records (`github.github_run_attempt`), or "unreadable"."""
     try:
@@ -2213,7 +2183,8 @@ def _log_attempt(path: Path) -> str:
 
 
 def gh_attestation_verify(path: Path, *, run_id: Any, evaluator: str, tag: str | None = None,
-                          runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> bool:
+                          runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                          anomalies: list | None = None) -> bool:
     """`gh attestation verify <path> --repo qontinui/qontinui-factory-evals --signer-workflow
     qontinui/qontinui-factory-evals/.github/workflows/settle.yml --source-digest <evaluator>
     --deny-self-hosted-runners --format json`, exit 0, AND its JSON shows every verified attestation was
@@ -2223,8 +2194,9 @@ def gh_attestation_verify(path: Path, *, run_id: Any, evaluator: str, tag: str |
     the ref constraint (it is exclusive with --cert-identity-regex), but gh also offers --source-ref and
     --signer-digest: when GitHub names the tag the run was dispatched from (`tag`, its `head_branch`),
     `--source-ref refs/tags/<tag>` is passed as well, and the ref is checked on the certificate summary gh
-    prints in every case. One matching attestation suffices; the others of the same digest are recorded in
-    `ATTESTATION_ANOMALIES`. Anything else: the log is not that run's log, never a read."""
+    prints in every case. One matching attestation suffices; the others of the same digest are appended to
+    `anomalies` (when given, and only when the log verifies), for the reader that asked (`AttestedLogs`) to
+    publish with its read. Anything else: the log is not that run's log, never a read."""
     argv = ["gh", "attestation", "verify", str(path), "--repo", EVALS_REPO,
             "--signer-workflow", SETTLE_WORKFLOW, "--source-digest", evaluator,
             "--deny-self-hosted-runners", "--format", "json"]
@@ -2240,11 +2212,11 @@ def gh_attestation_verify(path: Path, *, run_id: Any, evaluator: str, tag: str |
         results = json.loads(proc.stdout)
     except (ValueError, TypeError):
         return False
-    anomalies: list[str] = []
+    others: list[str] = []
     ok = attestation_matches(results, run_id=run_id, evaluator=evaluator, log_attempt=_log_attempt(path), tag=tag,
-                             anomalies=anomalies) is None
-    if ok:
-        ATTESTATION_ANOMALIES.extend(f"settle run {run_id}: {a}" for a in anomalies)
+                             anomalies=others) is None
+    if ok and anomalies is not None:
+        anomalies.extend(f"settle run {run_id}: {a}" for a in others)
     return ok
 
 
@@ -2259,8 +2231,9 @@ def default_settle_check(artifacts: Path | None = None, p: dict | None = None, g
                 st.github_settle_runs(token=os.environ.get("GITHUB_TOKEN") or None)
         except Exception:  # an unread record is UNKNOWN, decided below
             runs = None
-        return R.settle_decision(registration, round_number, evaluator, github_runs=runs,
-                                 attested_log=attested_log_reader(artifacts, evaluator=evaluator), p=p)
+        logs = attested_log_reader(artifacts, evaluator=evaluator)
+        decision = R.settle_decision(registration, round_number, evaluator, github_runs=runs, attested_log=logs, p=p)
+        return {**decision, "attestation_anomalies": list(logs.anomalies)} if logs.anomalies else decision
     return check
 
 
@@ -2306,6 +2279,9 @@ def settle_provisional(registration: str, *, reader, ledger: Path, now: float | 
         attested_log = attested_log_reader(artifacts, evaluator=reg["evaluator"])
     decision = R.settle_decision(registration, reg["round"], reg["evaluator"], github_runs=github_runs,
                                  attested_log=attested_log, p=p)
+    notes = list(getattr(attested_log, "anomalies", None) or [])
+    if notes:  # other attestations of the verified log's digest: recorded with the read, never a rejection
+        decision = {**decision, "attestation_anomalies": notes}
     if decision["state"] == "unknown":
         raise Refused("settle_unknown", f"the settling read of {registration} is UNKNOWN: {decision['why']}",
                       {"settle_read": decision})
@@ -2358,6 +2334,8 @@ def settle_provisional(registration: str, *, reader, ledger: Path, now: float | 
         reason = (f"the NIST-seeded run has no settling read ({decision['state']}: {decision['why']}), so it is "
                   "void (SEAL.md sections 4 and 7)")
         settled_validity = validity_of(list(before.get("void") or []) + [reason], list(before.get("unchecked") or []))
+        if notes:
+            settled_validity["anomalies"] = notes
         outputs["settle-validity.json"] = write_json(out / "settle-validity.json", settled_validity)
         validity_ref = {"verdict": "void", "sha256": outputs["settle-validity.json"], "path": "settle-validity.json"}
         state_after = "void"
@@ -2396,7 +2374,7 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
         timeout: int = sc.DEFAULT_TIMEOUT, work: Path | None = None,
         clock: Callable[[], float] = time.monotonic, closings_lookup=None, audit: dict | None = None,
         executions=None, settle_check=None, origin=None, close_attempts: int = 3) -> dict:
-    """Refuse, or arm and then always close (module doc, "The run's order").
+    """Refuse, or arm and then close (module doc, "The run's order").
 
     Raises `Refused` before arming (the ledger or coord already holds an execution or closing of
     this run, a coord list read is UNKNOWN, the cost cap, bad inputs), at arming (not carried
@@ -2545,8 +2523,8 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
             open_ledger_entry(ledger, entry_of(line_commit), programme)
             close_ledger_entry(ledger, registration, execution, {
                 "state": "void", "void_reasons": [why], "validity": validity_of([why], []), "outputs_trusted": False,
-                "error": {"reason": reason, "detail": detail[:2000]}, "finished": utc(time.time()),
-                "lock_notes": list(LOCK_NOTES)}, programme, utc(time.time()))
+                "error": {"reason": reason, "detail": detail[:2000]}, "finished": utc(time.time())},
+                programme, utc(time.time()))
         except Exception as exc:
             failed.detail += f"; its ledger entry could not be recorded void: {type(exc).__name__}: {exc}"
         return failed
@@ -2581,7 +2559,7 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
         exc.carried_out = True
         raise
 
-    # --- carried out: from here the run always closes --------------------------------------------
+    # --- carried out: from here the finally completes the entry (or records why it could not) ----
     error: BaseException | None = None
     arms: list[Arm] = []
     builds: dict[str, ArmBuild] = {}
@@ -2726,7 +2704,7 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
                     "scores": _relative(out / "scores.json", Path(ledger).parent) if doc is not None else None,
                     "calibration": calibration_rel, "closing_registration": closing_id,
                     "complete": bool(doc and doc["complete"]), "error": err, "closing_error": closing_error,
-                    "finished": utc(time.time()), "lock_notes": list(LOCK_NOTES)}, programme, utc(time.time()))
+                    "finished": utc(time.time())}, programme, utc(time.time()))
             except Exception as exc:  # retried; a run carried out never ends as a refusal
                 ledger_error = f"{type(exc).__name__}: {exc}"
                 time.sleep(min(2.0, 0.1 * (attempt + 1)))

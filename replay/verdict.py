@@ -56,13 +56,24 @@ same read dates each mirror (`mirrored_at`).
 registration the verdict is for (`--definitions`; by default the one every
 mirrored run resolves to, refused when they resolve to more than one) are read;
 the others are listed in `other_programmes`. A run whose freezes do not read is
-counted, void. Per purpose the registrations that spend it (not superseded
-before their round, and mirrored before it or executed) are ordered by coord's
-`created_at` (one coord serves only superseded, with no `created_at`, first):
-the first `replay.max_calibration_runs` calibrations, and the first interim and
-verdict run, are their purpose. A later one is an anomaly, "registered after an
-earlier <purpose>, not run", and is never that purpose: not counted when no
-execution of it is shown, and counted void in condition 4 when one is.
+counted, void. A run's purpose is decided by its rank, FIXED AT ITS OWN ROUND
+(`_purpose_ranks`): another registration of the programme and purpose is ahead
+of it only when, at the run's round (or at the other's, when that came first),
+the other's mirror line and verified body had reached dev-notes main by
+GitHub's activity record and it, and every registration it names, stood
+(CORRECTED_UNPROVEN_BEFORE counts as standing), and it was created before the
+run by coord's `created_at` or had already taken its purpose at its own earlier
+round. The first `replay.max_calibration_runs` calibrations, and the first
+interim and verdict run, are their purpose. So a later supersession, a late
+mirror or a later execution of another registration never changes a run's
+rank. A later one is an anomaly, "registered after an earlier <purpose>, not
+run", and is never that purpose: not counted when no execution of it is shown,
+and counted void in condition 4 when one is. A run whose rank cannot be read
+(a coord read failed, a mirror time was not read, an order coord does not
+serve) is counted as carried out, and its validity is never clean
+(`purpose_rank_unknown`). "Executed" is read once per run: an execution line
+mirrored, an "execution opened" finding coord lists, a closing of it mirrored
+or served by coord, or a run only coord names.
 
 For each run:
 
@@ -71,10 +82,11 @@ For each run:
   (`seal.registrations.stood_at`): SUPERSEDED_BEFORE is not carried out; a
   failed coord read refuses (UNKNOWN); a named registration read back absent,
   or superseded with no verifying mirrored body, voids the run;
-  CORRECTED_UNPROVEN_BEFORE is carried out and void. A run with no execution
-  line whose mirror GitHub's activity record shows reached dev-notes main at
-  or after its round's time is not carried out (replay/run.py refuses such a
-  run before anything outcome-revealing).
+  CORRECTED_UNPROVEN_BEFORE is carried out and void. A run not executed (as
+  above) whose mirror GitHub's activity record shows reached dev-notes main at
+  or after its round's time, or never, is not carried out (replay/run.py
+  refuses such a run before anything outcome-revealing); one executed all the
+  same is carried out, counted and void, and never takes its purpose.
 - **Its executions**: replay/run.py mirrors an `execution <registration>
   <execution id> source=<drand|nist>` line to STATUS.md on origin/main before
   its first agent job. More than one line per source voids the run; a drand
@@ -401,13 +413,16 @@ class SealInputs:
     run's closing (`R.validate`) and the settling read of a NIST-seeded run (`R.settle_decision`).
 
     `github_runs`: GitHub's record of the settle runs (seal.settle.github_settle_runs; None when it could
-    not be read: every check that needs it is unchecked). `attested_log(run, evaluator)`: a settle run's log
-    bytes, only when GitHub's artifact attestation verified for that run's attempt 1 at the evaluator
-    (replay.run.attested_log_reader). `rounds(number)`: the drand round as a pinned mirror serves it, or
-    None. `nist_pulse(round)`: the pulse SEAL.md section 4 selects for that round's time, or None.
-    `mirrored_at(registration)`: when GitHub's activity record shows the run registration's mirror (line
-    and body) reached qontinui-dev-notes main, or None when not read (replay.run.mirror_state, over the one
-    activity read `main` makes at the recorded commit). `dev_notes_history`: `dev_notes_history`'s answer
+    not be read: every check that needs it is unchecked). `attested_log(run, evaluator)`: `(log bytes,
+    anomalies)`, the bytes only when GitHub's artifact attestation verified for that run's attempt 1 at
+    the evaluator (else None), the anomalies the other attestations of the same digest it lists
+    (replay.run.attested_log_reader; bare bytes are read as having none): they are published in the
+    verdict's anomalies and the run's validity, never a rejection. `rounds(number)`: the drand round as a
+    pinned mirror serves it, or None. `nist_pulse(round)`: the pulse SEAL.md section 4 selects for that
+    round's time, or None. `mirrored_at(registration)`: when GitHub's activity record shows the run
+    registration's mirror (line and body) reached qontinui-dev-notes main; `math.inf` when it shows it did
+    not; None when not read (replay.run.mirror_state, over the one activity read `main` makes at the
+    recorded commit). `dev_notes_history`: `dev_notes_history`'s answer
     for that read (None: not read; `main` refuses rather than derive without it). `coord_executions(run)`
     and `coord_closings(run)`: coord's lists of a run's "execution opened" findings and closing ids
     (replay.run.CoordExecutions, CoordClosingLookup), None when not read; a list read that fails is UNKNOWN.
@@ -422,17 +437,30 @@ class SealInputs:
     coord_executions: object = None
     coord_closings: object = None
 
+    def _log(self, run, evaluator, notes: list | None) -> bytes | None:
+        """A settle run's attested log bytes, its attestation anomalies appended to `notes`."""
+        if self.attested_log is None or evaluator is None:
+            return None
+        got = self.attested_log(run, evaluator)
+        data, more = got if isinstance(got, tuple) else (got, [])
+        if data is not None and notes is not None:
+            notes.extend(more or [])
+        return data
+
     def settle(self, registration: str, round_number: int, evaluator: str | None, p: dict) -> dict:
+        """The settling read (`R.settle_decision`), with `attestation_anomalies` when the attested log's
+        reader recorded any."""
         from seal import registrations as R
 
-        def attested(run):
-            return None if self.attested_log is None or evaluator is None else self.attested_log(run, evaluator)
-        return R.settle_decision(registration, round_number, evaluator, github_runs=self.github_runs,
-                                 attested_log=attested, p=p)
+        notes: list[str] = []
+        decision = R.settle_decision(registration, round_number, evaluator, github_runs=self.github_runs,
+                                     attested_log=lambda run: self._log(run, evaluator, notes), p=p)
+        return {**decision, "attestation_anomalies": notes} if notes else decision
 
     def context(self, closing: dict, created_at: float, run_reg: dict, run_created: float, rid: str,
-                p: dict):
-        """The `R.Context` a closing of run `rid` is validated in."""
+                p: dict, anomalies: list | None = None):
+        """The `R.Context` a closing of run `rid` is validated in; the attestation anomalies of the logs it
+        reads are appended to `anomalies`."""
         from seal import registrations as R
 
         evaluator = run_reg.get("evaluator")
@@ -441,9 +469,9 @@ class SealInputs:
         for r in closing.get("settle_runs") or []:
             carried = r.get("log")
             g = github.get(str(r.get("run_id")))
-            if carried is None or g is None or self.attested_log is None or evaluator is None:
+            if carried is None or g is None:
                 continue
-            data = self.attested_log(g, evaluator)
+            data = self._log(g, evaluator, anomalies)
             if data is not None:  # the attested bytes are the run's log: a carried log that differs is void
                 logs[carried["sha256"]] = data
         rounds = {}
@@ -548,77 +576,182 @@ def dev_notes_history(entries: list[dict], commit: str, contains) -> dict:
     return {"commit": commit, "entries": len(ordered), "rewritten": rewritten}
 
 
-def _order_key(info: dict) -> tuple:
-    """A registration's place among its purpose (SEAL.md section 2, step 3a): by coord's `created_at`. One
-    coord serves only as an empty page (superseded, read from its mirror) has no `created_at` coord serves,
-    so it cannot be shown later than any other: it is placed first."""
+def _coord_created(info: dict) -> float | None:
+    """The `created_at` coord serves for the registration, or None (coord serves it only as an empty page,
+    superseded, and its body was read from the mirror: a committer time is never a creation time)."""
     rb = info["rb"]
-    if rb.get("from") != "coord" or rb.get("created_at") is None:
-        return (0, 0.0, info["rid"])
-    return (1, float(rb["created_at"]), info["rid"])
+    return float(rb["created_at"]) if rb.get("from") == "coord" and rb.get("created_at") is not None else None
 
 
-def _classify(rid: str, rb: dict, *, bodies, reader, mirror, now: float, p: dict, inputs) -> dict:
-    """What ordering a run's purpose needs: its programme (`roots`, the definitions registrations its freezes
-    name), its round time, closure and standings at the round, its execution lines, and whether it spends
-    its purpose (`spends`: False when it was superseded before its round, or its mirror had not reached
-    dev-notes main before its round with no execution of it shown: SEAL.md section 2, step 3a)."""
+def _ledger_key(info: dict) -> tuple:
+    """The order a derived ledger lists its runs in: by round time, then coord's `created_at` (one coord
+    serves no `created_at` for after those it does), then id. It decides nothing: a run's purpose is its
+    rank (`_purpose_ranks`), already fixed at its own round."""
+    created = _coord_created(info)
+    rt = info.get("rt")
+    return (math.inf if rt is None else rt, math.inf if created is None else created, info["rid"])
+
+
+def _mirrored_at(rid: str, rb: dict, inputs) -> float | None:
+    """When GitHub's activity record shows the registration's mirror (line and verified body) reached
+    dev-notes main: a time; `math.inf` when it shows it did not (or the registration was never mirrored);
+    None when that was not read (UNKNOWN)."""
+    if rb.get("unmirrored"):
+        return math.inf
+    if inputs.mirrored_at is None:
+        return None
+    try:
+        return inputs.mirrored_at(rid)
+    except Exception:  # an unread record is UNKNOWN, never "not mirrored"
+        return None
+
+
+def _classify(rid: str, rb: dict, *, bodies, reader, mirror, now: float, p: dict, inputs,
+              executed: bool = False) -> dict:
+    """What a run's derivation and its purpose rank read: its programme (`roots`, the definitions
+    registrations its freezes name), its round time, closure, execution lines, when its mirror reached
+    dev-notes main (`mirrored`, `_mirrored_at`), and, once its round is published, its standings then and
+    whether it is carried out (`why`: `superseded_before` when it or a registration it names was superseded
+    before its round; `not_mirrored_before_round` when its mirror had not reached main before its round and
+    no execution of it is shown, `executed`: SEAL.md section 2, step 3a)."""
     from seal import drand
     from seal import registrations as R
 
-    info = {"rid": rid, "rb": rb, "reg": rb["reg"], "roots": set(), "spends": True, "why": None, "lines": [],
-            "closure": {}, "standings": {}, "rt": None}
+    info = {"rid": rid, "rb": rb, "reg": rb["reg"], "roots": set(), "why": None, "lines": [],
+            "closure": {}, "standings": {}, "rt": None, "mirrored": None, "executed": executed}
     reg = rb["reg"]
     if reg is None:
         return info
     rt = drand.round_time(reg["round"], p)
     info["rt"] = rt
     info["lines"] = mirror.executions(rid)
-    if now >= rt and not info["lines"] and not rb.get("unmirrored") and inputs.mirrored_at is not None:
-        pushed = inputs.mirrored_at(rid)
-        if pushed is not None and pushed >= rt:
-            info.update(spends=False, why="not_mirrored_before_round")
-            return info
+    info["mirrored"] = _mirrored_at(rid, rb, inputs)
     closure = R.names_closure(reg, bodies)
     info["closure"] = closure
     info["roots"] = {e["reg"]["definitions_registration"] for e in closure.values()
                      if e["kind"] == "freeze" and e.get("reg") and e["reg"].get("kind") == "freeze"}
+    if now < rt:
+        return info
     standings = {rid: R.stood_at(rid, rt, reader)}
     standings.update({fid: R.stood_at(fid, rt, reader) for fid in closure})
     info["standings"] = standings
-    if any(st.state is R.StandingState.SUPERSEDED_BEFORE for st in standings.values()):
-        info.update(spends=False, why="superseded_before")
+    if not executed and info["mirrored"] is not None and info["mirrored"] >= rt:
+        info["why"] = "not_mirrored_before_round"
+    elif any(st.state is R.StandingState.SUPERSEDED_BEFORE for st in standings.values()):
+        info["why"] = "superseded_before"
     return info
 
 
-def _purpose_ranks(infos: list[dict], definitions: str | None, rp: dict) -> dict[str, dict]:
-    """Per purpose, within the programme, the registrations that spend it ordered by `_order_key`: the first
-    `replay.max_calibration_runs` calibrations, and the first interim and verdict, count as their purpose;
-    every later one is `excess` (SEAL.md section 2, step 3a: "a later one is not run")."""
+def _all3(*xs):
+    """Three-valued AND (True, False, None = unknown)."""
+    if any(x is False for x in xs):
+        return False
+    return True if all(x is True for x in xs) else None
+
+
+def _any3(*xs):
+    """Three-valued OR (True, False, None = unknown)."""
+    if any(x is True for x in xs):
+        return True
+    return False if all(x is False for x in xs) else None
+
+
+def _purpose_ranks(infos: list[dict], definitions: str | None, rp: dict, *, reader) -> dict[str, dict]:
+    """Each run's place among the registrations of its purpose in the programme, FIXED AT ITS OWN ROUND
+    (SEAL.md section 2, step 3a): the first `replay.max_calibration_runs` calibrations, and the first
+    interim and verdict, take their purpose; every later one is `excess` ("a later one is not run").
+
+    Another registration E of the same programme and purpose is ahead of run R when, at
+    `t = min(E's round time, R's round time)`:
+
+    - E's mirror (line and verified body) had reached dev-notes main, by GitHub's activity record
+      (`mirrored < t`), AND E and every registration it names stood then (none SUPERSEDED_BEFORE `t`;
+      CORRECTED_UNPROVEN_BEFORE counts as standing, as it does for a run's own carrying out); and
+    - E was created before R by coord's `created_at` (a registration coord serves only as superseded is
+      shown created before R only when its mirror reached main before R's `created_at`), OR E's round came
+      before R's and E took its purpose then.
+
+    `t` is R's round unless E's came first, when it is E's: by R's round whether E spent its purpose was
+    already decided at E's own. So everything a rank reads happened by R's round: a later supersession, a
+    late mirror, or a later execution of another registration never frees a slot for R nor pushes R out.
+    What cannot be read (a coord read that fails, a mirror time not read, an order coord does not serve)
+    is UNKNOWN: when it decides whether R is excess, `excess` is None, and R's role is unknown (its
+    validity is never clean).
+
+    Returns `{rid: {"rank", "limit", "excess": True | False | None, "earlier", "undecided", "took"}}`;
+    `took` is whether R takes its purpose (its own mirror and standing at its round, and not excess)."""
     from seal import registrations as R
+
+    S = R.StandingState
+    stood: dict[tuple[str, float], object] = {}
+
+    def standing(fid: str, t: float):
+        if (fid, t) not in stood:
+            stood[(fid, t)] = R.stood_at(fid, t, reader)
+        return stood[(fid, t)]
+
+    def visible(e: dict, t: float):
+        m = e["mirrored"]
+        mirrored = None if m is None else m < t
+        if mirrored is False:
+            return False
+        states = [standing(fid, t) for fid in [e["rid"], *e["closure"]]]
+        if any(s.state is S.SUPERSEDED_BEFORE for s in states):
+            return False
+        unknown = any(s.state is S.UNKNOWN and not str(s.reason or "").startswith("absent") for s in states)
+        return _all3(mirrored, None if unknown else True)
+
+    def created_before(e: dict, r: dict):
+        ce, cr = _coord_created(e), _coord_created(r)
+        if ce is not None and cr is not None:
+            return (ce, e["rid"]) < (cr, r["rid"])
+        if ce is None and cr is not None:  # E's coord creation is no later than its mirror's push
+            return True if e["mirrored"] is not None and e["mirrored"] < cr else None
+        if ce is not None and r["mirrored"] is not None and ce > r["mirrored"]:
+            return False  # R's coord creation is no later than its mirror's push
+        return None
 
     out: dict[str, dict] = {}
     for purpose in R.PURPOSES:
         limit = int(rp["max_calibration_runs"]) if purpose == "calibration" else 1
         cands = sorted((i for i in infos if i["reg"] is not None and i["reg"].get("purpose") == purpose
-                        and i["spends"] and definitions is not None and definitions in i["roots"]), key=_order_key)
-        for n, i in enumerate(cands):
-            out[i["rid"]] = {"rank": n, "limit": limit, "excess": n >= limit,
-                             "earlier": [c["rid"] for c in cands[:min(n, limit)]]}
+                        and definitions is not None and definitions in i["roots"]), key=_ledger_key)
+        for r in cands:  # in round order: a run whose round came first is ranked first
+            ahead, undecided = [], []
+            for e in cands:
+                if e is r:
+                    continue
+                t = min(e["rt"], r["rt"])
+                vis = visible(e, t)
+                if vis is False:
+                    continue
+                took = out[e["rid"]]["took"] if e["rt"] < r["rt"] else False
+                got = _all3(vis, _any3(created_before(e, r), took))
+                if got is True:
+                    ahead.append(e)
+                elif got is None:
+                    undecided.append(e)
+            n, u = len(ahead), len(undecided)
+            excess = True if n >= limit else (False if n + u < limit else None)
+            out[r["rid"]] = {"rank": n, "limit": limit, "excess": excess,
+                             "earlier": [e["rid"] for e in ahead], "undecided": [e["rid"] for e in undecided],
+                             "took": _all3(visible(r, r["rt"]), None if excess is None else not excess)}
     return out
 
 
 def programme_ranks(*, mirror, reader, thresholds: dict, definitions: str, now: float, p: dict,
                     mirrored_at=None, store=None) -> dict[str, dict]:
     """The purpose ranks of every run registration mirrored in `mirror`, in the programme of definitions
-    registration `definitions` (`_purpose_ranks`): what replay/run.py reads before arming. AnalysisError when
-    a coord read fails (UNKNOWN)."""
+    registration `definitions` (`_purpose_ranks`, each fixed at the run's own round): what replay/run.py
+    reads before arming. `mirrored_at(registration)`: as `SealInputs.mirrored_at`. AnalysisError when a
+    registration body cannot be read (UNKNOWN); a standing or mirror time that cannot be read makes the
+    ranks it decides `excess: None`."""
     bodies = _Bodies(reader, store if store is not None else mirror)
     run_bodies, _, _ = _enumerate(mirror, bodies)
     inputs = SealInputs(mirrored_at=mirrored_at)
     infos = [_classify(rid, rb, bodies=bodies, reader=reader, mirror=mirror, now=now, p=p, inputs=inputs)
              for rid, rb in run_bodies.items()]
-    return _purpose_ranks(infos, definitions, thresholds["replay"])
+    return _purpose_ranks(infos, definitions, thresholds["replay"], reader=reader)
 
 
 def _adopt_unmirrored(named: dict[str, str], runs: dict, bodies: _Bodies, anomalies: list[dict]) -> None:
@@ -727,24 +860,43 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
                                              f"{rec.get('beacon_source')} beacon, and no execution line of it is "
                                              "mirrored on STATUS.md"})
 
-    infos = [_classify(rid, rb, bodies=bodies, reader=reader, mirror=mirror, now=now, p=p, inputs=inputs)
-             for rid, rb in run_bodies.items()]
+    # Closings the local ledger names that neither the mirror nor coord's lists gave: read by id.
+    for rid in list(run_bodies):
+        hinted = {e.get("closing_registration") for e in _cache_entries(cache, rid) if e.get("closing_registration")}
+        for cid in sorted(hinted - set(closings)):
+            got_c = bodies.lookup(cid)
+            if got_c["body"] is None:
+                anomalies.append({"id": cid, "label": None, "anomaly": got_c["missing"], "why": got_c["why"]})
+                continue
+            try:
+                closings[cid] = {"reg": R.parse(got_c["body"]), **got_c}
+            except R.RegistrationError as exc:
+                anomalies.append({"id": cid, "label": None, "anomaly": "unparsed", "why": str(exc)})
+
+    # Whether each run was executed, read ONCE: an execution line of it mirrored, an "execution opened"
+    # finding coord lists, a closing of it (mirrored or coord-served), or a run only coord names. Both the
+    # fourth spend-nothing case and the excess "not run" test read this (SEAL.md section 2, step 3a).
+    closed_runs = {c["reg"].get("registration") for c in closings.values()}
+    executed_of = {rid: bool(mirror.executions(rid)) or bool(coord_execs.get(rid)) or rid in closed_runs
+                   or bool(rb.get("unmirrored")) for rid, rb in run_bodies.items()}
+
+    infos = [_classify(rid, rb, bodies=bodies, reader=reader, mirror=mirror, now=now, p=p, inputs=inputs,
+                       executed=executed_of[rid]) for rid, rb in run_bodies.items()]
     if definitions is None:
         roots_all = set().union(*(i["roots"] for i in infos)) if infos else set()
         if len(roots_all) > 1:
             raise AnalysisError(f"the mirrored runs belong to more than one programme ({sorted(roots_all)}): name "
                                 "the definitions registration the verdict is for (--definitions)")
         definitions = next(iter(roots_all), None)
-    ranks = _purpose_ranks(infos, definitions, rp)
+    ranks = _purpose_ranks(infos, definitions, rp, reader=reader)
     runs, other = [], []
-    for info in sorted(infos, key=_order_key):
+    for info in sorted(infos, key=_ledger_key):
         rid, rb, reg = info["rid"], info["rb"], info["reg"]
         entry: dict = {"registration": rid, "purpose": None if reg is None else reg["purpose"],
                        "round": None if reg is None else reg["round"], "counted": True, "as_purpose": True,
                        "void_reasons": [], "outputs_trusted": False, "scores": None, "calibration": None,
                        "closing_registration": None, "validity": None, "settled": None, "derived": {},
-                       "definitions_registration": None,
-                       "registered_at": None if _order_key(info)[0] == 0 else rb.get("created_at")}
+                       "definitions_registration": None, "registered_at": _coord_created(info)}
         if reg is None:
             runs.append(entry)
             reason = (f"its registration body cannot be verified ({rb['why']}), so its round and arms are unknown; "
@@ -773,10 +925,16 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
             entry["void_reasons"].append("its body's sha256 differs from its STATUS.md mirror line as first "
                                          "committed (SEAL.md section 7)")
         lines = info["lines"]
-        executed = bool(lines) or bool(coord_execs.get(rid)) or bool(rb.get("unmirrored"))
+        executed = info["executed"]
+        rt = info["rt"]
+        if now < rt:  # its rank is fixed at its round, which has not come
+            entry.update(carried_out=False, state="open", settled="round_not_published")
+            continue
         rank = ranks.get(rid)
-        excess = bool(rank and rank["excess"])
-        if excess:
+        excess = rank["excess"] if rank else False
+        if rank and rank["undecided"]:
+            entry["derived"]["rank_undecided"] = rank["undecided"]
+        if excess is True:
             entry["as_purpose"] = False
             entry["derived"]["registered_after"] = rank["earlier"]
             if not executed:
@@ -788,15 +946,26 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
             entry["void_reasons"].append(f"it was executed although it was registered after an earlier "
                                          f"{reg['purpose']} ({', '.join(rank['earlier'])}), so it is not run as one: "
                                          "counted as carried out, void (SEAL.md section 2, step 3a)")
-        rt = info["rt"]
-        if now < rt:
-            entry.update(carried_out=False, state="open", settled="round_not_published")
-            continue
+        elif excess is None:
+            # Whether it takes its purpose cannot be read: it is counted as carried out (pessimistically,
+            # whether or not it ran), and its validity is never clean.
+            entry["as_purpose"] = None
+            entry["derived"]["rank_unknown"] = True
+            anomalies.append({"id": rid, "label": "run", "anomaly": "purpose_rank_unknown",
+                              "why": f"whether it is its programme's {reg['purpose']} cannot be read: "
+                                     f"{', '.join(rank['undecided'])} may have been ahead of it at its round "
+                                     f"(SEAL.md section 2, step 3a)"})
         entry["derived"]["executions"] = lines
         if info["why"] == "not_mirrored_before_round":
-            # replay/run.py refuses such a run before anything outcome-revealing; no execution line shows it ran.
+            # replay/run.py refuses such a run before anything outcome-revealing; nothing shows it ran.
             entry.update(carried_out=False, state="void", settled="not_mirrored_before_round")
             continue
+        if executed and not rb.get("unmirrored") and info["mirrored"] is not None and info["mirrored"] >= rt:
+            entry["as_purpose"] = False
+            entry["void_reasons"].append("its registration's mirror had not reached qontinui-dev-notes main before "
+                                         "its round (GitHub's activity record), and it was executed all the same: "
+                                         "carried out, counted and void, and it never takes its purpose (SEAL.md "
+                                         "section 2, step 3a)")
         closure = info["closure"]
         standings = info["standings"]
         entry["derived"]["standing"] = {fid: st.state.value for fid, st in standings.items()}
@@ -824,7 +993,8 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
                                              "body verifies against its first mirror line, so it cannot be "
                                              "checked (SEAL.md section 7)")
         _derive_closing(entry, info, closings=closings, bodies=bodies, cache=cache, anomalies=anomalies,
-                        inputs=inputs, p=p, rp=rp, now=now, tolerate_missing_outputs=excess or rb.get("unmirrored"))
+                        inputs=inputs, p=p, rp=rp, now=now,
+                        tolerate_missing_outputs=excess is True or bool(rb.get("unmirrored")))
     history = inputs.dev_notes_history
     if history and history.get("rewritten"):
         reason = ("qontinui-dev-notes main's history was rewritten (GitHub's activity record: "
@@ -868,16 +1038,6 @@ def _derive_closing(entry: dict, info: dict, *, closings: dict, bodies: _Bodies,
             entry["void_reasons"].append(f"{len(mine_src)} execution lines of it on the {src} beacon are "
                                          "mirrored: a run executes once per source (SEAL.md section 2, 3c)")
     due = rt + rp["run_close_weeks"] * WEEK
-    hinted = {e.get("closing_registration") for e in _cache_entries(cache, rid) if e.get("closing_registration")}
-    for cid in sorted(hinted - set(closings)):
-        got_c = bodies.lookup(cid)
-        if got_c["body"] is None:
-            anomalies.append({"id": cid, "label": None, "anomaly": got_c["missing"], "why": got_c["why"]})
-            continue
-        try:
-            closings[cid] = {"reg": R.parse(got_c["body"]), **got_c}
-        except R.RegistrationError as exc:
-            anomalies.append({"id": cid, "label": None, "anomaly": "unparsed", "why": str(exc)})
     mine = [(cid, c) for cid, c in closings.items() if c["reg"].get("registration") == rid]
     superseded = sorted(cid for cid, c in mine if c["superseded_by"])
     if superseded:
@@ -887,6 +1047,10 @@ def _derive_closing(entry: dict, info: dict, *, closings: dict, bodies: _Bodies,
     served = sorted(((c["created_at"], cid, c) for cid, c in mine if c["from"] == "coord"),
                     key=lambda t: (t[0], t[1]))
     unchecked: list[str] = []
+    if entry["derived"].get("rank_unknown"):
+        unchecked.append(f"whether it takes its purpose is UNKNOWN: registration(s) "
+                         f"{entry['derived'].get('rank_undecided')} may have been ahead of it at its round "
+                         "(SEAL.md section 2, step 3a)")
     kept = []
     nist_decision = None
     if any(c["reg"]["beacon"]["source"] == "nist" for _, c in mine) or "nist" in first_line:
@@ -938,7 +1102,14 @@ def _derive_closing(entry: dict, info: dict, *, closings: dict, bodies: _Bodies,
     if created > due:
         entry["void_reasons"].append(f"its first closing {cid} was posted after round time plus "
                                      f"replay.run_close_weeks (SEAL.md section 7)")
-    checked = R.validate(closing, inputs.context(closing, created, reg, rb["created_at"], rid, p))
+    attest_notes = list((nist_decision or {}).get("attestation_anomalies") or [])
+    checked = R.validate(closing, inputs.context(closing, created, reg, rb["created_at"], rid, p,
+                                                 anomalies=attest_notes))
+    attest_notes = list(dict.fromkeys(attest_notes))
+    if attest_notes:  # other attestations of a verified log's digest: published, never a rejection
+        entry["derived"]["attestation_anomalies"] = attest_notes
+        anomalies.extend({"id": rid, "label": None, "anomaly": "attestation_anomaly", "why": note}
+                         for note in attest_notes)
     entry["derived"]["closing_validation"] = {"void": list(checked), "unchecked": list(checked.unchecked)}
     entry["void_reasons"].extend(checked)
     unchecked.extend(checked.unchecked)
@@ -985,7 +1156,8 @@ def _derive_closing(entry: dict, info: dict, *, closings: dict, bodies: _Bodies,
                                               "closing"], "verdict": "unknown"}
     validity = {"void": list(validity.get("void") or []) + list(entry["void_reasons"]),
                 "unchecked": list(validity.get("unchecked") or []) + unchecked,
-                "verdict": validity.get("verdict")}
+                "verdict": validity.get("verdict"),
+                **({"anomalies": attest_notes} if attest_notes else {})}
     if validity["void"]:
         validity["verdict"] = "void"
     elif validity["unchecked"] and validity["verdict"] == "clean":
@@ -1511,7 +1683,7 @@ def default_inputs(*, artifacts: Path | None, mirror=None, commit: str | None = 
     unread), the attested logs under `--settle-artifacts` (replay.run.attested_log_reader), the drand round
     from the pinned mirrors, the NIST pulse SEAL.md section 4 selects, GitHub's push record of each run
     registration's mirror, read from the ONE activity read `main` made at the recorded commit `commit`
-    (replay.run.mirror_state over `mirror`), that read's history verdict (`history`), and coord's lists of
+    (replay.run.mirror_state over `mirror`; `math.inf` when it shows the mirror never reached main), that read's history verdict (`history`), and coord's lists of
     each run's executions and closings (`reader`). A read that fails gives None: unchecked, never a pass;
     a coord list that fails is UNKNOWN (the derivation refuses)."""
     from seal import drand, nist, schedule
@@ -1526,7 +1698,9 @@ def default_inputs(*, artifacts: Path | None, mirror=None, commit: str | None = 
         runs = None
 
     def attested(run, evaluator):
-        return rr.attested_log_reader(artifacts, evaluator=evaluator)(run)
+        reader = rr.attested_log_reader(artifacts, evaluator=evaluator)
+        data = reader(run)
+        return data, list(reader.anomalies)
 
     def rounds(number):
         try:
@@ -1549,7 +1723,9 @@ def default_inputs(*, artifacts: Path | None, mirror=None, commit: str | None = 
             m = rr.mirror_state(mirror, commit, registration, lambda: activity, contains)
         except Exception:
             return None
-        return m.get("pushed_at") if m.get("state") == "mirrored" else None
+        if m.get("state") == "mirrored":
+            return m.get("pushed_at")
+        return math.inf if m.get("state") == "not_mirrored" else None
 
     executions = rr.CoordExecutions(reader).list if reader is not None else None
     closings = rr.CoordClosingLookup(reader) if reader is not None else None

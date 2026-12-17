@@ -2841,7 +2841,11 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_USAGE
     mirror = dev.sha256 if dev is not None else None
     store = BodyStore(dev)
-    reader = R.CoordFindings()
+    try:
+        reader = R.CoordFindings()
+    except R.CoordError as exc:
+        print(f"replay.run: refused (coord_base): {exc}", file=sys.stderr)
+        return EXIT_USAGE
     if args.settle_provisional:
         try:
             from seal import settle as st

@@ -15,8 +15,10 @@ failing at the base and passing at the head. One run of the check:
 Both sides run with the task's dependencies (prefetched once per task with
 network and mounted read-only, replay.score.DependencyCache, when the executor
 has one; their cache key is in every run's log). The base runs pytest with
-`--noconftest` unless the withheld set carries the head's conftest.py, exactly
-as the scorer does; the head runs its own tree as it is.
+`--noconftest` unless the withheld set carries the head's conftest.py, and so
+does the head (both take `replay.score.pytest_noconftest`, the scorer's own
+decision, so every pytest run of the check has exactly the scorer's flags); the
+head runs its own tree as it is.
 
 A run shows the candidate eligible when both hold. A timeout anywhere shows
 neither. Every run's log is kept, for the dropped candidates' record (SEAL.md
@@ -46,8 +48,8 @@ from pathlib import Path
 
 from replay.census import force_rmtree
 from replay.regress import thresholds
-from replay.score import (DEFAULT_TIMEOUT, DockerExecutor, ImageNotPinned, has_conftest, overlay, run_task_tree,
-                          withheld_for)
+from replay.score import (DEFAULT_TIMEOUT, DockerExecutor, ImageNotPinned, overlay, pytest_noconftest,
+                          run_task_tree, withheld_for)
 from replay.task import Task, load_tasks, truncated_clone
 
 
@@ -64,10 +66,10 @@ def check_once(task: Task, executor, clone: Path, work: Path, timeout: int) -> d
         base_tree = truncated_clone(clone, task.base, holder / "base", depth=1)
         files = withheld_for(task, clone)
         overlay(base_tree, files)
-        base_status, base_runs = run_task_tree(base_tree, task, executor, timeout, deps=deps,
-                                               noconftest=not has_conftest(files))
+        noconftest = pytest_noconftest(files)
+        base_status, base_runs = run_task_tree(base_tree, task, executor, timeout, deps=deps, noconftest=noconftest)
         head_tree = truncated_clone(clone, task.head, holder / "head", depth=1)
-        head_status, head_runs = run_task_tree(head_tree, task, executor, timeout, deps=deps, noconftest=False)
+        head_status, head_runs = run_task_tree(head_tree, task, executor, timeout, deps=deps, noconftest=noconftest)
     finally:
         force_rmtree(holder)
     fails_at_base = base_status == "fail"

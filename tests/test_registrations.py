@@ -1187,3 +1187,27 @@ def test_a_closing_carries_the_runs_validity_by_digest():
     with pytest.raises(R.RegistrationError, match="validity"):
         R.build_closing(registration=RUN_ID, outputs={"a": H}, beacon={"source": "drand", "round": 1, "signature": SIG},
                         validity=dict(validity, verdict="pass"))
+
+
+def test_a_run_whose_attempt_github_does_not_serve_is_unknown_not_void():
+    """A11: a counting candidate whose `run_attempt` GitHub's record serves as null, created no later than
+    any counting run, makes the decision UNKNOWN (never an unreadable run that voids it)."""
+    run, _ = run_reg()
+    rnd = run["round"]
+    open_, _ = schedule.settle_window(rnd, P)
+    good = _settle_log(4, rnd, any_verifies=False)
+    counting = _gh(_settle_entry(4, open_ + 60, rnd, good))
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[dict(counting, run_attempt=None)],
+                          attested_log=lambda r: good, p=P)
+    assert d["state"] == "unknown" and "run_attempt" in d["why"]
+    unknown_first = dict(counting, run_id=3, started_at=iso(open_ + 10), run_attempt=None)
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[unknown_first, counting], attested_log=lambda r: good, p=P)
+    assert d["state"] == "unknown"
+    pending: list = []
+    counted, unreadable = R.counting_settle_runs([dict(counting, run_attempt=None)], RUN_ID, rnd, EVAL,
+                                                 schedule.settle_window(rnd, P), pending)
+    assert counted == [] and unreadable == [] and len(pending) == 1
+    # Created after the first counting run, it decides nothing.
+    later = dict(counting, run_id=9, started_at=iso(open_ + 600), run_attempt=None)
+    assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[later, counting], attested_log=lambda r: good,
+                             p=P)["state"] == "read"

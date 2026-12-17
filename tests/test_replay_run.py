@@ -220,6 +220,33 @@ class FakeOrigin:
         self.lines.append({**R.parse_execution_line(line), "commit": commit})
         return commit
 
+    # As the mirror on origin/main (R.DevNotesMirror) that `head()` serves: the programme's run
+    # registrations, each mirrored with its coord body's sha256; bodies the programme kept.
+    def head(self):
+        return "c" * 40, self
+
+    def ids(self, kind=None):
+        out = [fid for fid, (body, _) in self.prog.bodies.items() if R.parse(body)["kind"] == "run"]
+        return [i for i in out if kind is None or kind == "run"]
+
+    def first(self, fid):
+        if fid not in self.prog.bodies:
+            return None
+        return {"kind": R.parse(self.prog.bodies[fid][0])["kind"], "sha256": self.sha256(fid), "commit": "c" * 40}
+
+    def sha256(self, fid):
+        return R.body_sha256(self.prog.bodies[fid][0]) if fid in self.prog.bodies else None
+
+    def body(self, fid):
+        return self.prog.bodies[fid][0] if fid in self.prog.kept else None
+
+    def committed_at(self, fid):
+        return self.prog.bodies[fid][1] if fid in self.prog.kept else None
+
+    @property
+    def notes(self):
+        return []
+
 
 class MirrorSource:
     """A stand-in for `R.DevNotesMirror`: the bodies the programme kept, each committed when posted."""
@@ -1492,11 +1519,14 @@ def test_an_execution_line_not_shown_on_origin_runs_no_agent_job(world, tmp_path
     with pytest.raises(rr.Refused) as exc:
         if fail == "list":
             class Flaky(FakeOrigin):
-                calls = 0
+                pushed = False
+
+                def append_execution(self, line):
+                    Flaky.pushed = True
+                    return super().append_execution(line)
 
                 def executions(self, registration):
-                    Flaky.calls += 1
-                    if Flaky.calls > 2:  # the read-back after the push fails
+                    if Flaky.pushed:  # the read-back after the push fails
                         raise R.MirrorError("ls-remote failed")
                     return super().executions(registration)
             flaky = Flaky(prog)
@@ -1506,10 +1536,35 @@ def test_an_execution_line_not_shown_on_origin_runs_no_agent_job(world, tmp_path
     if fail == "append":
         assert exc.value.reason == "execution_unmirrored" and exc.value.carried_out is False
         assert rr._exit_for(exc.value) == 2
-    else:  # the line was pushed: the run counts even though no agent job ran
+        assert not (tmp_path / "ledger").exists()
+    else:  # the line was pushed: the run counts even though no agent job ran, recorded closed void (A5)
         assert exc.value.reason == "execution_lookup_unknown" and exc.value.carried_out is True
         assert rr._exit_for(exc.value) == rr.EXIT_RUN_FAILED
-    assert not (tmp_path / "ledger").exists()
+        (entry,) = read_json(tmp_path / "ledger" / "runs.json")["runs"]
+        assert entry["carried_out"] and entry["counted"] and entry["state"] == "void"
+        assert entry["error"]["reason"] == "execution_lookup_unknown"
+        assert entry["validity"]["verdict"] == "void"
+
+
+def test_a_push_that_returned_0_then_failed_counts_the_run_void(world, tmp_path):
+    """A5: once the execution line's push returned 0, a failure afterwards (here, the read-back inside
+    append_execution) is carried out: the ledger entry is opened and closed void, exit 5."""
+    prog = build_programme(world)
+    origin = prog.dev_notes()
+    origin.append_error = rr.ExecutionPushed("d" * 40, "fetch failed after the push")
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, origin=origin, agent=rr.CallableAgent(_no_agent))
+    assert exc.value.carried_out is True and rr._exit_for(exc.value) == rr.EXIT_RUN_FAILED
+    (entry,) = read_json(tmp_path / "ledger" / "runs.json")["runs"]
+    assert entry["state"] == "void" and entry["counted"] and entry["execution_line_commit"] == "d" * 40
+    # A line for (registration, source) found on the new base inside a retry writes nothing: not carried out.
+    prog2 = build_programme(world)
+    origin2 = prog2.dev_notes()
+    origin2.append_error = rr.ExecutionAlreadyMirrored("a line is on the new base")
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog2, tmp_path / "b", origin=origin2, agent=rr.CallableAgent(_no_agent))
+    assert exc.value.reason == "already_executed" and exc.value.carried_out is False
+    assert not (tmp_path / "b" / "ledger").exists()
 
 
 def test_dev_notes_origin_pushes_the_execution_line_and_reads_it_back(world, tmp_path):
@@ -1609,8 +1664,9 @@ def test_the_settle_log_counts_only_when_attested_by_that_runs_first_attempt_fro
         return run
 
     path = tmp_path / "settle-log.json"
-    path.write_bytes(b"{}")
+    path.write_bytes(json.dumps({"github": {"github_run_attempt": "1"}}).encode())
     assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, runner=runner(_attested())) is True
+    assert "--source-ref" not in calls[-1]
     argv = calls[-1]
     for flag, value in (("--repo", "qontinui/qontinui-factory-evals"),
                         ("--signer-workflow", "qontinui/qontinui-factory-evals/.github/workflows/settle.yml"),
@@ -1626,7 +1682,40 @@ def test_the_settle_log_counts_only_when_attested_by_that_runs_first_attempt_fro
     seen = []
     reader = rr.attested_log_reader(tmp_path, verify=lambda p, **kw: seen.append(kw) or True, evaluator=EVAL)
     assert reader({"run_id": 41}) == b"log" and seen == [{"run_id": 41, "evaluator": EVAL}]
+    assert reader({"run_id": 41, "head_branch": "evaluator-1"}) == b"log"
+    assert seen[-1] == {"run_id": 41, "evaluator": EVAL, "tag": "evaluator-1"}
     assert rr.attested_log_reader(tmp_path, verify=lambda p, **kw: True)({"run_id": 41}) is None
+
+
+def test_one_matching_attestation_suffices_and_the_others_are_anomalies(tmp_path):
+    """A3: an attestation of attempt 2 (or of another tag) beside one that matches every pin does not
+    reject the log; it is recorded. The log's own attempt must match; a known tag is passed as
+    --source-ref and pinned on the certificate."""
+    both = _attested(attempt=2) + _attested()
+    notes = []
+    assert rr.attestation_matches(both, run_id=41, evaluator=EVAL, anomalies=notes) is None
+    assert len(notes) == 1 and "attempt 2" in notes[0]
+    assert "attempt 2" in rr.attestation_matches(_attested(attempt=2), run_id=41, evaluator=EVAL)
+    assert "the log says attempt '2'" in rr.attestation_matches(_attested(), run_id=41, evaluator=EVAL,
+                                                                 log_attempt="2")
+    assert rr.attestation_matches(_attested(), run_id=41, evaluator=EVAL, log_attempt="1") is None
+    assert rr.attestation_matches(_attested(), run_id=41, evaluator=EVAL, tag="evaluator-1") is None
+    assert "not the tag" in rr.attestation_matches(_attested(), run_id=41, evaluator=EVAL, tag="evaluator-2")
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(both).encode(), b"")
+    path = tmp_path / "settle-log.json"
+    path.write_bytes(json.dumps({"github": {"github_run_attempt": "1"}}).encode())
+    rr.ATTESTATION_ANOMALIES.clear()
+    assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, tag="evaluator-1", runner=runner) is True
+    assert calls[-1][calls[-1].index("--source-ref") + 1] == "refs/tags/evaluator-1"
+    assert len(rr.ATTESTATION_ANOMALIES) == 1
+    path.write_bytes(json.dumps({"github": {"github_run_attempt": "2"}}).encode())
+    assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, runner=runner) is False
+    path.write_bytes(b"not json")
+    assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, runner=runner) is False
 
 
 # --- round 3: settling a NIST run with no settling read; GitHub's values verbatim (A2, A9) -------------
@@ -1783,3 +1872,219 @@ def test_a_run_mirrored_after_its_round_with_no_execution_is_not_carried_out(cle
     late = verdict.SealInputs(rounds=INPUTS.rounds, mirrored_at=lambda r: RT + 5)
     (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=late)["runs"]
     assert run["carried_out"] is False and run["settled"] == "not_mirrored_before_round"
+
+
+# --- round 4: a programme's runs, ordered by coord's created_at; dev-notes history (A1, A2, A4, A7) -----
+
+
+def _another_run(prog: Prog, offset: float) -> str:
+    """A second registration of the run's purpose in the same programme (its body is the run's), registered
+    `offset` seconds after the run (before it when negative)."""
+    rid = prog.ids["run"]
+    other = str(uuid.uuid4())
+    body, created = prog.bodies[rid]
+    prog.fake.add(other, body, created + offset)
+    prog.bodies[other] = (body, created + offset)
+    return other
+
+
+def test_a_registration_after_the_purposes_limit_is_never_that_purpose(clean):
+    """A1/A2: per purpose the earliest by coord's created_at counts (mirror order is not read): a third
+    calibration is an anomaly, "registered after an earlier calibration, not run", uncounted while no
+    execution of it is shown, and counted void in condition 4 once one is; it is never the calibration."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    second, third = _another_run(prog, 600), _another_run(prog, 1200)
+    mirror = _VerdictMirror(prog, [third, rid, second], [cid])  # mirror order differs from coord's
+    derived = _derive(prog, tmp, mirror, now=DUE + 1)
+    by = {r["registration"]: r for r in derived["runs"]}
+    assert [r["registration"] for r in derived["runs"]] == [rid, second, third]
+    assert by[rid]["as_purpose"] and by[rid]["state"] == "closed"
+    assert by[second]["as_purpose"] and by[second]["state"] == "void"  # carried out, no closing in time
+    t = by[third]
+    assert (t["as_purpose"], t["carried_out"], t["counted"], t["state"]) == (False, False, False, "not_run")
+    (note,) = [a for a in derived["anomalies"] if a["id"] == third]
+    assert "registered after an earlier calibration" in note["why"] and "not run" in note["why"]
+    assert verdict.condition_4(derived, TH, permutations=50)["k"] == 2
+    # Executed all the same: carried out, counted, void, and still not a calibration.
+    prog.dev_notes().lines.append({"registration": third, "execution": "f" * 32, "source": "drand",
+                                   "commit": "d" * 40})
+    derived = _derive(prog, tmp, mirror, now=DUE + 1)
+    t = next(r for r in derived["runs"] if r["registration"] == third)
+    assert (t["as_purpose"], t["carried_out"], t["counted"], t["state"]) == (False, True, True, "void")
+    assert any("registered after an earlier calibration" in v for v in t["void_reasons"])
+    assert verdict.condition_4(derived, TH, permutations=50)["k"] == 3
+    rest = {**derived, "runs": [r for r in derived["runs"] if r["registration"] != rid]}  # rid's outputs aside
+    cals, _ = verdict._calibrations(rest, TH["replay"]["max_calibration_runs"])
+    assert [c["registration"] for c in cals] == [second]
+
+
+def test_a_passing_calibration_registered_after_the_limit_is_not_the_calibration(clean):
+    """A2: two calibrations registered before the one that passed take the purpose: the passing one,
+    executed, is counted void in condition 4 and never serves as the calibration."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    early = [_another_run(prog, -1200), _another_run(prog, -600)]
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [rid, *early], [cid]), now=DUE + 1)
+    run = next(r for r in derived["runs"] if r["registration"] == rid)
+    assert run["as_purpose"] is False and run["carried_out"] and run["counted"] and run["state"] == "void"
+    assert run["derived"]["registered_after"] == early
+    cals, passed = verdict._calibrations(derived, TH["replay"]["max_calibration_runs"])
+    assert rid not in [c["registration"] for c in cals] and passed is None
+
+
+def test_runs_of_another_programme_are_not_read(clean):
+    """A1: only the runs whose freezes name the verdict's definitions registration are read."""
+    prog, tmp, rid = clean["prog"], clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    derived = verdict.derive_ledger(mirror=_VerdictMirror(prog, [rid], [cid]), reader=client(prog.fake),
+                                    thresholds=TH, cache=verdict.load_ledger(tmp / "ledger" / "runs.json"),
+                                    now=RT + 3600, inputs=INPUTS, definitions=str(uuid.uuid4()))
+    assert derived["runs"] == [] and [o["registration"] for o in derived["other_programmes"]] == [rid]
+    mine = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]))
+    assert mine["definitions_registration"] == prog.ids["def"] and len(mine["runs"]) == 1
+
+
+def test_a_rewritten_dev_notes_history_voids_every_run_of_the_programme(clean):
+    """A4: a force push (or an entry off the recorded commit's ancestry) voids and counts every run."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    third = _another_run(prog, 1200)
+    _another_run(prog, 600)
+    hist = {"commit": "c" * 40, "entries": 3, "rewritten": ["entry 2 at 2026-01-02 is a force_push"]}
+    inputs = dataclasses.replace(INPUTS, dev_notes_history=hist)
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [rid, third], [cid]), inputs=inputs)
+    assert derived["runs"] and all(r["carried_out"] and r["counted"] and r["state"] == "void"
+                                   and r["validity"]["verdict"] == "void" for r in derived["runs"])
+    assert any(a["anomaly"] == "dev_notes_history_rewritten" for a in derived["anomalies"])
+    clean_hist = dataclasses.replace(INPUTS, dev_notes_history={**hist, "rewritten": []})
+    run = next(r for r in _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=clean_hist)["runs"]
+               if r["registration"] == rid)
+    assert run["state"] == "closed"
+
+
+def test_a_closing_or_execution_coord_serves_that_the_mirror_lacks_is_published(clean):
+    """A4: coord's lists are cross-checked against the mirror; an unreadable list is UNKNOWN."""
+    prog, tmp, rid = clean["prog"], clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    ghost_exec = {"finding_id": str(uuid.uuid4()), "execution": "9" * 32, "beacon_source": "drand"}
+    inputs = dataclasses.replace(INPUTS, coord_executions=lambda r: [ghost_exec] if r == rid else [],
+                                 coord_closings=lambda r: [cid])
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=inputs)
+    assert [a["anomaly"] for a in derived["anomalies"]] == ["execution_not_mirrored"]
+
+    def broken(_r):
+        raise RuntimeError("coord 503")
+    with pytest.raises(verdict.AnalysisError, match="UNKNOWN"):
+        _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=dataclasses.replace(INPUTS,
+                                                                                         coord_closings=broken))
+    # A run a mirrored execution line names that STATUS.md never mirrored is enumerated, counted and void.
+    p2 = copy.deepcopy(prog)
+    hidden = _another_run(p2, 600)
+
+    class WithLines(_VerdictMirror):
+        def all_executions(self):
+            return list(self.prog.dev_notes().lines)
+    p2.dev_notes().lines.append({"registration": hidden, "execution": "8" * 32, "source": "drand",
+                                 "commit": "d" * 40})
+    derived = _derive(p2, tmp, WithLines(p2, [rid], [cid]), now=DUE + 1)
+    run = next(r for r in derived["runs"] if r["registration"] == hidden)
+    assert run["carried_out"] and run["counted"] and run["state"] == "void"
+    assert any(a["id"] == hidden and a["anomaly"] == "run_not_mirrored" for a in derived["anomalies"])
+
+
+def test_a_calibration_registered_after_the_limit_is_refused_before_arming(world, tmp_path):
+    """A2: replay/run.py refuses (exit 3, nothing spent) a calibration registered after
+    replay.max_calibration_runs others of its programme, and a second verdict registration."""
+    prog = build_programme(world)
+    _another_run(prog, -1200)
+    _another_run(prog, -600)
+    before = len(prog.fake.rows)
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, agent=rr.CallableAgent(_no_agent), http_get=forbid)
+    assert exc.value.reason == "purpose_spent" and rr._exit_for(exc.value) == rr.EXIT_NOT_CARRIED_OUT
+    assert len(prog.fake.rows) == before and not (tmp_path / "ledger").exists() and not prog.dev_notes().lines
+    one = build_programme(world)
+    _another_run(one, -600)  # one earlier calibration: this is the second, allowed
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, one, tmp_path / "one", agent=rr.CallableAgent(_no_agent), now=RT - 1, http_get=forbid)
+    assert exc.value.reason == "round_not_published"
+
+
+def test_a_second_verdict_registration_is_refused_and_an_unreadable_programme_is_unknown(world, tmp_path):
+    prog = build_programme(world, "verdict")
+    _another_run(prog, -600)
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, agent=rr.CallableAgent(_no_agent), http_get=forbid)
+    assert exc.value.reason == "purpose_spent" and "verdict" in exc.value.detail
+
+    class Dark(FakeOrigin):
+        def head(self):
+            raise R.MirrorError("ls-remote failed")
+    lone = build_programme(world, "verdict")
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, lone, tmp_path / "b", origin=Dark(lone), agent=rr.CallableAgent(_no_agent), http_get=forbid)
+    assert exc.value.reason == "purpose_order_unknown" and rr._exit_for(exc.value) == rr.EXIT_USAGE
+
+
+def test_a_reexecuted_run_whose_settling_read_is_unknown_is_unchecked_not_void(clean):
+    """A7: the drand re-execution of a NIST run whose settling read is UNKNOWN (GitHub's runs not read) is an
+    unchecked item (validity unknown), not void; a settling read that shows no verifying mirror voids it."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    origin = prog.dev_notes()
+    first = origin.lines[0]["execution"]
+    origin.lines[:] = [{"registration": rid, "execution": "e" * 32, "source": "nist", "commit": "d" * 40},
+                       {"registration": rid, "execution": first, "source": "drand", "commit": "d" * 40}]
+    mirror = _VerdictMirror(prog, [rid], [cid])
+    (run,) = _derive(prog, tmp, mirror, inputs=verdict.SealInputs(rounds=INPUTS.rounds))["runs"]
+    assert not any("after a NIST execution" in v for v in run["void_reasons"]), run["void_reasons"]
+    assert any("after a NIST execution" in u and "UNKNOWN" in u for u in run["validity"]["unchecked"])
+    assert run["validity"]["verdict"] == "unknown"
+    (run,) = _derive(prog, tmp, mirror, inputs=verdict.SealInputs(rounds=INPUTS.rounds, github_runs=[]))["runs"]
+    assert any("executed on the drand seed after a NIST execution" in v for v in run["void_reasons"])
+
+
+def test_a_stale_lock_is_taken_by_rename_and_compare(tmp_path):
+    """A9: a lock judged stale is removed only when the file renamed aside still holds the judged bytes; a
+    lock another writer took between the judgement and the rename is put back, untouched."""
+    lock = tmp_path / "runs.json.lock"
+    lock.write_bytes(b"old")
+    assert rr._take_stale(lock, b"old") is True and not lock.exists()
+    lock.write_bytes(b"new holder")
+    assert rr._take_stale(lock, b"old") is False and lock.read_bytes() == b"new holder"
+    assert [p.name for p in tmp_path.iterdir()] == ["runs.json.lock"]  # nothing left aside
+    assert rr._take_stale(tmp_path / "gone.lock", b"old") is False
+
+
+def test_a_windows_open_process_failure_is_dead_only_for_error_87():
+    """A9: OpenProcess failing with ERROR_INVALID_PARAMETER means no such process; access denied (5) or
+    any other error says nothing (None), so the lock is judged by its age alone."""
+    assert rr._windows_open_failure(87) is False
+    assert rr._windows_open_failure(5) is None and rr._windows_open_failure(0) is None
+
+
+def test_an_execution_line_a_peer_pushed_during_the_retry_aborts_with_nothing_written(tmp_path):
+    """A5: inside the push's retry loop the new base's STATUS.md is parsed again: a line for the same
+    (registration, source) a peer pushed between this base's read and the push aborts the append with
+    nothing written (`ExecutionAlreadyMirrored`), so no second execution of the seed is ever mirrored."""
+    remote, seed, clone = _bare_and_clone(tmp_path)
+    rid = str(uuid.uuid4())
+    peer = R.execution_mirror_line(rid, "b" * 32, "drand")
+
+    class Raced(rr.DevNotesOrigin):
+        raced = False
+
+        def _git(self, *args, **kw):
+            if args and args[0] == "push" and not Raced.raced:
+                Raced.raced = True
+                _publish_to(seed, {R.STATUS_PATH: peer})  # the peer lands first: this push is rejected
+            return super()._git(*args, **kw)
+    origin = Raced(clone)
+    with pytest.raises(rr.ExecutionAlreadyMirrored):
+        origin.append_execution(R.execution_mirror_line(rid, "a" * 32, "drand"))
+    status = subprocess.run(["git", "-C", str(remote), "show", f"main:{R.STATUS_PATH}"], capture_output=True,
+                            text=True).stdout
+    assert peer in status.splitlines() and ("a" * 32) not in status
+    # Another source's line is still appended.
+    assert origin.append_execution(R.execution_mirror_line(rid, "c" * 32, "nist"))

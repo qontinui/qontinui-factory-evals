@@ -214,7 +214,7 @@ instant_example_offset_g0 = 450981
      again on a new run, up to `replay.max_calibration_runs` in all
      (`THRESHOLDS.toml`). A registration that is void still counts: it spends
      its purpose, and a verdict that needed it reads `unknown`, with reason
-     `void`. Three cases spend nothing, because no seed existed or no session
+     `void`. Four cases spend nothing, because no seed existed or no session
      chose anything:
      - a registration superseded before its round was published is void, and
        its run may be registered again;
@@ -224,7 +224,14 @@ instant_example_offset_g0 = 450981
      - a run seeded from the NIST fallback whose drand round verifies at
        its settling read is run again, under the same registration, on the
        drand seed (section 4). Its NIST outputs are published and decide
-       nothing.
+       nothing;
+     - a run whose registration's mirror (its `STATUS.md` line and its body,
+       step 3c) had not reached qontinui-dev-notes `main` before its round's
+       time, as GitHub's repository activity record for that `main` shows,
+       is not carried out: the run is refused before its beacon is read, and
+       its run may be registered again. A run that was executed all the same
+       (an execution line or closing of it is mirrored, or coord serves one)
+       is carried out, counted and void.
 
      Only the session that posted a registration may supersede it. Coord does
      not enforce that: any session of the tenant can supersede a finding. A
@@ -559,7 +566,7 @@ body's sha256.
   a drand round from a chain other than the pinned one.
 
 A void run is still published, as `void`, with the reason, and it still spends
-its purpose, except in the three cases section 2, step 3a names.
+its purpose, except in the four cases section 2, step 3a names.
 
 **Supersession after the arms can be known, or by another session.** A
 registration superseded by a session other than the one that posted it is a

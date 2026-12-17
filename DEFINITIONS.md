@@ -697,11 +697,15 @@ every run carried out.
    of either cohort's remaining units are `unclassified` (section 7).
 4. **The controls behave as designed** in every run carried out. A run is
    carried out once its round is published while its registration, and every
-   registration it names directly or through a freeze, stands. A run whose
-   registration, or a registration it names, was superseded before its round
-   spends nothing, so it is not carried out (`SEAL.md` section 2, step 3a),
-   and a run whose outputs decide nothing (the NIST case of `SEAL.md`
-   section 4) is not counted. Over the k runs carried out so far:
+   registration it names directly or through a freeze, stands, and its
+   registration's mirror had reached qontinui-dev-notes `main` before the
+   round. A run whose registration, or a registration it names, was
+   superseded before its round spends nothing, so it is not carried out
+   (`SEAL.md` section 2, step 3a); nor is one whose registration's mirror,
+   as GitHub's repository activity record for that `main` shows, had not
+   reached it before its round's time, unless it was executed all the same,
+   when it is carried out and void. A run whose outputs decide nothing (the
+   NIST case of `SEAL.md` section 4) is not counted. Over the k runs carried out so far:
    - the noise arm's rises and falls stay within the
      `replay.noise_arm_count_quantile` quantile of Binomial(k,
      `replay.nominal_rate`);

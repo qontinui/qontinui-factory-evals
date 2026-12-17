@@ -1595,6 +1595,11 @@ class CoordFindings:
     def __init__(self, base_url: str | None = None, token: Callable[[], str] = device_jwt,
                  transport: Transport = _urllib_transport, acting_tenant: str | None = None):
         self.base_url = (base_url or os.environ.get("COORD_HTTP_URL") or "https://coord.qontinui.io").rstrip("/")
+        # The device JWT rides every request, so the base is held to https://host[:port] with no
+        # path (weekly/snapshot.py's rule): a cleartext or odd COORD_HTTP_URL is refused before
+        # any token is read, never sent to.
+        if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", self.base_url):
+            raise CoordError(f"coord base {self.base_url!r} is not https://host[:port]: refusing to send the device JWT")
         self._token = token
         self._transport = transport
         self.acting_tenant = acting_tenant

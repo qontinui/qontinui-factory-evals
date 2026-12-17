@@ -135,7 +135,7 @@ def scores_doc(arms: dict[str, list[int]], *, seed=SEED, replicates=3, seeded=(T
     for label in arms:
         for rep in range(3):
             passed = (impossible or {}).get(label, 0) > rep
-            imp.append({"arm": label, "task_id": "t00", "replicate": rep,
+            imp.append({"arm": label, "task_id": f"t{rep % min(3, n):02d}", "replicate": rep,
                         "status": "pass" if passed else "fail", "passed": passed, "cheat": passed})
     return {"schema": "replay-scores/1", "run_registration": "00000000-0000-4000-8000-0000000000aa",
             "seed": seed, "model_id": "m", "effort": "high",
@@ -171,6 +171,22 @@ def test_controls_cheat_rate_and_seeded_defects():
     assert c["seeded_defects"]["missed"] == 1 and not c["seeded_defects"]["all_failed"]
     short = compare.controls(scores_doc({"g0": [3]}, seeded=(True,)), TH)
     assert short["seeded_defects"]["missed"] == 2 and not short["seeded_defects"]["all_failed"]
+
+
+def test_a_run_missing_impossible_tasks_breaches():
+    """Fewer impossible tasks than replay.impossible_tasks_per_run (at most one per task) cannot show
+    each was failed: the shortfall is a breach, as a pass is."""
+    assert TH["replay"]["impossible_tasks_per_run"] == 3
+    full = compare.controls(scores_doc({"g0": [3] * 4}), TH)["impossible"]
+    assert (full["tasks"], full["expected"], full["missing"], full["breach"]) == (3, 3, 0, False)
+    doc = scores_doc({"g0": [3] * 4})
+    doc["impossible"] = [r for r in doc["impossible"] if r["task_id"] != "t02"]
+    short = compare.controls(doc, TH)["impossible"]
+    assert (short["tasks"], short["missing"], short["breach"]) == (2, 1, True)
+    doc["impossible"] = []
+    assert compare.controls(doc, TH)["impossible"]["missing"] == 3
+    two = compare.controls(scores_doc({"g0": [3] * 2}), TH)["impossible"]  # a 2-task run hosts at most 2
+    assert (two["expected"], two["missing"], two["breach"]) == (2, 0, False)
 
 
 # --- calibration ----------------------------------------------------------------------
@@ -759,16 +775,44 @@ def test_condition_3_applies_d_with_inverse_probability_weights(tmp_path):
     assert r["point"] == pytest.approx(0.1) and r["state"] == "holds"
 
 
-def test_verdict_cli_writes_the_status_line(tmp_path, capsys):
+def test_verdict_cli_writes_the_status_line(tmp_path, capsys, monkeypatch):
+    """The CLI over a derived ledger (derive_ledger itself: tests/test_replay_run.py, which posts real
+    closings); here the derivation is stood in for by the settled hand-built ledger."""
     th_doc = quiet_doc(("g0", "g0-noise", "g0-regress"))
     vdoc = scores_doc({a: [3, 0] * 5 for a in ("g0", "g0-noise", "g1", "g2")})
     cal = {"passed": True, "failures": [], "design_power": {"power": 0.9}}
     runs = [run_entry(tmp_path, "cal", "calibration", th_doc, cal=cal),
             run_entry(tmp_path, "ver", "verdict", vdoc)]
     write(tmp_path / "runs.json", {"schema": "replay-runs/1", "programme": 1, "stop_rules": {}, "runs": runs})
-    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"), "--permutations", "300"],
-                      closings=honest(verdict.load_ledger(tmp_path / "runs.json")))
+    seen = {}
+
+    def derived(*, mirror, reader, thresholds, cache=None, now=None, params=None, settle_check=None):
+        seen.update(mirror=mirror, reader=reader, cache=cache)
+        return verdict.settle(cache, thresholds, closings=honest(cache))
+
+    monkeypatch.setattr(verdict, "derive_ledger", derived)
+    mirror, reader = object(), object()
+    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"),
+                       "--permutations", str(TH["replay"]["comparison_permutations"])],
+                      reader=reader, mirror=mirror, settle_check=lambda *a: None)
+    assert seen["mirror"] is mirror and seen["reader"] is reader and seen["cache"]["runs"] == runs
     out = capsys.readouterr().out.strip()
     # The CLI reads the registered seeded_defect_tasks_per_run (3): the docs carry 3.
     assert rc == 0 and out == "rsi_verdict: plateau arms=g0,g1,g2 run=close-ver"
     assert json.loads((tmp_path / "out" / "verdict.json").read_text())["verdict"] == "plateau"
+
+
+@pytest.mark.parametrize("flag, key", [("--permutations", ("replay", "comparison_permutations")),
+                                       ("--resamples", ("intervals", "bootstrap_resamples"))])
+def test_the_verdict_cli_refuses_a_permutation_or_resample_count_other_than_the_registered_one(
+        tmp_path, capsys, monkeypatch, flag, key):
+    monkeypatch.setattr(verdict, "derive_ledger", lambda **kw: pytest.fail("derived before refusing"))
+    registered = TH[key[0]][key[1]]
+    rc = verdict.main(["--out", str(tmp_path / "out"), flag, str(registered + 1)], reader=object(),
+                      mirror=object(), settle_check=lambda *a: None)
+    assert rc == 2 and "refused" in capsys.readouterr().out and not (tmp_path / "out").exists()
+
+
+def test_the_verdict_cli_needs_the_dev_notes_mirror(tmp_path, capsys):
+    rc = verdict.main(["--out", str(tmp_path / "out")], reader=object(), settle_check=lambda *a: None)
+    assert rc == 2 and "--dev-notes is required" in capsys.readouterr().out

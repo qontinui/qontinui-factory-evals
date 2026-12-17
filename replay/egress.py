@@ -24,11 +24,13 @@ never sees the plaintext.
 build the topology; replay/run.py runs them. The agent's container is given a
 resolver that does not exist (`--dns=DEAD_DNS`, an address of TEST-NET-1,
 RFC 5737, which routes nowhere), so a name lookup from it cannot leave as a DNS
-query either: the proxy resolves the one allowed host itself. Docker engines
-before 26.0 let a container on an `--internal` network resolve external names
-through the daemon's embedded DNS (CVE-2024-29018), so `check_engine` refuses
-an engine older than `MIN_ENGINE_MAJOR` and the run records the version it
-read.
+query either: the proxy resolves the one allowed host itself. Docker's
+security advisory for CVE-2024-29018 (moby; a container on an `--internal`
+network could resolve external names through the daemon's embedded DNS) lists
+it fixed in 26.0.0, 25.0.5 and 23.0.11. `check_engine`
+refuses any engine older than 26 (`MIN_ENGINE_MAJOR`), so the run keeps one
+floor rather than tracking the backported patch releases, and the run records
+the version it read.
 """
 
 from __future__ import annotations
@@ -199,7 +201,7 @@ def check_engine(version: str) -> str:
         raise EngineRefused(f"docker engine version {version!r} is not readable as a number")
     if int(head) < MIN_ENGINE_MAJOR:
         raise EngineRefused(f"docker engine {version} is older than {MIN_ENGINE_MAJOR}.0: its internal networks "
-                            "resolve external names (CVE-2024-29018)")
+                            "could resolve external names before the CVE-2024-29018 fix, and this run keeps one floor of 26.0")
     return version
 
 

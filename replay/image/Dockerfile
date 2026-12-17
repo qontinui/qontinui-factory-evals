@@ -12,17 +12,22 @@
 # Every download is pinned: the base by its index digest (ubuntu
 # noble-20261110), Node and rustup by sha256, the Rust toolchain and Claude
 # Code by version, Python packages by sha256 (--require-hashes). Every pinned
-# version is at least 14 days old when chosen. Both claims were checked on
-# 2026-12-17 (this file was first committed that day): Docker Hub's
-# /v2/repositories/library/ubuntu/tags/noble-20261110 answers digest
-# sha256:73b99939...c4d6a8 (pushed 2026-11-16), the one FROM pins; and the
-# release dates are Node v22.23.5 2026-11-11 (nodejs.org/dist/index.json),
-# rustup 1.29.3 2026-11-03 (Last-Modified of its archive, whose .sha256 is
-# RUSTUP_SHA256), Rust 1.100.1 2026-11-27 (channel-rust-1.100.1.toml date),
-# Claude Code 2.1.335 2026-12-02 (registry.npmjs.org time), and the latest of
-# the 52 PyPI pins in test-requirements.txt and ci/poetry-requirements.txt
-# 2026-11-23 (pypi.org/pypi/<name>/<version>/json upload_time), all on or
-# before 2026-12-03. apt packages come from the
+# version is at least 14 days old when chosen. The dates below were read on
+# 2026-12-17 (this file was first committed that day); each line names the
+# command that re-derives it:
+#   ubuntu noble-20261110 digest sha256:73b99939...c4d6a8, pushed 2026-11-16 (the one FROM pins):
+#     curl -s https://hub.docker.com/v2/repositories/library/ubuntu/tags/noble-20261110
+#   Node v22.23.5, 2026-11-11:
+#     curl -s https://nodejs.org/dist/index.json | jq '.[] | select(.version=="v22.23.5") | .date'
+#   rustup 1.29.3, 2026-11-03 (its archive's Last-Modified; the .sha256 beside it is RUSTUP_SHA256):
+#     curl -sI https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+#   Rust 1.100.1, 2026-11-27:
+#     curl -s https://static.rust-lang.org/dist/channel-rust-1.100.1.toml | grep -m1 '^date'
+#   Claude Code 2.1.335, 2026-12-02:
+#     npm view @anthropic-ai/claude-code@2.1.335 time --json | jq '."2.1.335"'
+#   the 52 PyPI pins in test-requirements.txt and ci/poetry-requirements.txt, latest 2026-11-23:
+#     curl -s https://pypi.org/pypi/<name>/<version>/json | jq '.urls[].upload_time'
+# all on or before 2026-12-03. apt packages come from the
 # base's Ubuntu archive at build time and are not pinned by version: the
 # image digest is what pins them.
 #

@@ -438,6 +438,49 @@ def freeze(role: str, week_start: int, p: dict, gh: GitHub, now: Callable[[], fl
     return log
 
 
+# --- GitHub's record of this workflow's own runs (SEAL.md section 4) -----------------------
+
+EVALS_FULL_NAME = "qontinui/qontinui-factory-evals"
+SETTLE_WORKFLOW = "settle.yml"
+
+
+def github_settle_runs(http_get: HttpGet = default_http_get, token: str | None = None) -> list[dict]:
+    """Every workflow_dispatch run of this repository's settle workflow, as GitHub records it, every page
+    followed, each normalised by `seal.registrations.github_settle_run`.
+
+    `GET /repos/qontinui/qontinui-factory-evals/actions/workflows/settle.yml/runs?event=workflow_dispatch`
+    (repository fixed here, never an input). Any answer but 200 with a `workflow_runs` list raises
+    FreezeBreak: an unread record is UNKNOWN, never empty.
+    """
+    from seal.registrations import github_settle_run
+
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": "qontinui-factory-evals-settle/1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url: str | None = (f"{API}/repos/{EVALS_FULL_NAME}/actions/workflows/{SETTLE_WORKFLOW}/runs?"
+                       + urllib.parse.urlencode({"event": "workflow_dispatch", "per_page": PER_PAGE}))
+    out: list[dict] = []
+    pages = 0
+    while url is not None:
+        if not url.startswith(API + "/") or pages >= MAX_PAGES:
+            raise FreezeBreak(f"refused to follow {url}")
+        status, response_headers, body = http_get(url, headers)
+        pages += 1
+        if status != 200:
+            raise FreezeBreak(f"GitHub answered {status} for {url}")
+        try:
+            doc = json.loads(body)
+        except json.JSONDecodeError as e:
+            raise FreezeBreak(f"GitHub answered {url} with no JSON") from e
+        runs = doc.get("workflow_runs") if isinstance(doc, dict) else None
+        if not isinstance(runs, list):
+            raise FreezeBreak(f"GitHub answered {url} with no workflow_runs list")
+        out.extend(github_settle_run(r) for r in runs)
+        url = next_link(response_headers.get("link"))
+    return out
+
+
 def item_commit(item: dict) -> str:
     """The commit a log item puts on `main`: an entry's `after`, or the bridged commit."""
     return item["after"] if item["type"] == "entry" else item["commit"]

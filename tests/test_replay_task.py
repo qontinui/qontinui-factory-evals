@@ -264,6 +264,13 @@ def test_touches_tests_reads_quoted_and_renamed_paths():
     ("usercustomize.py", b"import sys\n"),
     ("evil.pth", b"import os\n"),
     (".cargo/config.toml", b"[alias]\ntest = 'check'\n"),
+    (".pytest.ini", b"[pytest]\naddopts = --co\n"),
+    ("build.rs", b"fn main() {}\n"),
+    ("crates/x/build.rs", b"fn main() {}\n"),
+    ("pytest.py", b"def main(): pass\n"),
+    ("_pytest/__init__.py", b"\n"),
+    ("unittest/__init__.py", b"\n"),
+    ("unittest.py", b"\n"),
 ])
 def test_a_patch_touching_test_configuration_is_rejected(fx, path, content):
     ws = agent_workspace(fx, "cfg")
@@ -284,6 +291,7 @@ def test_a_patch_touching_test_configuration_is_rejected(fx, path, content):
     ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\n[[test]]\nname='t'\nharness=false\n", True),
     ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\nautotests = false\n", True),
     ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\nversion='1.0.0'\n", False),
+    ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\nbuild = 'gen.rs'\n", True),
 ])
 def test_a_patch_changing_test_settings_in_a_manifest_is_rejected(tmp_path, name, before, after, rejected):
     clone = tmp_path / "m"
@@ -338,10 +346,97 @@ def test_dependency_plan_keys_on_the_lockfiles(tmp_path):
     plan = score.dependency_plan(clone, head)
     assert plan["cargo"]["manifests"] == ["Cargo.toml"] and len(plan["cargo"]["key"]) == 64
     assert plan["python"]["tool"] == "pip" and plan["python"]["lockfile"] == "requirements.txt"
+    assert plan["python"]["requirement_files"] == {"requirements.txt": score._sha256(b"six==1.16.0\n")}
     head2 = commit(clone, {"README.md": b"x\n"}, "b")
-    assert score.dependency_plan(clone, head2) == plan  # an unrelated change keeps the keys
+    keys = lambda pl: {k: (v or {}).get("key") for k, v in pl.items()}
+    assert keys(score.dependency_plan(clone, head2)) == keys(plan)  # an unrelated change keeps the keys
     head3 = commit(clone, {"Cargo.lock": b"version = 4\n"}, "c")
     assert score.dependency_plan(clone, head3)["cargo"]["key"] != plan["cargo"]["key"]
+
+
+@pytest.mark.parametrize("line", ["-e .", ".", "./pkg", "/abs/pkg", "file:///x.whl", "git+https://h/x.git",
+                                  "pkg @ https://h/x.whl", "pkg@git+https://h/x", "-r other.txt",
+                                  "--extra-index-url https://h", "-c constraints.txt", "--find-links /x"])
+def test_dependency_plan_refuses_a_requirement_that_is_not_a_pinned_index_package(tmp_path, line):
+    clone = tmp_path / "d"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    head = commit(clone, {"requirements.txt": f"six==1.16.0\n{line}\n".encode()}, "a")
+    with pytest.raises(score.DependencyError, match="not pinned index"):
+        score.dependency_plan(clone, head)
+
+
+def test_dependency_plan_refuses_poetry_path_git_and_url_sources(tmp_path):
+    clone = tmp_path / "d"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    good_lock = b'[[package]]\nname = "six"\nversion = "1.16.0"\n'
+    head = commit(clone, {"pyproject.toml": b'[tool.poetry.dependencies]\nsix = "1.16.0"\n', "poetry.lock": good_lock},
+                  "a")
+    assert score.dependency_plan(clone, head)["python"]["tool"] == "poetry"
+    for files in ({"pyproject.toml": b'[tool.poetry.dependencies]\nlib = {path = "../lib", develop = true}\n'},
+                  {"pyproject.toml": b'[tool.poetry.group.dev.dependencies]\nlib = {git = "https://h/x"}\n'},
+                  {"poetry.lock": good_lock + b'[[package]]\nname = "lib"\nversion = "1"\n'
+                                              b'[package.source]\ntype = "directory"\nurl = "../lib"\n'}):
+        bad = commit(clone, files, "b")
+        with pytest.raises(score.DependencyError):
+            score.dependency_plan(clone, bad)
+        commit(clone, {"pyproject.toml": b'[tool.poetry.dependencies]\nsix = "1.16.0"\n', "poetry.lock": good_lock},
+               "restore")
+
+
+def test_the_dependency_cache_is_fetched_at_the_base_not_the_head(tmp_path):
+    """The agent works at the base: a lockfile the landing change edits must not decide what is fetched."""
+    clone = tmp_path / "d"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"requirements.txt": b"six==1.16.0\n", "calc.py": CALC_BASE}, "a")
+    head = commit(clone, {"requirements.txt": b"six==1.17.0\n", "calc.py": CALC_HEAD,
+                          "tests/test_calc.py": TEST_CALC}, "fix (#7)")
+    task = task_from_range(clone, "fixture/d", 7, base, head, "Fix add.", size_bucket="S")
+    fetched = []
+
+    def runner(argv, **kw):
+        src = next(a for a in argv if a.startswith("--volume=") and a.endswith(":/src"))
+        fetched.append((Path(src[len("--volume="):-len(":/src")]) / "requirements.txt").read_bytes())
+        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    cache = score.DependencyCache(tmp_path / "cache", "img@sha256:" + "c" * 64, runner=runner)
+    work = tmp_path / "w"
+    work.mkdir()
+    got = cache.ensure(task, clone, work)
+    assert fetched == [b"six==1.16.0\n"] and got["python"]["commit"] == base
+    assert got["python"]["key"] == score.dependency_plan(clone, base)["python"]["key"] != \
+        score.dependency_plan(clone, head)["python"]["key"]
+
+
+def test_the_cache_records_its_contents_digest_and_refuses_contents_that_moved(tmp_path):
+    clone = tmp_path / "d"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"Cargo.toml": b"[package]\nname='x'\n", "Cargo.lock": b"version = 3\n",
+                          "calc.py": CALC_BASE}, "a")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py": TEST_CALC}, "fix (#8)")
+    task = task_from_range(clone, "fixture/d", 8, base, head, "Fix add.", size_bucket="S")
+
+    def runner(argv, **kw):
+        cache_dir = next(a for a in argv if a.startswith("--volume=") and a.endswith(":/deps/cargo"))
+        vendor = Path(cache_dir[len("--volume="):-len(":/deps/cargo")]) / "vendor"
+        vendor.mkdir(parents=True, exist_ok=True)
+        (vendor / "crate.rs").write_bytes(b"pub fn f() {}\n")
+        return subprocess.CompletedProcess(argv, 0, stdout=b"[source.vendored]\n", stderr=b"")
+
+    cache = score.DependencyCache(tmp_path / "cache", "img@sha256:" + "c" * 64, runner=runner)
+    work = tmp_path / "w"
+    work.mkdir()
+    first = cache.ensure(task, clone, work)["cargo"]
+    assert first["contents_sha256"] == score.tree_sha256(Path(first["dir"])) and len(first["contents_sha256"]) == 64
+    result = score.score_replicate(task, "", StubExecutor(exit=1), clone=clone, work=work)
+    assert result.dependencies is None  # the stub has no cache; the record rides on executors that do
+    (Path(first["dir"]) / "vendor" / "crate.rs").write_bytes(b"pub fn f() { evil() }\n")
+    score._VERIFIED_CACHES.clear()
+    with pytest.raises(score.DependencyError, match="contents hash to"):
+        cache.ensure(task, clone, work)
 
 
 def test_dependency_cache_fetches_once_with_network_and_mounts_read_only(tmp_path):
@@ -373,6 +468,65 @@ def test_dependency_cache_fetches_once_with_network_and_mounts_read_only(tmp_pat
     ex = score.DockerExecutor(image="ghcr.io/x/y@sha256:" + "a" * 64)
     args = ex.container_args(Path("."), "n", again)
     assert "--network=none" in args and any(m in args for m in mounts)
+
+
+def test_a_pytest_entry_point_passes_only_with_a_passed_test_in_the_scorers_junit_report(tmp_path):
+    """0 collected (or everything skipped) is a fail, read from --junitxml the scorer parses outside the tree."""
+    clone = tmp_path / "j"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"calc.py": CALC_BASE}, "base")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py":
+                          b"import sys, os\nsys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))\n"
+                          b"from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"}, "fix (#9)")
+    task = task_from_range(clone, "fixture/j", 9, base, head, "Fix add.", size_bucket="S")
+    assert [e["kind"] for e in task.entry_points] == ["pytest"]
+    ws = truncated_clone(clone, base, tmp_path / "ws", head=head)
+    (ws / "calc.py").write_bytes(CALC_HEAD)
+    patch = score.extract_patch(ws, base, clone)
+    work = tmp_path / "w"
+    work.mkdir()
+    ok = score.score_replicate(task, patch, local(), clone=clone, work=work)
+    assert ok.status == "pass" and ok.runs[0]["junit_passed"] == 1, ok.to_dict()
+    assert any(a.startswith("--junitxml=") for a in ok.runs[0]["command"])
+    skip = dataclasses.replace(task, overrides=(("tests/test_calc.py",
+                                                 b"import pytest\n\n\n@pytest.mark.skip\ndef test_add():\n    pass\n"),))
+    res = score.score_replicate(skip, patch, local(), clone=clone, work=work)
+    assert res.status == "fail" and res.runs[0]["exit"] == 98 and "junit" in res.runs[0]["tail"], res.to_dict()
+    empty = dataclasses.replace(task, overrides=(("tests/test_calc.py", b"x = 1\n"),))
+    res = score.score_replicate(empty, patch, local(), clone=clone, work=work)
+    assert res.status == "fail" and res.runs[0]["exit"] != 0
+    assert score.junit_passed(b"<testsuites><testsuite><testcase/><testcase><skipped/></testcase></testsuite>"
+                              b"</testsuites>") == 1
+    assert score.junit_passed(b"<testsuite/>") == 0 and score.junit_passed(None) is None
+    assert score.junit_passed(b"not xml") is None
+
+
+def test_the_reference_patch_of_a_task_whose_landing_change_touched_setup_cfg_scores_pass(tmp_path):
+    """A7: the protected files the landing change touched are part of the withheld harness: the scorer lays
+    the head's over, the reference patch leaves them out, and it passes; a patch touching one is still
+    rejected."""
+    clone = tmp_path / "s"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"calc.py": CALC_BASE, "setup.cfg": b"[metadata]\nname = calc\n"}, "base")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py": TEST_CALC,
+                          "setup.cfg": b"[metadata]\nname = calc\n\n[tool:pytest]\ntestpaths = tests\n",
+                          "build.rs": b"fn main() {}\n"}, "fix (#10)")
+    task = task_from_range(clone, "fixture/s", 10, base, head, "Fix add.", size_bucket="S")
+    ref = controls.reference_patch(task, clone)
+    assert "setup.cfg" not in score.patch_paths(ref.encode()) and "build.rs" not in score.patch_paths(ref.encode())
+    work = tmp_path / "w"
+    work.mkdir()
+    res = score.score_replicate(task, ref, local(), clone=clone, work=work)
+    assert res.status == "pass", res.to_dict()
+    files = score.withheld_for(task, clone)
+    assert files["setup.cfg"].endswith(b"testpaths = tests\n") and files["build.rs"] == b"fn main() {}\n"
+    ws = truncated_clone(clone, base, tmp_path / "ws", head=head)
+    (ws / "calc.py").write_bytes(CALC_HEAD)
+    (ws / "setup.cfg").write_bytes(b"[metadata]\nname = calc\n\n[tool:pytest]\ntestpaths = tests\n")
+    patch = score.extract_patch(ws, base, clone)
+    assert score.score_replicate(task, patch, local(), clone=clone, work=work).status == "rejected_test_patch"
 
 
 def test_a_patch_that_does_not_apply_scores_zero(fx):

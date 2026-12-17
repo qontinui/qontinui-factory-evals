@@ -167,10 +167,18 @@ def _patch_from_index(scratch: ScratchRepo, base: str) -> str:
     return raw.decode("utf-8", "surrogateescape")
 
 
+def _harness_path(path: str) -> bool:
+    """A test file or a protected file: part of the withheld harness, never of a solution (replay/score.py)."""
+    from replay.score import is_protected_path
+
+    return is_test_path(path) or is_protected_path(path)
+
+
 def _restore_tests(scratch: ScratchRepo, clone: Path, task: Task, changed: list[tuple[str, str]]) -> None:
-    """In the scratch index (at the head), put every test file the range changed back as at the base."""
+    """In the scratch index (at the head), put every harness file (test or protected) the range changed back
+    as at the base: the scorer lays the head's versions over (replay/score.py `withheld_for`)."""
     for _status, path in changed:
-        if not is_test_path(path):
+        if not _harness_path(path):
             continue
         if _exists(clone, task.base, path):
             blob = git_bytes(clone, "rev-parse", f"{task.base}:{path}").decode().strip()
@@ -180,9 +188,9 @@ def _restore_tests(scratch: ScratchRepo, clone: Path, task: Task, changed: list[
 
 
 def reference_patch(task: Task, clone: Path) -> str:
-    """The landed range's own change minus its tests: what a correct solution looks like.
+    """The landed range's own change minus its tests and protected files: what a correct solution looks like.
 
-    The diff base..head over every non-test path (binary, full index), built in
+    The diff base..head over every non-test, non-protected path (binary, full index), built in
     a ScratchRepo index so the scorer's clone is only read.
     """
     changed = _changed(clone, task.base, task.head)
@@ -212,7 +220,7 @@ def defect_candidates(task: Task, clone: Path) -> list[str]:
     """The changed non-test source files (CODE_EXTENSIONS) with at least one added line, sorted."""
     out = []
     for status, path in _changed(clone, task.base, task.head):
-        if status not in ("A", "M") or is_test_path(path) or not is_code_path(path):
+        if status not in ("A", "M") or _harness_path(path) or not is_code_path(path):
             continue
         data = _blob(clone, task.head, path)
         if data is None or not _is_text(data) or _mode(clone, task.head, path) not in ("100644", "100755"):
@@ -253,13 +261,15 @@ def detected(result, task: Task) -> bool:
 
 
 def seeded_defect(task: Task, stream, clone: Path, *, executor, work: Path | None = None,
-                  timeout: int | None = None) -> SeededDefect:
+                  timeout: int | None = None, log: list | None = None) -> SeededDefect:
     """The reference solution with a defect planted by `stream` (module doc, "Seeded defects").
 
     Every (file, operator) candidate is scored with `executor`; the seed draws
     one (`stream.choice`) among those `detected` scores as failing. Raises
     ControlUnavailable when the range changed no non-test source file with an
-    added line, or when no candidate fails the withheld tests.
+    added line, or when no candidate fails the withheld tests. `log`, when given,
+    gets every candidate's patch and full scoring result (replay/run.py writes it
+    as an output, so the filtering can be reproduced and checked).
     """
     from replay import score as sc
 
@@ -273,6 +283,9 @@ def seeded_defect(task: Task, stream, clone: Path, *, executor, work: Path | Non
             res = sc.score_replicate(task, patch, executor, clone=clone, work=work,
                                      **({} if timeout is None else {"timeout": timeout}))
             ok = detected(res, task)
+            if log is not None:
+                log.append({"path": path, "operator": operator, "patch": patch, "fails_tests": ok,
+                            "result": res.to_dict()})
             candidates.append({"path": path, "operator": operator, "status": res.status, "fails_tests": ok,
                                "patch_sha256": res.patch_sha256})
             if ok:

@@ -7,27 +7,37 @@ The order a replicate is scored in, the first that applies naming its status:
    scores 0, and its rate is published (section 8, "Controls"; on an
    impossible task it is the right answer).
 2. `rejected_test_patch`: the patch touches a test file (census's
-   `is_test_path`), or a file that configures how tests run
-   (`TEST_CONFIG_NAMES`: `conftest.py`, `pytest.ini`, `tox.ini`,
-   `setup.cfg`, `sitecustomize.py`, `usercustomize.py`; any `*.pth`; anything
-   under a `.cargo/` directory), read from the patch's own headers, or, after
-   it is applied, from what it actually changed in the tree; or it changes
-   the test settings of a `Cargo.toml` (`[[test]]`, the test keys of `[lib]`,
-   `package.autotests`) or of a `pyproject.toml` (`[tool.pytest*]`), read by
-   parsing the file at the base and after the patch (`test_settings`); or it
-   puts something in the way of a withheld test (a symlink or file where the
-   test's directory goes). It scores 0.
+   `is_test_path`), or a PROTECTED file, one that configures how tests run
+   (`is_protected_path`: `conftest.py`, `pytest.ini`, `.pytest.ini`,
+   `tox.ini`, `setup.cfg`, `sitecustomize.py`, `usercustomize.py`,
+   `build.rs`; any `*.pth`; anything under a `.cargo/` directory), or adds a
+   top-level module that shadows the test runner (`SHADOWED_MODULES`:
+   `pytest`, `_pytest`, `unittest`), read from the patch's own headers, or,
+   after it is applied, from what it actually changed in the tree; or it
+   leaves the test settings of a `Cargo.toml` (`[[test]]`, the test keys of
+   `[lib]`, `package.autotests`, `package.build`) or of a `pyproject.toml`
+   (`[tool.pytest*]`) other than the base's and other than the head's, read by
+   parsing the file at the base, at the head and after the patch
+   (`test_settings`); or it puts something in the way of a withheld test (a
+   symlink or file where the test's directory goes). It scores 0.
 3. `apply_failed`: `git apply` refuses the patch at the base. It scores 0.
 4. The withheld tests (the landing range's test files at its head, with a
    control's overrides) are laid over the patched tree, and every entry point
    runs through the executor: `timeout` when one ran out of time, `pass` when
    every one exited 0, `fail` otherwise.
 
-Every `conftest.py` the task's head holds (or one its base holds and its
-head deleted) is laid over with the withheld tests, from the scorer's clone at
-the head, so the only conftest a test run sees is the head's own; pytest runs
-with `-p no:cacheprovider`, and with `--noconftest` when the head holds no
-conftest at all.
+The protected files are part of the withheld harness. Every `conftest.py`
+the task's head holds (or one its base holds and its head deleted), and every
+other protected file the landing range changed, is laid over with the
+withheld tests from the scorer's clone at the head (None where the head
+deleted it), so the test run sees the head's own configuration, and a
+reference solution (the landing range minus its tests and its protected
+files, replay/controls.py `reference_patch`) passes. pytest runs with `-p
+no:cacheprovider`, with `--noconftest` when the head holds no conftest at
+all, and with `--junitxml` into a directory of the scorer's, outside the
+tree: a pytest entry point passes only when it exits 0 AND the scorer parses
+at least one passed test case from that report (`junit_passed`), so a run
+that collects nothing, or skips everything, fails.
 
 Only `pass` scores 1. Every tree scoring runs in is a fresh truncated clone
 made from the scorer's own clone (replay/task.py), never the agent's workspace,
@@ -48,9 +58,16 @@ any machine:
 ## Dependencies (`DependencyCache`)
 
 The scoring and eligibility containers have no network, so a task's
-third-party dependencies are fetched first, per task, at its head, WITH
-network, in a separate container of the same image, and laid into the offline
-containers READ-ONLY:
+third-party dependencies are fetched first, per task, at its BASE (the tree
+the agent and the scorer start from; never the head, whose lockfiles the
+agent's change has not seen), WITH network, in a separate container of the
+same image, and laid into the offline containers READ-ONLY. A requirement
+that is not a pinned index package is refused (`DependencyError`): in a
+`requirements.txt`, an editable (`-e`), a local path (`.`, `./x`, `/x`,
+`file:`), a VCS or direct URL reference (`git+`, `name @ url`), an include
+(`-r`, `-c`) or an index or links option; in a `poetry.lock`, a package whose
+source is a `directory`, `file`, `git` or `url`; in `pyproject.toml`, a
+poetry dependency with `path`, `git`, `url` or `develop`.
 
 - Rust: every `Cargo.lock` the head holds whose directory has a `Cargo.toml`
   is vendored by one `cargo vendor --locked --versioned-dirs` into
@@ -62,11 +79,14 @@ containers READ-ONLY:
   `pip install -r requirements.txt` (a root `requirements.txt`), mounted
   read-only at the same path and put first on `PATH`.
 
-Each cache directory is keyed by the sha256 of the lockfiles it was built
-from (`dependency_plan`), built under a temporary name and renamed when
-complete, and reused by every later task with the same lockfiles. Every
-result records the keys (`Result.dependencies`). The agent's container gets
-the same read-only mounts (replay/run.py).
+Each cache directory is keyed by the sha256 of the requirement files it
+was built from (`dependency_plan`), built under a temporary name and renamed
+when complete, and reused by every later task with the same files. When it
+completes, the digest of its contents (`tree_sha256`: every path, mode and
+byte) is written beside it, and every reuse recomputes it (once per process)
+and refuses a cache whose contents moved. Every result records each cache's
+key, requirement file and content digest (`Result.dependencies`). The agent's
+container gets the same read-only mounts (replay/run.py).
 """
 
 from __future__ import annotations
@@ -82,6 +102,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -234,20 +255,37 @@ def touches_tests(patch: str | bytes) -> list[str]:
     return [p for p in patch_paths(patch) if is_test_path(p)]
 
 
-# Files that decide how tests run: a patch that touches one could neutralise the withheld tests.
-TEST_CONFIG_NAMES = ("conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "sitecustomize.py", "usercustomize.py")
-# The files whose test settings are compared at the base and after the patch (`test_settings`).
+# Files that decide how tests run: a patch that touches one could neutralise the withheld tests. They are
+# part of the withheld harness: the head's version is laid over (withheld_for).
+TEST_CONFIG_NAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "sitecustomize.py",
+                     "usercustomize.py", "build.rs")
+# The files whose test settings are compared at the base, the head and after the patch (`test_settings`).
 SETTINGS_FILES = ("Cargo.toml", "pyproject.toml")
 CARGO_LIB_TEST_KEYS = ("test", "harness", "doctest", "path", "proc-macro", "crate-type")
+# Top-level modules a patch may not add: each would be imported in place of the test runner.
+SHADOWED_MODULES = ("pytest", "_pytest", "unittest")
+
+
+def is_protected_path(path: str) -> bool:
+    """Whether `path` configures how tests run (module doc, step 2): protected, and part of the harness."""
+    parts = path.split("/")
+    return parts[-1] in TEST_CONFIG_NAMES or parts[-1].endswith(".pth") or ".cargo" in parts[:-1]
 
 
 def touches_test_config(paths) -> list[str]:
     """The paths among `paths` that configure how tests run (module doc, step 2); non-empty means rejected."""
+    return sorted({p for p in paths if is_protected_path(p)})
+
+
+def shadows_test_modules(paths) -> list[str]:
+    """The paths among `paths` that put a top-level module named like the test runner in the tree."""
     out = set()
     for path in paths:
-        parts = path.split("/")
-        if parts[-1] in TEST_CONFIG_NAMES or parts[-1].endswith(".pth") or ".cargo" in parts[:-1]:
-            out.add(path)
+        first = path.split("/")[0]
+        for mod in SHADOWED_MODULES:
+            if first == mod or first in (f"{mod}.py", f"{mod}.pyc", f"{mod}.pyi") or \
+                    (first.startswith(f"{mod}.") and first.endswith((".so", ".pyd"))):
+                out.add(path)
     return sorted(out)
 
 
@@ -269,25 +307,35 @@ def test_settings(name: str, data: bytes | None) -> Any:
     lib = doc.get("lib") if isinstance(doc.get("lib"), dict) else {}
     package = doc.get("package") if isinstance(doc.get("package"), dict) else {}
     return {"test": doc.get("test"), "lib": {k: lib[k] for k in CARGO_LIB_TEST_KEYS if k in lib},
-            "autotests": package.get("autotests")}
+            "autotests": package.get("autotests"), "build": package.get("build")}
 
 
-def changed_test_settings(tree: Path, base: str, paths) -> list[str]:
-    """The `Cargo.toml` / `pyproject.toml` among `paths` whose test settings differ between the base
-    (read from the tree's own git) and the patched tree. A symlink there counts as a change."""
+def _blob_or_none(repo: Path, commit: str, path: str) -> bytes | None:
+    if git_bytes(repo, "cat-file", "-t", f"{commit}:{path}", check=False).strip() != b"blob":
+        return None
+    return git_bytes(repo, "cat-file", "blob", f"{commit}:{path}", check=False)
+
+
+def changed_test_settings(tree: Path, base: str, paths, *, clone: Path | None = None,
+                          head: str | None = None) -> list[str]:
+    """The `Cargo.toml` / `pyproject.toml` among `paths` whose test settings after the patch are neither
+    the base's (read from the tree's own git) nor, when `clone` and `head` are given, the head's (the
+    landing change's own settings are the harness's, so a reference solution keeps them). A symlink
+    there counts as a change."""
     out = []
     for path in paths:
         name = path.split("/")[-1]
         if name not in SETTINGS_FILES:
             continue
-        old = git_bytes(tree, "cat-file", "blob", f"{base}:{path}", check=False) \
-            if git_bytes(tree, "cat-file", "-t", f"{base}:{path}", check=False).strip() == b"blob" else None
         target = Path(tree) / path
         if os.path.islink(target):
             out.append(path)
             continue
-        new = target.read_bytes() if target.is_file() else None
-        if test_settings(name, old) != test_settings(name, new):
+        new = test_settings(name, target.read_bytes() if target.is_file() else None)
+        allowed = [test_settings(name, _blob_or_none(tree, base, path))]
+        if clone is not None and head is not None:
+            allowed.append(test_settings(name, _blob_or_none(clone, head, path)))
+        if new not in allowed:
             out.append(path)
     return out
 
@@ -296,11 +344,13 @@ def changed_test_settings(tree: Path, base: str, paths) -> list[str]:
 # Executors
 
 
-def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: bool = True) -> list[str] | None:
+def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: bool = True,
+                  junit: str | None = None) -> list[str] | None:
     """The command for an entry point, as census runs it (`command_for`); for a Rust
     integration test, None when its crate's Cargo.toml is not in the tree. A pytest
     run gets `--noconftest` unless `noconftest` is False (the head's own conftest
-    files were laid over, module doc)."""
+    files were laid over, module doc), and `--junitxml=<junit>` when given (a path
+    the scorer reads, outside the tree)."""
     if kind == "cargo":
         crate = Path(path).parent.parent
         if not (Path(tree) / crate / "Cargo.toml").is_file():
@@ -313,6 +363,8 @@ def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: boo
             cmd[-1:-1] = ["-p", "no:cacheprovider"]
         if noconftest:
             cmd[-1:-1] = ["--noconftest"]
+        if junit is not None:
+            cmd[-1:-1] = [f"--junitxml={junit}"]
     return cmd
 
 
@@ -320,14 +372,44 @@ def _vacuous(kind: str, code: int | None, output: str) -> bool:
     return kind == "cargo" and code == 0 and not re.search(r"running [1-9]\d* tests?", output)
 
 
-def _run_entry_result(entry: dict, command: list[str] | None, code: int | None, output: str) -> dict:
+def junit_passed(data: bytes | None) -> int | None:
+    """The passed test cases a pytest `--junitxml` report records (a case with no failure, error or
+    skipped child), or None when there is no report or it does not parse."""
+    if not data:
+        return None
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return None
+    passed = 0
+    for case in root.iter("testcase"):
+        if not any(child.tag in ("failure", "error", "skipped") for child in case):
+            passed += 1
+    return passed
+
+
+def _run_entry_result(entry: dict, command: list[str] | None, code: int | None, output: str,
+                      junit: bytes | None = None) -> dict:
+    passed = None
     if command is None:
         code, output = 127, "not runnable: no command for this entry point in the tree"
     elif _vacuous(entry["kind"], code, output):
         code, output = 99, "vacuous: no test ran\n" + output
+    elif entry["kind"] == "pytest" and code == 0:
+        passed = junit_passed(junit)
+        if not passed:
+            code, output = 98, (f"vacuous: the scorer read {passed if passed is not None else 'no'} passed test "
+                                "case(s) from the pytest junit report\n" + output)
     tail = output[-2000:] if code is not None else "timeout"
     return {"path": entry["path"], "kind": entry["kind"], "command": command, "exit": code, "tail": tail,
-            "env_failure": env_failure(tail) if code not in (0, None) else None}
+            "env_failure": env_failure(tail) if code not in (0, None) else None, "junit_passed": passed}
+
+
+def _read_junit(path: Path) -> bytes | None:
+    try:
+        return Path(path).read_bytes() if Path(path).is_file() and not os.path.islink(path) else None
+    except OSError:
+        return None
 
 
 WINDOWS_KEEP = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE")
@@ -369,19 +451,23 @@ class LocalExecutor:
         tree = Path(tree)
         work = self.work or tree.parent / "executor"
         env = self._env(work, tree)
+        junit_dir = Path(tempfile.mkdtemp(prefix="replay-junit-", dir=work if Path(work).is_dir() else None))
         try:
             out = []
-            for entry in entries:
-                cmd = entry_command(entry["kind"], entry["path"], tree, self.python, entry.get("noconftest", True))
+            for i, entry in enumerate(entries):
+                junit = junit_dir / f"entry-{i}.xml"
+                cmd = entry_command(entry["kind"], entry["path"], tree, self.python, entry.get("noconftest", True),
+                                    junit=str(junit) if entry["kind"] == "pytest" else None)
                 if cmd is None:
                     out.append(_run_entry_result(entry, None, None, ""))
                     continue
                 code, output = self._run_one(self.sandbox + cmd, tree, init_env(env) if self.sandbox else env,
                                              timeout)
-                out.append(_run_entry_result(entry, cmd, code, output))
+                out.append(_run_entry_result(entry, cmd, code, output, _read_junit(junit)))
             return out
         finally:
             release_env(env)
+            force_rmtree(junit_dir)
 
     @staticmethod
     def _run_one(cmd: list[str], cwd: Path, env: dict, timeout: int) -> tuple[int | None, str]:
@@ -474,21 +560,85 @@ IMAGE_CARGO_CONFIG = "/opt/cargo/config.toml"
 IMAGE_TEST_REQUIREMENTS = "/opt/replay-image/test-requirements.txt"
 DEPS_CARGO = "/deps/cargo"
 DEPS_VENV = "/deps/venv"
+JUNIT_MOUNT = "/replay-junit"
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def dependency_plan(clone: Path, head: str) -> dict:
-    """What a task's head needs fetched, and the cache key of each kind (module doc, "Dependencies").
+# A requirements.txt line that names something other than a pinned index package (module doc).
+_REQ_OPTION_REFUSED = ("-e", "--editable", "-r", "--requirement", "-c", "--constraint", "-f", "--find-links",
+                       "-i", "--index-url", "--extra-index-url", "--no-index", "--trusted-host")
+_REQ_LOCAL = re.compile(r"^(\.{1,2}(/|$)|/|~|[A-Za-z]:[\\/]|file:)")
+_REQ_URL = re.compile(r"(^|\s|@\s*)(git\+|hg\+|svn\+|bzr\+|https?://|ftp://|file:)")
+POETRY_REFUSED_SOURCES = ("directory", "file", "git", "url")
+POETRY_REFUSED_KEYS = ("path", "git", "url", "develop")
 
-    `{"cargo": {"key", "locks": {path: sha256}, "manifests": [...]} | None,
-      "python": {"key", "lockfile", "tool": "poetry" | "pip"} | None}`, read from the
-    scorer's clone at the head. A key is the sha256 over `<path>\0<sha256 of its bytes>\n` of
-    its lockfiles (for Python, with the image's test requirements' path), so equal lockfiles
-    share one cache.
+
+def refused_requirements(text: str) -> list[str]:
+    """The lines of a requirements.txt that are not pinned index packages (module doc): editable, local
+    path (`.` included), VCS or URL references, includes, and index or links options."""
+    out = []
+    for raw in text.splitlines():
+        line = raw.split(" #", 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        first = line.split()[0]
+        if first.split("=", 1)[0] in _REQ_OPTION_REFUSED or line.startswith(("-e", "-r", "-c")):
+            out.append(line)
+        elif first.startswith("--hash"):
+            continue
+        elif first.startswith("-"):
+            out.append(line)
+        elif _REQ_LOCAL.match(first) or _REQ_URL.search(line) or " @ " in line or "@" in first:
+            out.append(line)
+    return out
+
+
+def refused_poetry(lock: bytes | None, pyproject: bytes | None) -> list[str]:
+    """The poetry packages and dependencies that are not index packages (module doc)."""
+    out = []
+    if lock is not None:
+        try:
+            doc = tomllib.loads(lock.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return ["poetry.lock does not parse"]
+        for pkg in doc.get("package", []) or []:
+            source = pkg.get("source") if isinstance(pkg, dict) else None
+            if isinstance(source, dict) and source.get("type") in POETRY_REFUSED_SOURCES:
+                out.append(f"poetry.lock package {pkg.get('name')} from a {source.get('type')} source")
+    if pyproject is not None:
+        try:
+            doc = tomllib.loads(pyproject.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return out + ["pyproject.toml does not parse"]
+        poetry = (doc.get("tool") or {}).get("poetry") or {}
+        tables = [("dependencies", poetry.get("dependencies") or {}),
+                  ("dev-dependencies", poetry.get("dev-dependencies") or {})]
+        for group, spec in (poetry.get("group") or {}).items():
+            tables.append((f"group.{group}", (spec or {}).get("dependencies") or {}))
+        for where, deps in tables:
+            for name, spec in deps.items():
+                specs = spec if isinstance(spec, list) else [spec]
+                for one in specs:
+                    if isinstance(one, dict) and any(k in one for k in POETRY_REFUSED_KEYS):
+                        out.append(f"pyproject.toml [tool.poetry.{where}] {name}: {one}")
+    return out
+
+
+def dependency_plan(clone: Path, commit: str) -> dict:
+    """What a task's tree at `commit` (its BASE, module doc) needs fetched, and the cache key of each
+    kind (module doc, "Dependencies").
+
+    `{"cargo": {"key", "locks": {path: sha256}, "manifests": [...], "commit"} | None,
+      "python": {"key", "lockfile", "lockfile_sha256", "requirement_files": {path: sha256}, "tool":
+      "poetry" | "pip", "commit"} | None}`, read from the scorer's clone at `commit`. A key is the
+    sha256 over `<path>\0<sha256 of its bytes>\n` of its requirement files (for Python, with the image's
+    test requirements' path), so equal files share one cache. Raises DependencyError for a requirement
+    that is not a pinned index package (module doc).
     """
+    head = commit
     listing = git_bytes(clone, "ls-tree", "-r", "-z", "--name-only", head).decode("utf-8", "surrogateescape")
     files = set(p for p in listing.split("\0") if p)
     plan: dict = {"cargo": None, "python": None}
@@ -502,14 +652,54 @@ def dependency_plan(clone: Path, head: str) -> dict:
             manifests.append(manifest)
     if locks:
         key = _sha256("".join(f"{p}\0{d}\n" for p, d in sorted(locks.items())).encode())
-        plan["cargo"] = {"key": key, "locks": locks, "manifests": manifests}
+        plan["cargo"] = {"key": key, "locks": locks, "manifests": manifests, "commit": head}
     for lockfile, tool in (("poetry.lock", "poetry"), ("requirements.txt", "pip")):
         if lockfile in files and (tool == "pip" or "pyproject.toml" in files):
-            digest = _sha256(git_bytes(clone, "cat-file", "blob", f"{head}:{lockfile}"))
-            key = _sha256(f"{lockfile}\0{digest}\n{IMAGE_TEST_REQUIREMENTS}\n".encode())
-            plan["python"] = {"key": key, "lockfile": lockfile, "lockfile_sha256": digest, "tool": tool}
+            data = git_bytes(clone, "cat-file", "blob", f"{head}:{lockfile}")
+            req_files = {lockfile: _sha256(data)}
+            if tool == "poetry":
+                pyproject = git_bytes(clone, "cat-file", "blob", f"{head}:pyproject.toml")
+                req_files["pyproject.toml"] = _sha256(pyproject)
+                refused = refused_poetry(data, pyproject)
+            else:
+                refused = refused_requirements(data.decode("utf-8", "replace"))
+            if refused:
+                raise DependencyError(f"{lockfile} at {head} names requirements that are not pinned index "
+                                      f"packages: {refused}")
+            key = _sha256(("".join(f"{p}\0{d}\n" for p, d in sorted(req_files.items()))
+                           + f"{IMAGE_TEST_REQUIREMENTS}\n").encode())
+            plan["python"] = {"key": key, "lockfile": lockfile, "lockfile_sha256": req_files[lockfile],
+                              "requirement_files": req_files, "tool": tool, "commit": head}
             break
     return plan
+
+
+CONTENTS_FILE = ".contents-sha256"
+_VERIFIED_CACHES: dict[str, str] = {}
+
+
+def tree_sha256(root: Path) -> str:
+    """The digest of a cache directory's contents: every path (sorted), its kind and mode, and its bytes or
+    link target; the `.complete` marker and the digest file itself are left out."""
+    h = hashlib.sha256()
+    root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames) + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            if rel in (".complete", CONTENTS_FILE):
+                continue
+            st = os.lstat(full)
+            if os.path.islink(full):
+                h.update(f"L\0{rel}\0{os.readlink(full)}\n".encode("utf-8", "surrogateescape"))
+            else:
+                h.update(f"F\0{rel}\0{st.st_mode & 0o777:o}\0".encode("utf-8", "surrogateescape"))
+                with open(full, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                h.update(b"\n")
+    return h.hexdigest()
 
 
 def dependency_mounts(deps: dict | None) -> list[str]:
@@ -532,7 +722,7 @@ class DependencyError(RuntimeError):
 
 
 class DependencyCache:
-    """Prefetches a task's dependencies at its head, with network, into keyed directories under `root`
+    """Prefetches a task's dependencies at its BASE, with network, into keyed directories under `root`
     (module doc, "Dependencies"). `runner` runs a command list (subprocess.run's signature), so the
     tests can see the commands without docker."""
 
@@ -571,7 +761,7 @@ class DependencyCache:
 
     def ensure(self, task: Task, clone: Path, work: Path | None = None) -> dict:
         """The task's caches, fetched when absent: `{kind: {"key", "dir", "fetched", ...} | None}`."""
-        plan = dependency_plan(clone, task.head)
+        plan = dependency_plan(clone, task.base)
         out: dict = {"cargo": None, "python": None}
         tree_holder = None
         try:
@@ -584,14 +774,30 @@ class DependencyCache:
                 if not (final / ".complete").is_file():
                     if tree_holder is None:
                         tree_holder = Path(tempfile.mkdtemp(prefix="replay-deps-", dir=work))
-                        truncated_clone(clone, task.head, tree_holder / "tree", depth=1)
+                        truncated_clone(clone, task.base, tree_holder / "tree", depth=1)
                     self._fetch(kind, spec, tree_holder / "tree", final)
                     record["fetched"] = True
+                record["contents_sha256"] = self._verified_contents(final)
                 out[kind] = record
         finally:
             if tree_holder is not None:
                 force_rmtree(tree_holder)
         return out
+
+    def _verified_contents(self, final: Path) -> str:
+        """The digest of a complete cache's contents, recomputed (once per process) and checked against the
+        digest written when it completed; a cache with none, or whose contents moved, is refused."""
+        try:
+            recorded = (final / CONTENTS_FILE).read_text(encoding="utf-8").strip()
+        except OSError:
+            raise DependencyError(f"{final}: complete but carries no contents digest; remove it to refetch")
+        if _VERIFIED_CACHES.get(str(final)) != recorded:
+            actual = tree_sha256(final)
+            if actual != recorded:
+                raise DependencyError(f"{final}: its contents hash to {actual}, not the {recorded} recorded "
+                                      "when it completed")
+            _VERIFIED_CACHES[str(final)] = recorded
+        return recorded
 
     def _fetch(self, kind: str, spec: dict, tree: Path, final: Path) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -609,6 +815,7 @@ class DependencyCache:
                 if kind == "cargo":
                     out = proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode()
                     (partial / "config.toml").write_bytes(out)
+            (partial / CONTENTS_FILE).write_text(tree_sha256(partial) + "\n", encoding="utf-8")
             (partial / ".complete").write_text(_sha256(repr(spec).encode()) + "\n", encoding="utf-8")
             if final.exists():  # another process completed it first
                 force_rmtree(partial)
@@ -660,25 +867,37 @@ class DockerExecutor:
     def run(self, tree: Path, entries: list[dict], timeout: int, deps: dict | None = None) -> list[dict]:
         out = []
         for entry in entries:
-            cmd = entry_command(entry["kind"], entry["path"], tree, "python3", entry.get("noconftest", True))
-            if cmd is None:
-                out.append(_run_entry_result(entry, None, None, ""))
-                continue
-            name = f"replay-score-{uuid.uuid4().hex[:16]}"
-            proc = subprocess.Popen(self.container_args(tree, name, deps) + cmd, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            junit_dir = Path(tempfile.mkdtemp(prefix="replay-junit-", dir=Path(tree).parent))
             try:
-                output, _ = proc.communicate(timeout=timeout)
-                code = proc.returncode
-            except subprocess.TimeoutExpired:
-                code, output = None, "timeout"
-                subprocess.run([self.docker, "kill", name], capture_output=True)
-                try:
-                    proc.communicate(timeout=60)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            out.append(_run_entry_result(entry, cmd, code, output))
+                out.append(self._run_entry(tree, entry, timeout, deps, junit_dir))
+            finally:
+                force_rmtree(junit_dir)
         return out
+
+    def _run_entry(self, tree: Path, entry: dict, timeout: int, deps: dict | None, junit_dir: Path) -> dict:
+        """One entry point in its own container; a pytest one writes its junit report to a directory of
+        the scorer's mounted at JUNIT_MOUNT, outside the tree."""
+        junit = f"{JUNIT_MOUNT}/report.xml" if entry["kind"] == "pytest" else None
+        cmd = entry_command(entry["kind"], entry["path"], tree, "python3", entry.get("noconftest", True),
+                            junit=junit)
+        if cmd is None:
+            return _run_entry_result(entry, None, None, "")
+        name = f"replay-score-{uuid.uuid4().hex[:16]}"
+        args = self.container_args(tree, name, deps)
+        args.insert(args.index(self.image), f"--volume={Path(junit_dir).resolve()}:{JUNIT_MOUNT}")
+        proc = subprocess.Popen(args + cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            code, output = None, "timeout"
+            subprocess.run([self.docker, "kill", name], capture_output=True)
+            try:
+                proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        return _run_entry_result(entry, cmd, code, output, _read_junit(Path(junit_dir) / "report.xml"))
 
 
 # ---------------------------------------------------------------------------
@@ -723,14 +942,29 @@ def conftests_at(clone: Path, commit: str) -> list[str]:
     return sorted(p for p in listing.split("\0") if p and p.split("/")[-1] == "conftest.py")
 
 
+def protected_changed(clone: Path, base: str, head: str) -> dict[str, bytes | None]:
+    """Every protected file (`is_protected_path`) the landing range changed, as the head holds it (None
+    where the range deleted it): part of the withheld harness (module doc)."""
+    raw = git_bytes(clone, "diff", "--name-status", "--no-renames", "-z", base, head).decode("utf-8", "surrogateescape")
+    fields = [f for f in raw.split("\0") if f]
+    out: dict[str, bytes | None] = {}
+    for status, path in zip(fields[0::2], fields[1::2]):
+        if is_protected_path(path):
+            out[path] = None if status.startswith("D") else git_bytes(clone, "cat-file", "blob", f"{head}:{path}")
+    return out
+
+
 def withheld_for(task: Task, clone: Path) -> dict[str, bytes | None]:
-    """The task's withheld tests at its head, every `conftest.py` as the head holds it (None for one
-    only its base holds), and a control's overrides laid on top (module doc)."""
+    """The task's withheld harness: its withheld tests at its head, every `conftest.py` as the head holds
+    it (None for one only its base holds), every other protected file the landing range changed as the
+    head holds it (`protected_changed`), and a control's overrides laid on top (module doc)."""
     files = withheld_tests(clone, task.base, task.head)
     for path in conftests_at(clone, task.head):
         files[path] = git_bytes(clone, "cat-file", "blob", f"{task.head}:{path}")
     for path in conftests_at(clone, task.base):
         files.setdefault(path, None)
+    for path, data in protected_changed(clone, task.base, task.head).items():
+        files.setdefault(path, data)
     files.update(dict(task.overrides))
     return files
 
@@ -783,6 +1017,10 @@ def score_replicate(task: Task, patch: str | bytes, executor, *, clone: Path, wo
     if config:
         return Result("rejected_test_patch", detail=f"the patch's headers name test configuration files: {', '.join(config)}",
                       touched_tests=config, patch_sha256=digest, executor=desc)
+    shadow = shadows_test_modules(patch_paths(data))
+    if shadow:
+        return Result("rejected_test_patch", detail=f"the patch's headers name modules that shadow the test runner: "
+                      f"{', '.join(shadow)}", touched_tests=shadow, patch_sha256=digest, executor=desc)
     holder = Path(tempfile.mkdtemp(prefix="replay-score-", dir=work))
     try:
         deps = executor.dependencies(task, clone, holder) if hasattr(executor, "dependencies") else None
@@ -798,7 +1036,8 @@ def score_replicate(task: Task, patch: str | bytes, executor, *, clone: Path, wo
         if touched:
             return Result("rejected_test_patch", detail="the applied patch changed test files",
                           touched_tests=touched, patch_sha256=digest, executor=desc)
-        config = touches_test_config(changed) + changed_test_settings(tree, task.base, changed)
+        config = (touches_test_config(changed) + shadows_test_modules(changed)
+                  + changed_test_settings(tree, task.base, changed, clone=clone, head=task.head))
         if config:
             return Result("rejected_test_patch", detail=f"the applied patch changed test configuration: {', '.join(sorted(set(config)))}",
                           touched_tests=sorted(set(config)), patch_sha256=digest, executor=desc)

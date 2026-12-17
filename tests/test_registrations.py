@@ -14,6 +14,7 @@ import datetime as dt
 import hashlib
 import json
 import subprocess
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -543,6 +544,12 @@ def _settle_entry(run_id: int, started: float, rnd: int, log: bytes, **change) -
             "attestation": {"sha256": H, "path": f"settle/{run_id}.bundle"}, **change}
 
 
+def _gh(entry: dict) -> dict:
+    """GitHub's record of a settle run, as seal.registrations.github_settle_run normalises the runs API."""
+    return {k: entry.get(k) for k in ("run_id", "started_at", "mode", "registration", "round", "head_sha",
+                                      "conclusion")}
+
+
 def _nist_close(*, runs=None, logs=None, reads=None, created_at=None, pulse=None, listed=None):
     """A NIST-seeded close of the run registration and a context holding every input it reads."""
     run, run_created = run_reg()
@@ -558,8 +565,7 @@ def _nist_close(*, runs=None, logs=None, reads=None, created_at=None, pulse=None
     ctx = R.Context(created_at=close if created_at is None else created_at,
                     known=dict(known_programme(), **{RUN_ID: R.Known(run, run_created)}), params=P,
                     logs=logs or {}, nist_pulse={"pulseIndex": 2054216, "outputValue": "AA" * 64} if pulse is None
-                    else pulse, settle_runs=[{"run_id": r["run_id"], "started_at": r["started_at"]} for r in runs]
-                    if listed is None else listed)
+                    else pulse, settle_runs=[_gh(r) for r in runs] if listed is None else listed)
     return reg, ctx, rnd, (open_, close)
 
 
@@ -587,9 +593,85 @@ def test_a_nist_close_is_void_for_each_section_4_reason():
     reg, ctx, _, _ = _nist_close(runs=late, logs={hashlib.sha256(log).hexdigest(): log})
     assert any("no counting settle run" in r for r in R.validate(reg, ctx))
 
-    reg, ctx, _, _ = _nist_close(listed=[{"run_id": 3, "started_at": iso(open_ + 60)},
-                                         {"run_id": 2, "started_at": iso(open_ + 30)}])
+    log3 = _settle_log(3, rnd, any_verifies=False)
+    reg, ctx, _, _ = _nist_close(listed=[_gh(_settle_entry(3, open_ + 60, rnd, log3)),
+                                         _gh(_settle_entry(2, open_ + 30, rnd, log3, mode="freeze"))])
     assert any("omits runs GitHub started in the window: ['2']" in r for r in R.validate(reg, ctx))
+
+
+def test_the_counting_runs_are_built_from_githubs_record_not_the_closings_fields():
+    """A closing that misstates a run (here: calls GitHub's first counting run a freeze run, so that by its
+    own fields a later run, whose drand read failed, would decide) is void for the misstatement, and the
+    settling read is still decided from GitHub's record: run 4 decides, and its verifying read voids the
+    NIST outputs."""
+    run, _ = run_reg()
+    rnd = run["round"]
+    open_, _ = schedule.settle_window(rnd, P)
+    verified = _settle_log(4, rnd, any_verifies=True)
+    unverified = _settle_log(5, rnd, any_verifies=False)
+    logs = {hashlib.sha256(b).hexdigest(): b for b in (verified, unverified)}
+    truth = [_settle_entry(4, open_ + 60, rnd, verified), _settle_entry(5, open_ + 600, rnd, unverified)]
+    claimed = [dict(truth[0], mode="freeze"), truth[1]]
+    reg, ctx, _, _ = _nist_close(runs=claimed, logs=logs, listed=[_gh(r) for r in truth])
+    reasons = R.validate(reg, ctx)
+    assert any("settle run 4 as the closing records it differs from GitHub's record: mode 'freeze'" in r
+               for r in reasons)
+    assert any("settle run 4 logged the drand round verifying" in r for r in reasons)
+    # A closing that leaves GitHub's first counting run out altogether is void for the omission, and the
+    # read is still run 4's.
+    reg, ctx, _, _ = _nist_close(runs=[truth[1]], logs=logs, listed=[_gh(r) for r in truth])
+    reasons = R.validate(reg, ctx)
+    assert any("omits runs GitHub started in the window: ['4']" in r for r in reasons)
+    # A run GitHub does not list at all.
+    ghost = _settle_entry(9, open_ + 30, rnd, unverified)
+    reg, ctx, _, _ = _nist_close(runs=[ghost, *truth], logs=logs, listed=[_gh(r) for r in truth])
+    assert any("names settle run 9, which GitHub's record does not list" in r for r in R.validate(reg, ctx))
+    # Every other field is compared too: the commit, the start and the conclusion.
+    for field, value in (("head_sha", "f" * 40), ("started_at", iso(open_ + 61)), ("conclusion", "failure"),
+                         ("round", rnd + 1), ("registration", CLOSE_ID)):
+        reg, ctx, _, _ = _nist_close(runs=[dict(truth[0], **{field: value}), truth[1]], logs=logs,
+                                     listed=[_gh(r) for r in truth])
+        assert any(f"differs from GitHub's record: {field}" in r for r in R.validate(reg, ctx)), field
+
+
+def test_without_githubs_record_the_settling_read_is_unchecked():
+    reg, ctx, _, _ = _nist_close()
+    ctx.settle_runs = None
+    out = R.validate(reg, ctx)
+    assert out == [] and out.verdict == "unknown"
+    assert any("GitHub's record" in u and "UNKNOWN" in u for u in out.unchecked)
+
+
+def test_github_settle_run_reads_the_inputs_from_the_run_name():
+    title = f"settle-dispatch mode=settle registration={RUN_ID} round=6708597 role= week_start="
+    api = {"id": 77, "head_sha": EVAL, "run_started_at": "2026-12-16T00:00:05Z", "created_at": "2026-12-16T00:00:00Z",
+           "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "display_title": title}
+    got = R.github_settle_run(api)
+    assert (got["run_id"], got["mode"], got["registration"], got["round"], got["head_sha"], got["conclusion"],
+            got["started_at"]) == (77, "settle", RUN_ID, 6708597, EVAL, "success", "2026-12-16T00:00:05Z")
+    for bad in (dict(api, display_title=title + " "), dict(api, display_title="Settle"),
+                dict(api, event="push"), dict(api, display_title=title.replace("settle ", "settle  "))):
+        assert R.github_settle_run(bad)["mode"] is None  # unreadable, never guessed
+    # The workflow's run-name renders exactly the form the pattern reads.
+    workflow = (ROOT / ".github" / "workflows" / "settle.yml").read_text(encoding="utf-8")
+    assert ('run-name: "settle-dispatch mode=${{ inputs.mode }} registration=${{ inputs.registration }} '
+            'round=${{ inputs.round }} role=${{ inputs.role }} week_start=${{ inputs.week_start }}"') in workflow
+
+
+def test_settle_decision_reads_githubs_first_counting_run():
+    run, _ = run_reg()
+    rnd = run["round"]
+    open_, _ = schedule.settle_window(rnd, P)
+    verified = _settle_log(4, rnd, any_verifies=True)
+    runs = [_gh(_settle_entry(4, open_ + 60, rnd, verified))]
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=runs, attested_log=lambda r: verified, p=P)
+    assert d["state"] == "read" and d["any_verifies"] is True and d["run_id"] == 4
+    assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=None, attested_log=lambda r: verified,
+                             p=P)["state"] == "unknown"
+    assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=runs, attested_log=lambda r: None,
+                             p=P)["state"] == "unknown"
+    assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[], attested_log=lambda r: None,
+                             p=P)["state"] == "no_settling_read"
 
 
 def test_the_first_counting_settle_run_decides_and_a_verified_drand_read_voids_the_nist_outputs():
@@ -626,7 +708,11 @@ def test_a_nist_close_whose_inputs_are_missing_is_unknown():
     out = R.validate(reg, ctx)
     assert out == [] and out.verdict == "unknown"
     text = " | ".join(out.unchecked)
-    assert "log was not supplied" in text and "pulse" in text and "runs list" in text
+    assert "pulse" in text and "GitHub's record" in text
+    reg, ctx, _, _ = _nist_close()
+    ctx.logs = {}
+    out = R.validate(reg, ctx)
+    assert out == [] and any("log was not supplied" in u for u in out.unchecked)
     # A carried log that is not the run's own read decides nothing either way: void.
     rnd = reg["settle_runs"][0]["round"]
     log = _settle_log(3, rnd, any_verifies=False, ref="refs/heads/main")
@@ -685,6 +771,75 @@ def test_the_mirror_line_counts_as_first_committed_not_as_it_reads_now(tmp_path)
     assert R.first_mirror_sha256(repo, F0, ref="main") is None
 
 
+def _notes_repo(tmp_path):
+    repo = tmp_path / "notes"
+    repo.mkdir(parents=True)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+    git("init", "-q", "-b", "main")
+    commit = lambda m: (git("add", "."), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", m))
+    return repo, commit
+
+
+def _publish(repo, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if rel == R.STATUS_PATH:
+            old = path.read_text(encoding="utf-8") if path.exists() else "# STATUS\n"
+            text = old + text + "\n"
+        path.write_bytes(text.encode("utf-8"))
+
+
+def test_mirror_files_publish_the_line_and_the_body_read_back_at_their_first_commit(tmp_path):
+    title, body = R.build_definitions(C1, {"DEFINITIONS.md": H, "THRESHOLDS.toml": H, "SEAL.md": H})
+    files = R.mirror_files("definitions", F0, title, body)
+    assert files == {R.STATUS_PATH: R.status_mirror_line("definitions", F0, R.body_sha256(body)),
+                     f"ledgers/horizon/registrations/{F0}.md": body}
+    with pytest.raises(R.RegistrationError):
+        R.mirror_files("run", F0, title, body)
+    repo, commit = _notes_repo(tmp_path)
+    _publish(repo, files)
+    commit("mirror")
+    mirror = R.DevNotesMirror(repo, ref="main")
+    assert mirror.body(F0) == body and mirror.ids("definitions") == [F0] and mirror.ids("run") == []
+    assert mirror.committed_at(F0) is not None
+    # A later rewrite of the body file changes nothing: the first commit is what is read.
+    (repo / f"ledgers/horizon/registrations/{F0}.md").write_text(body + "edited\n", encoding="utf-8")
+    commit("rewrite")
+    assert R.DevNotesMirror(repo, ref="main").body(F0) == body
+    # A body first committed with other bytes than the line's sha256 is refused, never used.
+    repo2, commit2 = _notes_repo(tmp_path / "2")
+    _publish(repo2, {R.STATUS_PATH: files[R.STATUS_PATH], f"ledgers/horizon/registrations/{F0}.md": body + "x"})
+    commit2("bad")
+    m2 = R.DevNotesMirror(repo2, ref="main")
+    assert m2.body(F0) is None and any("does not hash" in n for n in m2.notes)
+    assert R.DevNotesMirror(repo2, ref="main").body(CLOSE_ID) is None  # never mirrored
+
+
+def test_list_by_key_sends_no_topic_and_reads_only_live_heads():
+    fake = FakeCoord()
+    seen = []
+
+    def transport(method, url, headers, body):
+        seen.append(url)
+        return fake(method, url, headers, body)
+    c = R.CoordFindings(base_url="https://coord.example", token=lambda: "device-jwt", transport=transport)
+    fake.add(F0, "one", G0, resource_keys=["k:1"])
+    fake.add(CLOSE_ID, "two", G0 + 1, resource_keys=["k:2"])
+    assert [r["finding_id"] for r in c.list_by_key("k:1")] == [F0]
+    assert "topic=" not in seen[-1]
+    fake.add(RUN_ID, "fix", G0 + 2, supersedes=F0, resource_keys=["k:3"])
+    assert c.list_by_key("k:1") == []  # superseded: no longer listed
+    fake.available = False
+    with pytest.raises(R.CoordError, match="UNKNOWN"):
+        c.list_by_key("k:1")
+    fake.available = True
+    for n in range(3):
+        fake.add(str(uuid.uuid4()), "x", G0, resource_keys=["k:many"])
+    with pytest.raises(R.CoordError, match="truncated"):
+        c.list_by_key("k:many", limit=3)
+
+
 # --- the coord door ---------------------------------------------------------------------------
 
 
@@ -704,10 +859,12 @@ class FakeCoord:
         self.posted: list[dict] = []
         self.tamper = False
         self.dedup = False
+        self.clock = lambda: G0  # the created_at a POST gets
 
-    def add(self, fid: str, body: str, created: float, supersedes: str | None = None) -> None:
+    def add(self, fid: str, body: str, created: float, supersedes: str | None = None,
+            resource_keys: list | None = None) -> None:
         self.rows[fid] = {"finding_id": fid, "body": body, "title": "t", "created_at": iso(created),
-                          "topic": R.TOPIC, "kind": R.FINDING_KIND}
+                          "topic": R.TOPIC, "kind": R.FINDING_KIND, "resource_keys": list(resource_keys or [])}
         self.created[fid] = created
         if supersedes:
             self.correctors.setdefault(supersedes, []).append(fid)
@@ -723,9 +880,20 @@ class FakeCoord:
             payload = json.loads(body)
             self.posted.append(payload)
             fid = str(uuid.uuid4())
-            self.add(fid, payload["body"] + ("x" if self.tamper else ""), G0)
+            self.add(fid, payload["body"] + ("x" if self.tamper else ""), self.clock(),
+                     resource_keys=payload.get("resource_keys"))
+            self.rows[fid]["title"] = payload.get("title", "t")
             finding = dict(self.rows[fid], **({"deduplicated": True} if self.dedup else {}))
             return 201, json.dumps({"posted": True, "finding": finding}).encode()
+        if "finding_id=" not in url:  # a list read: live heads under one resource key (findings.rs `recent`)
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            key = query["resource_keys"][0]
+            if not self.available:
+                return 200, json.dumps({"findings": [], "available": False}).encode()
+            rows = [r for fid, r in self.rows.items() if key in r["resource_keys"] and self.superseded_by(fid) is None]
+            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            return 200, json.dumps({"findings": rows[: int(query["limit"][0])], "available": True,
+                                    "resource_keys_applied": 1, "finding_id_applied": None}).encode()
         fid = url.split("finding_id=")[1].split("&")[0]
         if not self.available:
             return 200, json.dumps({"findings": [], "available": False, "finding_id_applied": fid}).encode()

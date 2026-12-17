@@ -20,7 +20,7 @@ registrations or the results.
 | `THRESHOLDS.toml` | Every number those definitions decide with: coverage floors, label recall, the noise-arm nominal rate, planted-regression power and size, sample sizes, the placebo, and the tripwires. |
 | `SEAL.md` | How replay seeds are sealed by time: the schedule, freeze, run and closing registrations, and the pinned drand and NIST client parameters. |
 | `seal/vectors/` | A recorded drand round, a NIST beacon pulse and its signing certificate, for the tests. |
-| `tests/` | Checks that the three files are consistent and that the ratified body is embedded byte for byte. For the seal: verifies the recorded NIST pulse in full (certificate id, RSA signature, output value), and recomputes the drand chain hash, the round arithmetic and both example seeds. The drand round's BLS signature is checked by the seal client a later phase adds, not here. |
+| `tests/` | Checks that the three files are consistent and that the ratified body is embedded byte for byte. For the seal: verifies the recorded NIST pulse in full (certificate id, RSA signature, output value), and recomputes the drand chain hash, the round arithmetic and both example seeds. The drand round's BLS signature is checked by the seal client (`seal/drand.py`, tests in `tests/test_seal_client.py`), not here. |
 | `ci/poetry-requirements.txt` | The versions and file hashes CI installs Poetry with. |
 | `design/power_sim.py` | The simulation behind the replay's design numbers in `THRESHOLDS.toml`. It reads no factory data, and it needs numpy, which the tests do not install. `--tasks N` runs it at another size, with the planted truths kept as shares of the tasks (plan Phase 10). |
 | `horizon/census.py` | Runs before the table: units in and out by reason, cohort by size-bucket counts, coverage, and which conditions each cohort can apply. Exits 1 when there is nothing to compute. |
@@ -32,10 +32,28 @@ registrations or the results.
 | `labels/owed.py` | The stranded-owed check (plan Phase 7): re-reads from coord (`coord_pr_status`, `coord_gate_inspect`) every owed item the overlord left at least 72 hours earlier and reads it landed, watched, not watched or UNKNOWN; written to qontinui-dev-notes `ledgers/horizon/owed/<date>.jsonl`. A failed read is never "not watched". Suite: `tests/test_owed.py`. |
 | `replay/census.py` | The replay eligibility census (plan Phase 10): from a pinned weekly snapshot's land records, the landed single-repository plan phases in qontinui-claude-config and qontinui-schemas over 60 days whose landed range added tests that fail at its first parent and pass at its tip. `collect` reads GitHub and runs the tests in scratch checkouts; `count` is pure and writes `census.json` and `census.md`. It runs no replay. Offline suite: `tests/test_replay_census.py`. |
 | `horizon/publish.py` | Posts a month's page to the plan library as `investigation_report` `factory-horizon-<YYYY-MM>` and reads it back by digest. The page is the table, its notes, the recall table and a line of owed verdict counts. |
+| `seal/params.py` | Reads the pinned parameters from `SEAL.md`'s `seal-parameters` block and `THRESHOLDS.toml`, and from nowhere else. |
+| `seal/errors.py` | `SealError`, the one exception of the seal client, with a stable machine-readable reason. |
+| `seal/drand.py` | The drand client (`SEAL.md` section 3): the chain check, round arithmetic, the BLS signature check with `py_ecc`, and fetching a round under the pinned chain hash from the pinned mirrors. Suite: `tests/test_seal_client.py`. |
+| `seal/nist.py` | The NIST beacon fallback (`SEAL.md` section 4): the pulse serialization, its RSA and output-value checks, a new certificate's conditions, and pulse selection. Suite: `tests/test_seal_client.py`. |
+| `seal/seed.py` | The seed (`SEAL.md` section 5), a role's instant, and the labelled seed streams every seeded choice draws from. Suite: `tests/test_seal_client.py`. |
+| `seal/schedule.py` | The schedule arithmetic: the lattice, role weeks, instants, freeze windows, pool cutoffs and the settle window. Suite: `tests/test_seal_client.py`. |
+| `seal/registrations.py` | The six registration bodies of `SEAL.md` section 6, the void reasons each can decide (section 7), the `STATUS.md` mirror line as first committed, and the coord findings door with `stood_at` and `names_closure`. Suite: `tests/test_registrations.py`. |
+| `seal/settle.py` | What the `settle` workflow runs (`.github/workflows/settle.yml`, dispatched only): the settling read of a drand round from every mirror, and the freeze read of qontinui-claude-config's activity record with its bridged gaps. Suite: `tests/test_settle.py`. |
+| `replay/task.py` | A replay task, the landing pull request's withheld tests, and the truncated clone that cannot see past the base. Suite: `tests/test_replay_task.py`. |
+| `replay/score.py` | Scores one replicate outside the agent's container: the task-wrong exit, a rejected test patch, the withheld tests laid over the patched tree, and the local and docker executors. Suite: `tests/test_replay_task.py`. |
+| `replay/controls.py` | The controls every run carries: impossible tasks, seeded defects and the noise arm. Suite: `tests/test_replay_task.py`. |
+| `replay/regress.py` | The planted-regression arm: which tasks the run seed sabotages, and the degraded patches. Suite: `tests/test_replay_task.py`. |
+| `replay/eligibility.py` | The run's own eligibility check, `replay.eligibility_check_runs` times per candidate in the pinned image. Suite: `tests/test_replay_task.py`. |
+| `replay/egress.py` | The agent container's only way out: a CONNECT proxy that allows the model endpoint alone and logs every refusal. Suite: `tests/test_replay_task.py`. |
+| `replay/image/`, `replay/image.lock` | The one container image the check, the scorer and the agent run in, and the digest the evaluator commit pins; code that needs it refuses while the digest is empty. Built by `.github/workflows/image.yml`. |
+| `replay/compare.py` | The paired sign-flip permutation test, its interval, rises, falls and flat (`DEFINITIONS.md` section 8), and the reader of a run's `scores.json`. Suite: `tests/test_replay_analysis.py`. |
+| `replay/calibrate.py` | The calibration's pass rule, the design power and the verdict table, from a run's `scores.json`, written to `calibration.json`. Suite: `tests/test_replay_analysis.py`. |
+| `replay/verdict.py` | Evidence conditions 1 to 4 and the order of decision (`DEFINITIONS.md` section 9), from the runs ledger, written to `verdict.json`. Suite: `tests/test_replay_analysis.py`. |
+| `replay/run.py` | The replay's only entry point: refuses unless the run was carried out (its beacon published and verified, every registration it names standing at the round), derives the seed and the plan of work, materialises the arms, runs and scores every replicate within the cost cap, and writes `scores.json`, the runs ledger, a manifest and the closing registration. A run found void still executes and records why. Suite: `tests/test_replay_run.py`. |
 
-The replay and the seal client are added by later phases
-of the plan. Results are written to qontinui-dev-notes
-under `ledgers/horizon/`, never to this repository.
+Results are written to qontinui-dev-notes under `ledgers/horizon/`, never to
+this repository.
 
 ## What the replay can and cannot show
 

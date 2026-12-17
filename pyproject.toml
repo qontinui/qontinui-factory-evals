@@ -3,7 +3,10 @@ name = "qontinui-factory-evals"
 version = "0.1.0"
 description = "Pre-registered definitions, thresholds, seal and scripts that measure whether the qontinui factory improves its own ability to improve"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+  "numpy==2.5.5",
+  "py_ecc==8.0.0",
+]
 
 [tool.poetry]
 package-mode = false

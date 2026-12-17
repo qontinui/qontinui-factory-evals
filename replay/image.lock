@@ -1,0 +1,15 @@
+# The container image the replay runs in (plan Phase 11; DEFINITIONS.md
+# section 8, "Sample"): the eligibility check, the scorer's test runs and the
+# agent's container all use exactly this digest, so the evaluator commit fixes
+# the image before any task exists. Every run registration restates it.
+#
+# Filled in from a run of .github/workflows/image.yml, which builds
+# replay/image/Dockerfile, pushes it and prints the two values below. Until
+# `digest` is set, replay/score.py's pinned_image() refuses ("image not
+# pinned"), and so does everything that needs the image. `inputs_sha256` is
+# replay/score.py's image_inputs_sha256() over the files the image was built
+# from; a lock whose value differs from this commit's files pins nothing this
+# commit describes, and is refused too.
+image = "ghcr.io/qontinui/qontinui-factory-evals-replay"
+digest = ""
+inputs_sha256 = ""

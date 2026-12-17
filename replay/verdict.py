@@ -1829,7 +1829,11 @@ def main(argv=None, *, reader=None, mirror=None, inputs: SealInputs | None = Non
                 raise AnalysisError(f"GitHub's activity record of qontinui-dev-notes main could not be read: "
                                     f"UNKNOWN: {exc}") from exc
             history = dev_notes_history(entries, dev_notes_commit, origin.contains)
-        reader = reader or R.CoordFindings()
+        if reader is None:
+            try:
+                reader = R.CoordFindings()
+            except R.CoordError as exc:
+                raise AnalysisError(f"refused (coord_base): {exc}") from exc
         if inputs is None:
             inputs = default_inputs(artifacts=args.settle_artifacts, mirror=mirror, commit=dev_notes_commit,
                                     activity=entries, contains=None if origin is None else origin.contains,

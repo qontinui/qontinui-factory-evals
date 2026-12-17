@@ -93,6 +93,13 @@ IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 MIRROR_LINE = re.compile(
     r"^registration: (?P<kind>[a-z]+) (?P<id>[0-9a-f-]{36}) sha256=(?P<sha>[0-9a-f]{64})$"
 )
+# The line replay/run.py mirrors to STATUS.md when it opens an execution of a run, BEFORE its first agent
+# job (SEAL.md section 2, step 3c; DEFINITIONS.md section 9, condition 4): replay/verdict.py counts them.
+EXECUTION_LINE = re.compile(
+    r"^execution (?P<registration>[0-9a-f-]{36}) (?P<execution>[0-9a-f]{32}) source=(?P<source>drand|nist)$"
+)
+BEACON_SOURCES = ("drand", "nist")
+HEX32 = re.compile(r"^[0-9a-f]{32}$")
 VALIDITY_VERDICTS = ("void", "unknown", "clean")
 # What a closing registration records for each `settle` run (SEAL.md section 4).
 SETTLE_RUN_KEYS = frozenset({"run_id", "started_at", "mode", "registration", "round", "head_sha", "log",
@@ -107,6 +114,10 @@ class RegistrationError(Exception):
 
 class CoordError(Exception):
     """A coord read or write whose outcome is not established (UNKNOWN, never 'absent')."""
+
+
+class MirrorError(Exception):
+    """A read or write of qontinui-dev-notes' real remote whose outcome is not established (UNKNOWN)."""
 
 
 # --- bodies -------------------------------------------------------------------
@@ -409,16 +420,22 @@ def build_retrospective(*, prediction_sha256: str, round_number: int,
 def build_closing(*, registration: str, outputs: Mapping[str, str], beacon: Mapping[str, Any],
                   settle_runs: Iterable[Mapping[str, Any]] = (),
                   drand_reads: Iterable[Mapping[str, Any]] = (),
-                  validity: Mapping[str, Any] | None = None) -> tuple[str, str]:
+                  validity: Mapping[str, Any] | None = None,
+                  execution: str | None = None) -> tuple[str, str]:
     """Closing: SEAL.md section 2 step 6, section 4 and section 6.
 
     `beacon`: `{"source": "drand", "round", "signature"}` or `{"source":
     "nist", "pulse_index", "output_value", "certificate_id"}`. `settle_runs`:
-    every `settle` run started in the settle window, each with its attestation
-    and what decides whether it counts (SEAL.md section 4): `run_id`,
-    `started_at`, `mode`, `registration`, `round`, `head_sha` (the commit
-    GitHub recorded), `log` and `attestation` (each {sha256, path}); a
-    `conclusion` may ride along. `drand_reads`: every other drand read made
+    every `settle` run GitHub created in the settle window, each with GitHub's
+    values VERBATIM (None stays None: a value GitHub's record does not let us
+    read is never filled in) and what decides whether it counts (SEAL.md
+    section 4): `run_id`, `started_at` (GitHub's `created_at`), `mode`,
+    `registration`, `round`, `head_sha`, and `log` and `attestation` (each
+    {sha256, path}, or None for a run that cannot count); a `conclusion` may
+    ride along. `execution`: the execution id replay/run.py mirrored to
+    STATUS.md for the execution this closes (`execution_mirror_line`); a
+    run's closing names it, and replay/verdict.py voids one that names
+    another. `drand_reads`: every other drand read made
     for the run, each with `time` and `outcome`. `validity`: what the run
     could decide about itself, `{"verdict": "void" | "unknown" | "clean",
     "sha256", "path"}`, the full void and unchecked lists carried by digest
@@ -448,10 +465,14 @@ def build_closing(*, registration: str, outputs: Mapping[str, str], beacon: Mapp
     for r in settle_runs:
         if not SETTLE_RUN_KEYS <= set(r):
             raise RegistrationError(f"each settle run needs {sorted(SETTLE_RUN_KEYS)}")
-        _int(r["round"], "settle_runs[].round")
-        _hex(r["head_sha"], HEX40, "settle_runs[].head_sha")
-        runs.append({**r, "attestation": _carried(r["attestation"], "settle_runs[].attestation"),
-                     "log": _carried(r["log"], "settle_runs[].log")})
+        if r["round"] is not None:
+            _int(r["round"], "settle_runs[].round")
+        if r["head_sha"] is not None:
+            _hex(r["head_sha"], HEX40, "settle_runs[].head_sha")
+        runs.append({**r,
+                     "attestation": None if r["attestation"] is None
+                     else _carried(r["attestation"], "settle_runs[].attestation"),
+                     "log": None if r["log"] is None else _carried(r["log"], "settle_runs[].log")})
     reads = []
     for r in drand_reads:
         if not {"time", "outcome"} <= set(r):
@@ -469,6 +490,8 @@ def build_closing(*, registration: str, outputs: Mapping[str, str], beacon: Mapp
             raise RegistrationError(f"validity is {{verdict in {VALIDITY_VERDICTS}, sha256, path}}")
         fields["validity"] = {"verdict": validity["verdict"],
                               **_carried({k: validity[k] for k in ("sha256", "path")}, "validity")}
+    if execution is not None:
+        fields["execution"] = _hex(execution, HEX32, "execution")
     return render("closing", fields)
 
 
@@ -920,14 +943,18 @@ SETTLE_RUN_COMPARED = ("mode", "registration", "round", "head_sha", "started_at"
 def settle_run_differences(named: Mapping[str, Any], github: Mapping[str, Any]) -> list[str]:
     """The fields in which a closing's record of a settle run differs from GitHub's record of it.
 
-    `started_at` is compared as a time; `conclusion` only when the closing records one.
+    `started_at` is compared as a time; `conclusion` only when the closing records one. A value GitHub's
+    record does not give (None) must be None in the closing too: the closing carries GitHub's values
+    verbatim.
     """
     out = []
     for key in SETTLE_RUN_COMPARED:
         if key == "conclusion" and "conclusion" not in named:
             continue
         mine, theirs = named.get(key), github.get(key)
-        if key == "started_at":
+        if mine is None or theirs is None:
+            same = mine is None and theirs is None
+        elif key == "started_at":
             try:
                 same = theirs is not None and parse_time(str(mine)) == parse_time(str(theirs))
             except ValueError:
@@ -943,16 +970,22 @@ def settle_run_differences(named: Mapping[str, Any], github: Mapping[str, Any]) 
 
 def counting_settle_runs(github_runs: Iterable[Mapping[str, Any]], registration: str, round_number: int,
                          evaluator: str | None, window: tuple[int, int]) -> tuple[list[dict], list[dict]]:
-    """SEAL.md section 4, from GitHub's record alone: `(counting runs ordered by start, in-window runs whose
-    dispatch inputs GitHub's record does not let us read)`.
+    """SEAL.md section 4, from GitHub's record alone: `(counting runs ordered by GitHub's created_at, in-window
+    runs at the evaluator whose dispatch inputs GitHub's record does not let us read)`.
 
-    A run counts when GitHub recorded it dispatched in settle mode with this registration and round, at the
-    evaluator commit (when one is known), and started in the window.
+    The commit is checked FIRST: a run GitHub recorded at another commit than the evaluator cannot count,
+    whatever its inputs, so it is set aside before they are read and never makes a decision UNKNOWN. A run
+    counts when GitHub recorded it dispatched in settle mode with this registration and round, at the
+    evaluator commit (when one is known), created in the window (`started_at` is GitHub's `created_at`, the
+    dispatch time a re-run does not move; `github_settle_run`), and as its FIRST attempt (`run_attempt` 1:
+    `seal.settle.github_settle_runs` reads a re-run run's attempt 1, so a re-run attempt is ignored).
     """
     from seal import schedule
 
     counting, unreadable = [], []
     for r in github_runs:
+        if evaluator is not None and r.get("head_sha") != evaluator:
+            continue
         try:
             started = parse_time(str(r["started_at"]))
         except (KeyError, ValueError):
@@ -960,15 +993,49 @@ def counting_settle_runs(github_runs: Iterable[Mapping[str, Any]], registration:
             continue
         if not schedule.within(started, window):
             continue
-        if r.get("mode") is None:
+        if r.get("mode") is None or r.get("run_attempt", 1) != 1:
             unreadable.append(dict(r))
             continue
         if (r["mode"] == "settle" and r.get("registration") == registration
-                and str(r.get("round")) == str(round_number)
-                and (evaluator is None or r.get("head_sha") == evaluator)):
+                and str(r.get("round")) == str(round_number)):
             counting.append(dict(r))
     counting.sort(key=lambda r: (parse_time(str(r["started_at"])), str(r["run_id"])))
     return counting, unreadable
+
+
+def _blocking(counting: list[dict], unreadable: list[dict]) -> list[str]:
+    """The unreadable runs that could have come before the first counting run (so which run decides is not
+    known): created no later than it, or with no readable creation time."""
+    first_time = parse_time(str(counting[0]["started_at"])) if counting else None
+    out = []
+    for r in unreadable:
+        try:
+            t = parse_time(str(r["started_at"]))
+        except (KeyError, ValueError):
+            out.append(str(r.get("run_id")))
+            continue
+        if first_time is None or t <= first_time:
+            out.append(str(r.get("run_id")))
+    return out
+
+
+def settle_log_problem(log: Any, registration: str, round_number: int, run: Mapping[str, Any]) -> str | None:
+    """Why a settle log is not `run`'s settling read of this registration's round from a tag, as attempt 1
+    of that run (SEAL.md section 4), or None when it is."""
+    if not isinstance(log, dict):
+        return "it is not a JSON object"
+    gh = log.get("github") or {}
+    if not isinstance(gh, dict):
+        return "it records no GitHub context"
+    if log.get("mode") != "settle" or log.get("registration") != registration or log.get("round") != round_number:
+        return "it is not a settle-mode read of this registration's round"
+    if str(gh.get("github_run_id")) != str(run["run_id"]) or gh.get("github_sha") != run.get("head_sha"):
+        return "it was written by another run or at another commit"
+    if str(gh.get("github_run_attempt")) != "1":
+        return f"it was written by attempt {gh.get('github_run_attempt')!r} of the run, not attempt 1"
+    if not str(gh.get("github_ref") or "").startswith("refs/tags/"):
+        return "it was not dispatched from a tag"
+    return None
 
 
 def settle_decision(registration: str, round_number: int, evaluator: str | None, *,
@@ -976,14 +1043,19 @@ def settle_decision(registration: str, round_number: int, evaluator: str | None,
                     attested_log: Callable[[Mapping[str, Any]], bytes | None], p: dict | None = None) -> dict:
     """SEAL.md section 4, the settling read of a NIST-seeded run, from GitHub's record alone.
 
-    `github_runs`: GitHub's list of this repository's settle runs (`github_settle_run` form), None when it
-    could not be read. `attested_log(run)`: the first counting run's log bytes, returned only when their
-    GitHub artifact attestation verified (None otherwise). Returns `{"state", "why", ...}`:
+    `github_runs`: GitHub's list of this repository's settle runs (`github_settle_run` form, each run's
+    attempt 1), None when it could not be read. `attested_log(run)`: the first counting run's log bytes,
+    returned only when their GitHub artifact attestation verified for that run's attempt 1 at the evaluator
+    (None otherwise). Returns `{"state", "why", ...}`:
 
     - `read`: the first counting run ended `success` and its attested log is that run's read; carries
       `run_id`, `log_sha256` and `any_verifies` (a mirror served the round so that it verifies: the NIST
       outputs decide nothing, and the run is run again on the drand seed);
-    - `no_settling_read`: no counting run, or the first ended other than `success`;
+    - `no_settling_read`: no counting run, or the first ended other than `success`: the NIST-seeded run is
+      VOID (SEAL.md section 7);
+    - `void`: a run GitHub recorded at the evaluator, in the window and no later than the first counting
+      run, whose dispatch inputs cannot be read (its title does not parse): which run decides cannot be
+      shown, and a session could dispatch such a run, so the close is void, never UNKNOWN;
     - `unknown`: GitHub's list, the first run's conclusion or its attested log could not be read, or the
       log is not that run's read. Never read as `no_settling_read`.
     """
@@ -997,12 +1069,12 @@ def settle_decision(registration: str, round_number: int, evaluator: str | None,
         return {**base, "state": "unknown", "why": "GitHub's record of the settle runs was not read"}
     runs = list(github_runs)
     counting, unreadable = counting_settle_runs(runs, registration, round_number, evaluator, window)
-    first_time = parse_time(str(counting[0]["started_at"])) if counting else None
-    blocking = [str(r.get("run_id")) for r in unreadable
-                if first_time is None or "started_at" not in r or parse_time(str(r["started_at"])) <= first_time]
+    blocking = _blocking(counting, unreadable)
     if blocking:
-        return {**base, "state": "unknown",
-                "why": f"GitHub's record does not let the inputs of run(s) {blocking} be read"}
+        return {**base, "state": "void",
+                "why": f"run(s) {blocking} at the evaluator, created in the window no later than any counting run, "
+                       "have dispatch inputs GitHub's record does not let us read, so which run decides cannot be "
+                       "shown"}
     if not counting:
         return {**base, "state": "no_settling_read", "why": "no counting settle run started in the window"}
     first = counting[0]
@@ -1018,12 +1090,10 @@ def settle_decision(registration: str, round_number: int, evaluator: str | None,
         log = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return {**base, "state": "unknown", "why": f"run {first['run_id']}'s log is not JSON"}
-    gh = (log.get("github") or {}) if isinstance(log, dict) else {}
-    if (not isinstance(log, dict) or log.get("mode") != "settle" or log.get("registration") != registration
-            or log.get("round") != round_number or str(gh.get("github_run_id")) != str(first["run_id"])
-            or gh.get("github_sha") != first.get("head_sha") or not isinstance(log.get("any_verifies"), bool)
-            or not str(gh.get("github_ref") or "").startswith("refs/tags/")):
-        return {**base, "state": "unknown", "why": f"run {first['run_id']}'s log is not that run's settle read"}
+    problem = settle_log_problem(log, registration, round_number, first)
+    if problem is not None or not isinstance(log.get("any_verifies"), bool):
+        return {**base, "state": "unknown",
+                "why": f"run {first['run_id']}'s log is not that run's settle read: {problem or 'no any_verifies'}"}
     return {**base, "state": "read", "log_sha256": hashlib.sha256(data).hexdigest(),
             "any_verifies": log["any_verifies"], "why": "the first counting settle run's attested log"}
 
@@ -1049,9 +1119,12 @@ def validate_closing(reg: dict, context: Context) -> Validation:
     closing is void when it names a run GitHub does not list, records a run
     whose mode, registration, round, commit, start or conclusion differ from
     GitHub's, or omits any run GitHub started in the window (so a counting run
-    left out voids it). An in-window run whose inputs GitHub's record does not
-    let us read, started no later than the first counting run, leaves the
-    decision unchecked. With no counting run, the run has no settling read.
+    left out voids it). A run GitHub recorded at another commit than the
+    evaluator is set aside before its inputs are read. An in-window run at the
+    evaluator whose inputs GitHub's record does not let us read (its title does
+    not parse), created no later than the first counting run, VOIDS the close:
+    which run decides cannot be shown, and a session could dispatch such a run.
+    With no counting run, the run has no settling read.
     GitHub's conclusion of the first decides whether it ended; its carried log
     (`context.logs`, else unchecked) must be that run's read, and when it
     logged a mirror serving the round so that it verifies (`any_verifies`),
@@ -1130,16 +1203,12 @@ def validate_closing(reg: dict, context: Context) -> Validation:
         out.append(f"closing: settle_runs omits runs GitHub started in the window: {omitted}")
     counting, unreadable = counting_settle_runs(context.settle_runs, reg["registration"], round_number,
                                                 evaluator, window)
-    if unreadable:
-        first_time = parse_time(str(counting[0]["started_at"])) if counting else None
-        blocking = [str(r.get("run_id")) for r in unreadable
-                    if first_time is None or "started_at" not in r
-                    or parse_time(str(r["started_at"])) <= first_time]
-        if blocking:
-            out.unchecked.append(f"closing: GitHub's record does not let the dispatch inputs of settle run(s) "
-                                 f"{blocking} be read, and they started no later than any counting run, so "
-                                 "which run decides is UNKNOWN")
-            return out
+    blocking = _blocking(counting, unreadable)
+    if blocking:
+        out.append(f"closing: GitHub's record does not let the dispatch inputs of settle run(s) {blocking} at the "
+                   "evaluator be read, and they were created in the window no later than any counting run, so which "
+                   "run decides cannot be shown (SEAL.md section 4)")
+        return out
     if not counting:
         out.append("closing: a NIST-seeded run with no counting settle run started in the window (GitHub's record)")
         return out
@@ -1155,6 +1224,9 @@ def validate_closing(reg: dict, context: Context) -> Validation:
     carried = named.get(str(first["run_id"]))
     if carried is None:  # omitted from the closing: already void above
         return out
+    if carried.get("log") is None:
+        out.append(f"closing: it carries no log for the first counting settle run {first['run_id']}")
+        return out
     log_bytes = context.logs.get(carried["log"]["sha256"])
     if log_bytes is None:
         out.unchecked.append(f"closing: the first counting settle run {first['run_id']}'s log was not supplied, so "
@@ -1168,13 +1240,10 @@ def validate_closing(reg: dict, context: Context) -> Validation:
     except json.JSONDecodeError:
         out.append(f"closing: settle run {first['run_id']}'s carried log is not JSON")
         return out
-    gh_ctx = log.get("github") or {}
-    if (log.get("mode") != "settle" or log.get("registration") != reg["registration"]
-            or log.get("round") != round_number or str(gh_ctx.get("github_run_id")) != str(first["run_id"])
-            or gh_ctx.get("github_sha") != first["head_sha"]
-            or not str(gh_ctx.get("github_ref") or "").startswith("refs/tags/")):
+    problem = settle_log_problem(log, reg["registration"], round_number, first)
+    if problem is not None:
         out.append(f"closing: settle run {first['run_id']}'s carried log is not that run's settling read of "
-                   "this registration's round from a tag")
+                   f"this registration's round from a tag: {problem}")
         return out
     if log.get("any_verifies") is True:
         out.append(f"closing: the first counting settle run {first['run_id']} logged the drand round verifying, "
@@ -1219,6 +1288,24 @@ def parse_mirror_line(line: str) -> dict | None:
     return {"kind": m["kind"], "id": m["id"], "sha256": m["sha"]}
 
 
+def execution_mirror_line(registration: str, execution: str, source: str) -> str:
+    """The STATUS.md line replay/run.py commits when it opens an execution of `registration` on the
+    `source` beacon, before its first agent job (`EXECUTION_LINE`)."""
+    _uuid(registration, "registration")
+    _hex(execution, HEX32, "execution")
+    if source not in BEACON_SOURCES:
+        raise RegistrationError(f"source is one of {BEACON_SOURCES}, not {source!r}")
+    return f"execution {registration} {execution} source={source}"
+
+
+def parse_execution_line(line: str) -> dict | None:
+    """An execution mirror line as {registration, execution, source}, or None for any other line."""
+    m = EXECUTION_LINE.match(line.strip())
+    if m is None:
+        return None
+    return {"registration": m["registration"], "execution": m["execution"], "source": m["source"]}
+
+
 def first_mirror_sha256(repo: Path, finding_id: str, ref: str = "origin/main",
                         path: str = STATUS_PATH) -> str | None:
     """The sha256 a finding's mirror line carried in the FIRST commit of `path` that held one.
@@ -1257,8 +1344,8 @@ def mirror_files(kind: str, finding_id: str, title: str, body: str) -> dict[str,
 
     `{STATUS_PATH: <the line to append>, registration_body_path(id): <the body, byte for byte>}`.
     The body is published with the line, so a registration coord later serves by id as an empty page
-    (superseded) is still readable, from the body file at its FIRST commit in the repository's history,
-    verified against the sha256 the STATUS.md line carried when first committed (`DevNotesMirror.body`).
+    (superseded) is still readable, from the body file at the EARLIEST commit in the repository's history that
+    verifies against the sha256 the STATUS.md line carried when first committed (`DevNotesMirror.body`).
     """
     reg = parse(body)
     if reg["kind"] != kind:
@@ -1273,10 +1360,17 @@ class DevNotesMirror:
     """The STATUS.md mirror and the published bodies, read from qontinui-dev-notes' git HISTORY at `ref`.
 
     `first(id)`: the mirror line for `id` as FIRST committed (`{"kind", "sha256", "commit"}`), or None.
-    `ids(kind)`: every mirrored id of `kind`, in first-commit order. `body(id)`: the body file
-    (`registration_body_path`) as its FIRST commit holds it, returned only when its sha256 is the one the
-    first-committed line carries; else None, with why in `notes`. Nothing is read from the working tree, so
-    a later edit of either file changes nothing (SEAL.md section 7, first bullet).
+    `ids(kind)`: every mirrored id whose LINE names `kind`, in first-commit order (`ids()` every one; the
+    kind a line names is a label, and replay/verdict.py enumerates by the parsed body's kind).
+    `executions(registration)`: every execution line (`execution_mirror_line`) committed for it, each
+    distinct line once, in first-commit order, with the commit that first carried it.
+    `body(id)`: the body file (`registration_body_path`) at the EARLIEST commit of its history whose content
+    verifies against the sha256 the first-committed line carries (a first commit with other bytes, a later
+    correction of it, or a later rewrite changes nothing: the earliest verifying content is the body); else
+    None, with why in `notes`. `body_commit(id)`: that commit. Nothing is read from the working tree, so a
+    later edit of either file changes nothing (SEAL.md section 7, first bullet). `ref` is read as given:
+    replay/run.py and replay/verdict.py pass the sha `git ls-remote` gave for the real remote's main
+    (`resolve_remote_main`), never a local ref.
     """
 
     def __init__(self, repo: Path, ref: str = "origin/main", status_path: str = STATUS_PATH):
@@ -1286,6 +1380,8 @@ class DevNotesMirror:
         self.notes: list[str] = []
         self._lines: dict[str, dict] | None = None
         self._order: list[str] = []
+        self._executions: list[dict] = []
+        self._body_commits: dict[str, str] = {}
 
     def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=check)
@@ -1293,6 +1389,7 @@ class DevNotesMirror:
     def _history(self) -> dict[str, dict]:
         if self._lines is None:
             lines: dict[str, dict] = {}
+            seen_exec: set[tuple[str, str, str]] = set()
             commits = self._git("log", "--reverse", "--format=%H", self.ref, "--",
                                 self.status_path).stdout.decode().split()
             for commit in commits:
@@ -1305,6 +1402,13 @@ class DevNotesMirror:
                         lines[parsed["id"]] = {"kind": parsed["kind"], "sha256": parsed["sha256"],
                                                "commit": commit}
                         self._order.append(parsed["id"])
+                        continue
+                    ex = parse_execution_line(line)
+                    if ex is not None:
+                        key = (ex["registration"], ex["execution"], ex["source"])
+                        if key not in seen_exec:
+                            seen_exec.add(key)
+                            self._executions.append({**ex, "commit": commit})
             self._lines = lines
         return self._lines
 
@@ -1330,6 +1434,10 @@ class DevNotesMirror:
         lines = self._history()
         return [i for i in self._order if kind is None or lines[i]["kind"] == kind]
 
+    def executions(self, registration: str) -> list[dict]:
+        self._history()
+        return [dict(e) for e in self._executions if e["registration"] == registration]
+
     def body(self, finding_id: str) -> str | None:
         want = self.sha256(finding_id)
         if want is None:
@@ -1337,6 +1445,7 @@ class DevNotesMirror:
             return None
         path = registration_body_path(finding_id)
         commits = self._git("log", "--reverse", "--format=%H", self.ref, "--", path).stdout.decode().split()
+        rejected = []
         for commit in commits:
             shown = self._git("show", f"{commit}:{path}", check=False)
             if shown.returncode != 0:
@@ -1344,15 +1453,46 @@ class DevNotesMirror:
             try:
                 text = shown.stdout.decode("utf-8")
             except UnicodeDecodeError:
-                self.notes.append(f"{finding_id}: its mirrored body at {commit} is not UTF-8")
-                return None
+                rejected.append(f"{commit} (not UTF-8)")
+                continue
             if body_sha256(text) != want:
-                self.notes.append(f"{finding_id}: its mirrored body as first committed ({commit}) does not hash to "
-                                  f"its first mirror line's sha256 {want}")
-                return None
+                rejected.append(commit)
+                continue
+            if rejected:
+                self.notes.append(f"{finding_id}: its mirrored body at {rejected} does not hash to its first mirror "
+                                  f"line's sha256; the earliest that does ({commit}) is read")
+            self._body_commits[finding_id] = commit
             return text
+        if rejected:
+            self.notes.append(f"{finding_id}: no commit of its mirrored body ({rejected}) hashes to its first mirror "
+                              f"line's sha256 {want}")
+            return None
         self.notes.append(f"{finding_id}: no body was ever committed at {path}")
         return None
+
+    def body_commit(self, finding_id: str) -> str | None:
+        """The commit `body` read the verified body at (None until a body verified)."""
+        if finding_id not in self._body_commits:
+            self.body(finding_id)
+        return self._body_commits.get(finding_id)
+
+
+def resolve_remote_main(repo: Path, remote: str = "origin", branch: str = "main",
+                        runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
+    """The commit the REAL remote's `branch` names, fetched into `repo`: `git ls-remote <remote>
+    refs/heads/<branch>` (the remote, never a local ref), then `git fetch <remote> <sha>` so its history can
+    be read. Raises MirrorError (UNKNOWN) when either fails."""
+    ls = runner(["git", "-C", str(repo), "ls-remote", "--exit-code", remote, f"refs/heads/{branch}"],
+                capture_output=True, text=True)
+    sha = (ls.stdout or "").split()[0] if ls.returncode == 0 and (ls.stdout or "").strip() else None
+    if sha is None or not HEX40.match(sha):
+        raise MirrorError(f"git ls-remote {remote} refs/heads/{branch} in {repo} did not answer a commit: "
+                         f"{(ls.stderr or '').strip()[:300]}")
+    fetched = runner(["git", "-C", str(repo), "fetch", "--quiet", "--no-tags", remote, sha],
+                     capture_output=True, text=True)
+    if fetched.returncode != 0:
+        raise MirrorError(f"git fetch {remote} {sha} in {repo}: {(fetched.stderr or '').strip()[:300]}")
+    return sha
 
 
 # --- GitHub's record of the settle workflow's runs (SEAL.md section 4) --------------------------
@@ -1366,12 +1506,15 @@ SETTLE_RUN_NAME = re.compile(
 
 
 def github_settle_run(api_run: Mapping[str, Any]) -> dict:
-    """One run as GitHub's runs API serves it (`GET .../actions/workflows/settle.yml/runs`), normalised.
+    """One run as GitHub's runs API serves it (`GET .../actions/workflows/settle.yml/runs`, or one attempt
+    of it, `.../runs/{id}/attempts/{n}`), normalised.
 
-    `{"run_id", "head_sha", "started_at" (run_started_at, else created_at), "created_at", "status",
-    "conclusion", "event", "display_title", "mode", "registration", "round", "role", "week_start"}`. The
-    dispatch inputs are read from `display_title` (SETTLE_RUN_NAME); a title that does not match, or a run
-    not dispatched by hand, leaves them None (unreadable), never guessed.
+    `{"run_id", "head_sha", "started_at", "created_at", "run_started_at", "run_attempt", "status",
+    "conclusion", "event", "display_title", "mode", "registration", "round", "role", "week_start"}`.
+    `started_at` is GitHub's `created_at`, the dispatch time: a re-run moves `run_started_at` but never
+    `created_at`, so the window and the order are read from it (SEAL.md section 4). The dispatch inputs are
+    read from `display_title` (SETTLE_RUN_NAME); a title that does not match, or a run not dispatched by
+    hand, leaves them None (unreadable), never guessed.
     """
     title = str(api_run.get("display_title") or "")
     m = SETTLE_RUN_NAME.match(title) if api_run.get("event") == "workflow_dispatch" else None
@@ -1381,8 +1524,9 @@ def github_settle_run(api_run: Mapping[str, Any]) -> dict:
                   "round": int(m["round"]) if m["round"] else None, "role": m["role"] or None,
                   "week_start": int(m["week_start"]) if m["week_start"] else None}
     return {"run_id": api_run.get("id"), "head_sha": api_run.get("head_sha"),
-            "started_at": api_run.get("run_started_at") or api_run.get("created_at"),
-            "created_at": api_run.get("created_at"), "status": api_run.get("status"),
+            "started_at": api_run.get("created_at"), "created_at": api_run.get("created_at"),
+            "run_started_at": api_run.get("run_started_at"), "run_attempt": api_run.get("run_attempt"),
+            "status": api_run.get("status"),
             "conclusion": api_run.get("conclusion"), "event": api_run.get("event"), "display_title": title,
             **inputs}
 

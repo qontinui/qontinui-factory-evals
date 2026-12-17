@@ -490,3 +490,60 @@ def test_break_a_web_flow_committer_whose_signed_payload_names_someone_else():
     v["payload"] = v["payload"].replace("committer GitHub <noreply@github.com>", "committer Mallory <m@example.com>")
     reason, _ = break_of(g)
     assert "signed payload" in reason
+
+
+# --- GitHub's record of the settle runs, read as each run's attempt 1 (SEAL.md section 4; A6) --------------
+
+
+def test_a_re_run_settle_run_is_read_as_its_first_attempt():
+    rid = "00000000-0000-4000-8000-0000000000aa"
+    title = f"settle-dispatch mode=settle registration={rid} round=5 role= week_start="
+    latest = {"id": 9, "run_attempt": 2, "head_sha": "a" * 40, "created_at": "2026-12-16T00:00:00Z",
+              "run_started_at": "2026-12-16T05:00:00Z", "status": "completed", "conclusion": "success",
+              "event": "workflow_dispatch", "display_title": title}
+    first = dict(latest, run_attempt=1, run_started_at="2026-12-16T00:00:01Z", conclusion="failure")
+    plain = dict(latest, id=8, run_attempt=1)
+    seen = []
+
+    def get(url, headers):
+        seen.append(url)
+        if url.endswith("/actions/runs/9/attempts/1"):
+            return 200, {}, json.dumps(first).encode()
+        return 200, {}, json.dumps({"workflow_runs": [latest, plain]}).encode()
+
+    runs = settle.github_settle_runs(get)
+    by_id = {r["run_id"]: r for r in runs}
+    assert by_id[9]["conclusion"] == "failure" and by_id[9]["run_attempt"] == 1 and by_id[9]["latest_attempt"] == 2
+    assert by_id[9]["started_at"] == "2026-12-16T00:00:00Z"  # GitHub's created_at, which a re-run never moves
+    assert by_id[8]["conclusion"] == "success"
+    assert any(u.endswith("/attempts/1") for u in seen)
+
+    def broken(url, headers):
+        if "/attempts/" in url:
+            return 404, {}, b"{}"
+        return get(url, headers)
+
+    with pytest.raises(settle.FreezeBreak):
+        settle.github_settle_runs(broken)
+
+
+def test_first_push_time_is_the_earliest_activity_entry_that_carries_the_commit():
+    entries = [{"id": 1, "after": "c1", "timestamp": "2026-12-10T00:00:00Z", "ref": "refs/heads/main"},
+               {"id": 2, "after": "c3", "timestamp": "2026-12-12T00:00:00Z", "ref": "refs/heads/main"},
+               {"id": 3, "after": "c4", "timestamp": "2026-12-13T00:00:00Z", "ref": "refs/heads/main"}]
+    ancestry = {("c2", "c3"), ("c2", "c4"), ("c3", "c4"), ("c1", "c3"), ("c1", "c4")}
+    contains = lambda a, d: (a, d) in ancestry
+    assert settle.first_push_time(entries, "c2", contains) == settle.unix("2026-12-12T00:00:00Z")
+    assert settle.first_push_time(entries, "c1", contains) == settle.unix("2026-12-10T00:00:00Z")
+    assert settle.first_push_time(entries, "c9", contains) is None
+
+
+def test_read_activity_reads_the_repository_it_is_given():
+    seen = []
+
+    def get(url, headers):
+        seen.append(url)
+        return 200, {}, b"[]"
+
+    entries, pages = settle.read_activity(settle.GitHub("t", get), "qontinui", "qontinui-dev-notes")
+    assert entries == [] and "/repos/qontinui/qontinui-dev-notes/activity?" in seen[0]

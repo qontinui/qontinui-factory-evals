@@ -230,10 +230,11 @@ class GitHub:
             raise FreezeBreak(f"GitHub answered {url} with no JSON") from e
 
 
-def read_activity(gh: GitHub) -> tuple[list[dict], int]:
-    """Every activity entry GitHub serves for `main`, following each page; and the page count."""
-    query = urllib.parse.urlencode({"ref": REF, "direction": "desc", "per_page": PER_PAGE})
-    url: str | None = f"/repos/{OWNER}/{REPO}/activity?{query}"
+def read_activity(gh: GitHub, owner: str = OWNER, repo: str = REPO, ref: str = REF) -> tuple[list[dict], int]:
+    """Every activity entry GitHub serves for `ref` of `owner/repo` (qontinui-claude-config's `main` unless
+    told otherwise), following each page; and the page count."""
+    query = urllib.parse.urlencode({"ref": ref, "direction": "desc", "per_page": PER_PAGE})
+    url: str | None = f"/repos/{owner}/{repo}/activity?{query}"
     entries: list[dict] = []
     pages = 0
     while url:
@@ -446,11 +447,15 @@ SETTLE_WORKFLOW = "settle.yml"
 
 def github_settle_runs(http_get: HttpGet = default_http_get, token: str | None = None) -> list[dict]:
     """Every workflow_dispatch run of this repository's settle workflow, as GitHub records it, every page
-    followed, each normalised by `seal.registrations.github_settle_run`.
+    followed, each normalised by `seal.registrations.github_settle_run` AS ITS FIRST ATTEMPT.
 
     `GET /repos/qontinui/qontinui-factory-evals/actions/workflows/settle.yml/runs?event=workflow_dispatch`
-    (repository fixed here, never an input). Any answer but 200 with a `workflow_runs` list raises
-    FreezeBreak: an unread record is UNKNOWN, never empty.
+    (repository fixed here, never an input). The list serves a run's LATEST attempt, so a run re-run
+    (`run_attempt` above 1) is read again through the attempts route, `GET .../actions/runs/{id}/attempts/1`,
+    and that attempt's record (its conclusion, commit and inputs) is the run's: a re-run attempt is ignored
+    (SEAL.md section 4: neither re-running nor cancelling a run can choose the read). The record keeps
+    `latest_attempt`. Any answer but 200 with a `workflow_runs` list (or a run object for an attempt)
+    raises FreezeBreak: an unread record is UNKNOWN, never empty.
     """
     from seal.registrations import github_settle_run
 
@@ -476,9 +481,57 @@ def github_settle_runs(http_get: HttpGet = default_http_get, token: str | None =
         runs = doc.get("workflow_runs") if isinstance(doc, dict) else None
         if not isinstance(runs, list):
             raise FreezeBreak(f"GitHub answered {url} with no workflow_runs list")
-        out.extend(github_settle_run(r) for r in runs)
+        for r in runs:
+            attempt = r.get("run_attempt")
+            if isinstance(attempt, int) and attempt > 1:
+                first = _first_attempt(http_get, headers, r.get("id"))
+                out.append({**github_settle_run(first), "latest_attempt": attempt})
+            else:
+                out.append({**github_settle_run(r), "latest_attempt": attempt})
         url = next_link(response_headers.get("link"))
     return out
+
+
+def _first_attempt(http_get: HttpGet, headers: dict[str, str], run_id: Any) -> dict:
+    """GitHub's record of attempt 1 of settle run `run_id` (the attempts route); FreezeBreak when unread."""
+    url = f"{API}/repos/{EVALS_FULL_NAME}/actions/runs/{int(run_id)}/attempts/1"
+    status, _, body = http_get(url, headers)
+    if status != 200:
+        raise FreezeBreak(f"GitHub answered {status} for {url}")
+    try:
+        doc = json.loads(body)
+    except json.JSONDecodeError as e:
+        raise FreezeBreak(f"GitHub answered {url} with no JSON") from e
+    if not isinstance(doc, dict) or doc.get("id") != int(run_id) or doc.get("run_attempt") != 1:
+        raise FreezeBreak(f"GitHub answered {url} with no record of attempt 1 of run {run_id}")
+    return doc
+
+
+# --- GitHub's record of when a commit reached qontinui-dev-notes main (replay/run.py, A3) ------------
+
+DEV_NOTES_OWNER = "qontinui"
+DEV_NOTES_REPO = "qontinui-dev-notes"
+
+
+def dev_notes_activity(token: str | None, http_get: HttpGet = default_http_get) -> list[dict]:
+    """GitHub's repository activity record for qontinui-dev-notes `main` (`read_activity`, the reader freeze
+    mode uses), every page followed. FreezeBreak when it cannot be read: UNKNOWN, never empty."""
+    entries, _ = read_activity(GitHub(token or "", http_get), DEV_NOTES_OWNER, DEV_NOTES_REPO, REF)
+    return [e for e in entries if e.get("ref") == REF]
+
+
+def first_push_time(entries: list[dict], commit: str, contains: Callable[[str, str], bool | None]) -> int | None:
+    """When `commit` first reached the branch, by GitHub's activity record: the time of the EARLIEST entry
+    whose `after` is `commit` or has it as an ancestor (`contains(ancestor, descendant)`, None when that
+    cannot be read). None when no entry shows it: the record does not show the commit was pushed (an entry
+    the record missed, or one whose `after` this clone cannot read, is never guessed)."""
+    for e in sorted(entries, key=lambda e: (unix(e["timestamp"]), str(e.get("id")))):
+        after = e.get("after")
+        if not after:
+            continue
+        if after == commit or contains(commit, after):
+            return unix(e["timestamp"])
+    return None
 
 
 def item_commit(item: dict) -> str:

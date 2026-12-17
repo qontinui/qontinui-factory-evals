@@ -21,7 +21,14 @@ never sees the plaintext.
     python -m replay.egress --listen 0.0.0.0:3128 --allow api.anthropic.com:443 [--log <file>]
 
 `network_commands()` and `agent_network_args()` give the docker commands that
-build the topology; replay/run.py runs them.
+build the topology; replay/run.py runs them. The agent's container is given a
+resolver that does not exist (`--dns=DEAD_DNS`, an address of TEST-NET-1,
+RFC 5737, which routes nowhere), so a name lookup from it cannot leave as a DNS
+query either: the proxy resolves the one allowed host itself. Docker engines
+before 26.0 let a container on an `--internal` network resolve external names
+through the daemon's embedded DNS (CVE-2024-29018), so `check_engine` refuses
+an engine older than `MIN_ENGINE_MAJOR` and the run records the version it
+read.
 """
 
 from __future__ import annotations
@@ -34,6 +41,9 @@ import time
 from pathlib import Path
 
 DEFAULT_ALLOW = ("api.anthropic.com:443",)
+# A resolver address that answers nothing (TEST-NET-1, RFC 5737).
+DEAD_DNS = "192.0.2.1"
+MIN_ENGINE_MAJOR = 26
 MAX_HEAD = 16384
 HEAD_TIMEOUT = 30
 
@@ -160,10 +170,37 @@ def network_commands(internal: str, proxy_container: str, image: str, allow=DEFA
 
 
 def agent_network_args(internal: str, proxy_container: str, port: int = 3128) -> list[str]:
-    """`docker run` arguments that put the agent on the internal network behind the proxy."""
+    """`docker run` arguments that put the agent on the internal network behind the proxy, with a
+    resolver that answers nothing (module doc)."""
     url = f"http://{proxy_container}:{port}"
-    return [f"--network={internal}", f"--env=HTTPS_PROXY={url}", f"--env=https_proxy={url}",
+    return [f"--network={internal}", f"--dns={DEAD_DNS}", f"--env=HTTPS_PROXY={url}", f"--env=https_proxy={url}",
             f"--env=HTTP_PROXY={url}", f"--env=http_proxy={url}", "--env=NO_PROXY=", "--env=no_proxy="]
+
+
+class EngineRefused(RuntimeError):
+    """The docker engine is too old, or its version cannot be read."""
+
+
+def engine_version(docker: str = "docker", run=None) -> str:
+    """The docker server's version string (`docker version --format {{.Server.Version}}`)."""
+    import subprocess
+    run = run or subprocess.run
+    proc = run([docker, "version", "--format", "{{.Server.Version}}"], capture_output=True, text=True)
+    version = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not version:
+        raise EngineRefused(f"the docker engine's version could not be read: {(proc.stderr or '').strip()[:300]}")
+    return version
+
+
+def check_engine(version: str) -> str:
+    """`version` when its major is at least MIN_ENGINE_MAJOR, else EngineRefused (module doc)."""
+    head = version.split(".", 1)[0]
+    if not head.isdigit():
+        raise EngineRefused(f"docker engine version {version!r} is not readable as a number")
+    if int(head) < MIN_ENGINE_MAJOR:
+        raise EngineRefused(f"docker engine {version} is older than {MIN_ENGINE_MAJOR}.0: its internal networks "
+                            "resolve external names (CVE-2024-29018)")
+    return version
 
 
 def main(argv=None) -> int:

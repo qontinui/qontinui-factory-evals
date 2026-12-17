@@ -42,10 +42,11 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: read
-  id-token: write
-  attestations: write
+# Nothing by default: each job grants only what it needs. The read job, which
+# runs this repository's code against the mirrors and GitHub's record, holds
+# `contents: read` alone; the attest job, which runs no repository code, holds
+# the only `id-token: write` / `attestations: write` grants.
+permissions: {}
 
 # Never cancel a run: cancelling the first counting run voids a settling read,
 # and SEAL.md section 4 records every run, so each dispatch gets its own group.
@@ -60,6 +61,8 @@ jobs:
     # not verify under --deny-self-hosted-runners.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Refuse unless dispatched from a tag
         env:
@@ -131,10 +134,32 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  attest:
+    name: attest ${{ inputs.mode }} log
+    # Only a run whose read completed: a freeze read with a break fails the
+    # read job, so this job does not run and the log is never attested
+    # (SEAL.md section 4). It checks out nothing and runs no repository code;
+    # it attests exactly the bytes the read job uploaded.
+    needs: read
+    if: needs.read.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the log
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.mode }}-log
+          path: log
+
+      - name: Log sha256
+        env:
+          LOG: log/${{ inputs.mode }}-log.json
+        run: sha256sum "$LOG"
+
       - name: Attest the log
-        # Only a run whose read completed: a freeze read with a break fails the
-        # step above and is never attested (SEAL.md section 4).
-        if: success()
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ env.LOG }}
+          subject-path: log/${{ inputs.mode }}-log.json

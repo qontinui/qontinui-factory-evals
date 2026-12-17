@@ -254,6 +254,127 @@ def test_touches_tests_reads_quoted_and_renamed_paths():
     assert score.touches_tests("diff --git a/src/ok.py b/src/ok.py\n") == []
 
 
+@pytest.mark.parametrize("path, content", [
+    ("conftest.py", b"collect_ignore = ['tests']\n"),
+    ("tests_helpers/conftest.py", b"x = 1\n"),
+    ("pytest.ini", b"[pytest]\naddopts = --co\n"),
+    ("tox.ini", b"[pytest]\n"),
+    ("setup.cfg", b"[tool:pytest]\n"),
+    ("sitecustomize.py", b"import sys\n"),
+    ("usercustomize.py", b"import sys\n"),
+    ("evil.pth", b"import os\n"),
+    (".cargo/config.toml", b"[alias]\ntest = 'check'\n"),
+])
+def test_a_patch_touching_test_configuration_is_rejected(fx, path, content):
+    ws = agent_workspace(fx, "cfg")
+    (ws / "calc.py").write_bytes(CALC_HEAD)
+    (ws / path).parent.mkdir(parents=True, exist_ok=True)
+    (ws / path).write_bytes(content)
+    patch = score.extract_patch(ws, fx.base, fx.clone)
+    stub = StubExecutor(exit=0)
+    result = score.score_replicate(fx.task, patch, stub, clone=fx.clone, work=fx.root)
+    assert result.status == "rejected_test_patch" and not result.passed and stub.calls == 0, result.to_dict()
+    assert path in result.detail
+
+
+@pytest.mark.parametrize("name, before, after, rejected", [
+    ("pyproject.toml", b"[project]\nname='x'\n", b"[project]\nname='x'\n[tool.pytest.ini_options]\naddopts='-k nothing'\n", True),
+    ("pyproject.toml", b"[project]\nname='x'\n", b"[project]\nname='y'\n", False),
+    ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\n[lib]\ntest = false\n", True),
+    ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\n[[test]]\nname='t'\nharness=false\n", True),
+    ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\nautotests = false\n", True),
+    ("Cargo.toml", b"[package]\nname='x'\n", b"[package]\nname='x'\nversion='1.0.0'\n", False),
+])
+def test_a_patch_changing_test_settings_in_a_manifest_is_rejected(tmp_path, name, before, after, rejected):
+    clone = tmp_path / "m"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"calc.py": CALC_BASE, name: before}, "base")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py": TEST_CALC}, "fix (#4)")
+    task = task_from_range(clone, "fixture/m", 4, base, head, "Fix add.", size_bucket="S")
+    ws = truncated_clone(clone, base, tmp_path / "ws", head=head)
+    (ws / "calc.py").write_bytes(CALC_HEAD)
+    (ws / name).write_bytes(after)
+    patch = score.extract_patch(ws, base, clone)
+    work = tmp_path / "w"
+    work.mkdir()
+    result = score.score_replicate(task, patch, StubExecutor(exit=0), clone=clone, work=work)
+    if rejected:
+        assert result.status == "rejected_test_patch" and name in result.detail, result.to_dict()
+    else:
+        assert result.status == "pass", result.to_dict()
+
+
+def test_pytest_runs_without_conftest_or_cache_unless_the_head_conftest_is_withheld(tmp_path):
+    tree = tmp_path / "t"
+    (tree / "tests").mkdir(parents=True)
+    (tree / "tests" / "test_x.py").write_text("def test_x():\n    pass\n")
+    cmd = score.entry_command("pytest", "tests/test_x.py", tree, sys.executable)
+    assert "--noconftest" in cmd and cmd[cmd.index("-p") + 1] == "no:cacheprovider"
+    assert cmd[-1].endswith("test_x.py")
+    cmd2 = score.entry_command("pytest", "tests/test_x.py", tree, sys.executable, noconftest=False)
+    assert "--noconftest" not in cmd2 and "no:cacheprovider" in cmd2
+    assert score.has_conftest({"tests/conftest.py": b"x"}) and not score.has_conftest({"tests/test_x.py": b"x"})
+
+
+def test_withheld_tests_carry_the_heads_conftest(tmp_path):
+    clone = tmp_path / "c"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"calc.py": CALC_BASE, "conftest.py": b"# base\n"}, "base")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py": TEST_CALC, "conftest.py": b"# head\n"},
+                  "fix (#5)")
+    task = task_from_range(clone, "fixture/c", 5, base, head, "Fix add.", size_bucket="S")
+    files = score.withheld_for(task, clone)
+    assert files["conftest.py"] == b"# head\n" and score.has_conftest(files)
+
+
+def test_dependency_plan_keys_on_the_lockfiles(tmp_path):
+    clone = tmp_path / "d"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    head = commit(clone, {"Cargo.toml": b"[package]\nname='x'\n", "Cargo.lock": b"version = 3\n",
+                          "requirements.txt": b"six==1.16.0\n"}, "a")
+    plan = score.dependency_plan(clone, head)
+    assert plan["cargo"]["manifests"] == ["Cargo.toml"] and len(plan["cargo"]["key"]) == 64
+    assert plan["python"]["tool"] == "pip" and plan["python"]["lockfile"] == "requirements.txt"
+    head2 = commit(clone, {"README.md": b"x\n"}, "b")
+    assert score.dependency_plan(clone, head2) == plan  # an unrelated change keeps the keys
+    head3 = commit(clone, {"Cargo.lock": b"version = 4\n"}, "c")
+    assert score.dependency_plan(clone, head3)["cargo"]["key"] != plan["cargo"]["key"]
+
+
+def test_dependency_cache_fetches_once_with_network_and_mounts_read_only(tmp_path):
+    clone = tmp_path / "d"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"Cargo.toml": b"[package]\nname='x'\n", "Cargo.lock": b"version = 3\n",
+                          "calc.py": CALC_BASE}, "a")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py": TEST_CALC}, "fix (#6)")
+    task = task_from_range(clone, "fixture/d", 6, base, head, "Fix add.", size_bucket="S")
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=b"[source.vendored]\n", stderr=b"")
+
+    cache = score.DependencyCache(tmp_path / "cache", "img@sha256:" + "c" * 64, runner=runner)
+    work = tmp_path / "w"
+    work.mkdir()
+    first = cache.ensure(task, clone, work)
+    assert first["cargo"]["fetched"] is True and len(calls) == 1
+    assert "--network=bridge" in calls[0] and "vendor" in calls[0] and "--locked" in calls[0]
+    assert (Path(first["cargo"]["dir"]) / "config.toml").read_bytes() == b"[source.vendored]\n"
+    again = cache.ensure(task, clone, work)
+    assert again["cargo"]["fetched"] is False and len(calls) == 1  # a hit fetches nothing
+    mounts = score.dependency_mounts(again)
+    assert all(m.endswith(":ro") for m in mounts if m.startswith("--volume="))
+    assert any(score.DEPS_CARGO in m for m in mounts)
+    ex = score.DockerExecutor(image="ghcr.io/x/y@sha256:" + "a" * 64)
+    args = ex.container_args(Path("."), "n", again)
+    assert "--network=none" in args and any(m in args for m in mounts)
+
+
 def test_a_patch_that_does_not_apply_scores_zero(fx):
     bad = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n-nothing like this\n+x\n"
     result = score.score_replicate(fx.task, bad, StubExecutor(0), clone=fx.clone, work=fx.root)
@@ -346,28 +467,87 @@ def test_impossible_choice_is_seeded(fx):
     assert pick == again and len(set(pick)) > 1
 
 
+def _defect(fx, task, seed, executor=None):
+    return controls.seeded_defect(task, controls.control_stream(seed, "seeded-defect", task.task_id), fx.clone,
+                                  executor=executor or local(), work=fx.root)
+
+
 def test_seeded_defect_is_scored_failed(fx):
     seen = set()
-    for i in range(12):
+    for i in range(6):
         seed = f"{i:02x}" * 32
-        defect = controls.seeded_defect(fx.task, controls.control_stream(seed, "seeded-defect", fx.task.task_id),
-                                        fx.clone)
+        defect = _defect(fx, fx.task, seed)
         assert defect.path == "calc.py" and defect.lines == (2, 3)
         assert "tests/" not in defect.patch
-        again = controls.seeded_defect(fx.task, controls.control_stream(seed, "seeded-defect", fx.task.task_id),
-                                       fx.clone)
-        assert again == defect
+        assert sorted(tuple(k) for k in defect.kept) == [("calc.py", op) for op in
+                                                        sorted(controls.SEEDED_DEFECT_OPERATORS)]
+        assert _defect(fx, fx.task, seed) == defect
         if defect.operator in seen:
             continue
         seen.add(defect.operator)
         result = score.score_replicate(fx.task, defect.patch, local(), clone=fx.clone, work=fx.root)
-        assert result.status == "fail", (defect.record(), result.to_dict())
+        assert result.status == "fail" and controls.detected(result, fx.task), (defect.record(), result.to_dict())
     assert seen == set(controls.SEEDED_DEFECT_OPERATORS)
 
 
 def test_seeded_defect_refuses_a_range_with_no_changed_code(fx):
     with pytest.raises(controls.ControlUnavailable):
-        controls.seeded_defect(fx.passing_task, stream(SEED, "seeded-defect"), fx.clone)
+        controls.seeded_defect(fx.passing_task, stream(SEED, "seeded-defect"), fx.clone, executor=local())
+
+
+@pytest.fixture
+def mixed(tmp_path):
+    """A range that changes calc.py (the tests catch a defect there), notes.py (no test reads it),
+    README.md and a lockfile."""
+    clone = tmp_path / "mixed"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"calc.py": CALC_BASE, "notes.py": b"X = 1\n", "README.md": b"r\n",
+                          "Cargo.lock": b"# lock\n"}, "base")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/test_calc.py": TEST_CALC, "notes.py": b"X = 1\nY = 2\n",
+                          "README.md": b"r\nmore docs\n", "Cargo.lock": b"# lock\nversion = 3\n"}, "fix (#3)")
+    task = task_from_range(clone, "fixture/mixed", 3, base, head, "Fix add.", size_bucket="S")
+    work = tmp_path / "mwork"
+    work.mkdir()
+    return clone, task, work
+
+
+def test_seeded_defect_candidates_are_code_files_only(mixed):
+    clone, task, _work = mixed
+    assert controls.defect_candidates(task, clone) == ["calc.py", "notes.py"]
+    assert not controls.is_code_path("README.md") and not controls.is_code_path("Cargo.lock")
+    assert controls.is_code_path("src/lib.rs") and controls.is_code_path("a/b.py")
+
+
+def test_seeded_defect_draws_only_among_candidates_the_tests_fail(mixed):
+    """notes.py is a code candidate, but blanking or reverting it fails no withheld test: it is
+    scored at plan time, recorded, and never drawn."""
+    clone, task, work = mixed
+    for i in range(6):
+        d = controls.seeded_defect(task, controls.control_stream(f"{i:02x}" * 32, "seeded-defect", task.task_id),
+                                   clone, executor=local(), work=work)
+        assert d.path == "calc.py"
+        assert {tuple(k)[0] for k in d.kept} == {"calc.py"}
+        scored = {(c["path"], c["operator"]): c for c in d.candidates}
+        assert set(scored) == {(p, op) for p in ("calc.py", "notes.py") for op in controls.SEEDED_DEFECT_OPERATORS}
+        assert all(not c["fails_tests"] for k, c in scored.items() if k[0] == "notes.py")
+        assert d.record()["draw"] == [d.path, d.operator]
+
+
+def test_seeded_defect_refuses_when_no_candidate_fails_the_tests(mixed):
+    clone, task, work = mixed
+    with pytest.raises(controls.ControlUnavailable, match="fails"):
+        controls.seeded_defect(task, stream(SEED, "seeded-defect"), clone, executor=StubExecutor(exit=0), work=work)
+
+
+def test_detected_needs_a_fail_with_every_entry_point_run(fx):
+    R = score.Result
+    ran = [{"path": "tests/test_calc.py", "kind": "python", "command": ["python"], "exit": 1}]
+    assert controls.detected(R(status="fail", runs=ran), fx.task)
+    for status in ("timeout", "rejected_test_patch", "apply_failed", "pass"):
+        assert not controls.detected(R(status=status, runs=ran), fx.task)
+    assert not controls.detected(R(status="fail", runs=[{**ran[0], "command": None}]), fx.task)
+    assert not controls.detected(R(status="fail", runs=[]), fx.task)
 
 
 def test_blank_lines_keeps_line_endings():
@@ -567,3 +747,15 @@ def test_egress_network_commands_build_an_internal_network():
     assert "api.anthropic.com:443" in cmds[1]
     args = egress.agent_network_args("replay-internal", "replay-proxy")
     assert "--network=replay-internal" in args and "--env=HTTPS_PROXY=http://replay-proxy:3128" in args
+    assert f"--dns={egress.DEAD_DNS}" in args
+
+
+def test_egress_refuses_a_docker_engine_older_than_26():
+    assert egress.check_engine("26.1.4") == "26.1.4" and egress.check_engine("27.0.0-ce") == "27.0.0-ce"
+    for old in ("25.0.5", "20.10.24"):
+        with pytest.raises(egress.EngineRefused, match="26"):
+            egress.check_engine(old)
+    with pytest.raises(egress.EngineRefused):
+        egress.check_engine("")
+    assert egress.engine_version(run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="26.0.0\n",
+                                                                                       stderr="")) == "26.0.0"

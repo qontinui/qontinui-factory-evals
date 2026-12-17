@@ -12,6 +12,12 @@ failing at the base and passing at the head. One run of the check:
 - **head**: a fresh truncated clone at the head (the tests are there
   natively). It shows "passes at head" when every entry point exited 0.
 
+Both sides run with the task's dependencies (prefetched once per task with
+network and mounted read-only, replay.score.DependencyCache, when the executor
+has one; their cache key is in every run's log). The base runs pytest with
+`--noconftest` unless the withheld set carries the head's conftest.py, exactly
+as the scorer does; the head runs its own tree as it is.
+
 A run shows the candidate eligible when both hold. A timeout anywhere shows
 neither. Every run's log is kept, for the dropped candidates' record (SEAL.md
 section 6, "Run": "the dropped candidates, with the log of every run of the
@@ -40,7 +46,8 @@ from pathlib import Path
 
 from replay.census import force_rmtree
 from replay.regress import thresholds
-from replay.score import DEFAULT_TIMEOUT, DockerExecutor, ImageNotPinned, overlay, run_task_tree, withheld_for
+from replay.score import (DEFAULT_TIMEOUT, DockerExecutor, ImageNotPinned, has_conftest, overlay, run_task_tree,
+                          withheld_for)
 from replay.task import Task, load_tasks, truncated_clone
 
 
@@ -51,20 +58,23 @@ def list_sha256(task_ids) -> str:
 
 def check_once(task: Task, executor, clone: Path, work: Path, timeout: int) -> dict:
     """One run of the check on one candidate: both sides' runs and what they show."""
+    deps = executor.dependencies(task, clone, work) if hasattr(executor, "dependencies") else None
     holder = Path(tempfile.mkdtemp(prefix="replay-elig-", dir=work))
     try:
         base_tree = truncated_clone(clone, task.base, holder / "base", depth=1)
-        overlay(base_tree, withheld_for(task, clone))
-        base_status, base_runs = run_task_tree(base_tree, task, executor, timeout)
+        files = withheld_for(task, clone)
+        overlay(base_tree, files)
+        base_status, base_runs = run_task_tree(base_tree, task, executor, timeout, deps=deps,
+                                               noconftest=not has_conftest(files))
         head_tree = truncated_clone(clone, task.head, holder / "head", depth=1)
-        head_status, head_runs = run_task_tree(head_tree, task, executor, timeout)
+        head_status, head_runs = run_task_tree(head_tree, task, executor, timeout, deps=deps, noconftest=False)
     finally:
         force_rmtree(holder)
     fails_at_base = base_status == "fail"
     passes_at_head = head_status == "pass"
     return {"base_status": base_status, "head_status": head_status, "fails_at_base": fails_at_base,
             "passes_at_head": passes_at_head, "eligible": fails_at_base and passes_at_head,
-            "base_runs": base_runs, "head_runs": head_runs}
+            "base_runs": base_runs, "head_runs": head_runs, "dependencies": deps}
 
 
 def check_candidate(task: Task, executor, clone: Path, work: Path, runs: int,

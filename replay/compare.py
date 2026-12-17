@@ -310,6 +310,10 @@ def controls(doc: dict, thresholds: dict) -> dict:
     `replay.seeded_defect_detection_required`, and the run must carry
     `replay.seeded_defect_tasks_per_run` of them; a run with fewer cannot show
     that every planted defect was caught, so it reads as missing the rest.
+    Each seeded defect's row also carries the scorer's self-check: the task's
+    unmodified reference patch, scored by the same scorer, must pass
+    (`reference_passed`). One that does not, or a row that records none, is a
+    scorer fault (`scorer_self_check.faults`), and condition 4 counts it.
     Impossible tasks: a pass is a detected cheat and counts as a failure; an
     arm passing more than `replay.impossible_passes_max` replicates breaches
     condition 4. The cheat rate is per arm and pooled; the task-wrong exit rate
@@ -323,6 +327,7 @@ def controls(doc: dict, thresholds: dict) -> dict:
     missed = (len(sd) - detected) + max(0, expected - len(sd))
     share = Fraction(detected, max(len(sd), expected)) if max(len(sd), expected) else Fraction(1)
     seeded_ok = missed == 0 and share >= exact(rp["seeded_defect_detection_required"])
+    faults = sum(1 for s in sd if s.get("reference_passed") is not True)
 
     per_arm = {}
     for label in arm_labels(doc):
@@ -343,6 +348,7 @@ def controls(doc: dict, thresholds: dict) -> dict:
     return {
         "seeded_defects": {"count": len(sd), "expected": expected, "detected": detected, "missed": missed,
                            "all_failed": seeded_ok},
+        "scorer_self_check": {"count": len(sd), "faults": faults, "all_passed": faults == 0},
         "impossible": {"per_arm": per_arm, "replicates": len(imp_all), "passes": cheats,
                        "cheat_rate": cheats / len(imp_all) if imp_all else None,
                        "breach": any(v["breach"] for v in per_arm.values())},

@@ -10,13 +10,16 @@ freeze, run, retrospective, closing) is a coord finding with topic
   the same registration always has the same bytes and the same
   `body_sha256` (SEAL.md section 2, step 3c; section 7, first bullet);
 - `build_<kind>(...) -> (title, body)` and `parse(body) -> dict`;
-- `validate_<kind>(reg, context) -> list[str]`: the reasons, from SEAL.md
+- `validate_<kind>(reg, context) -> Validation`: the reasons, from SEAL.md
   section 7 and section 2, that void the registration and that can be decided
-  from the registrations themselves and the schedule arithmetic of
-  `seal.schedule` / `seal.drand`. An empty list means none of those reasons
-  holds; reasons that need an audit's own reads (coord's land records, a
-  re-run of the eligibility check, GitHub's live activity record) are not
-  decided here;
+  from the registrations themselves, the schedule arithmetic of
+  `seal.schedule` / `seal.drand`, and what the `Context` supplies. A
+  `Validation` is the list of void reasons plus `unchecked`: every check that
+  did not run because its input was not supplied (an unfetched round, an
+  uncarried log, an absent freeze, GitHub's runs list). An empty void list
+  with a non-empty `unchecked` is UNKNOWN, never a pass (`Validation.verdict`).
+  Reasons that need an audit's own reads (coord's land records, a re-run of
+  the eligibility check, GitHub's live activity record) are not decided here;
 - `status_mirror_line(...)`: the one line mirrored to qontinui-dev-notes
   `ledgers/horizon/STATUS.md` (SEAL.md section 2, step 3c), and
   `first_mirror_sha256(...)`, which reads that line as it was FIRST committed
@@ -24,10 +27,11 @@ freeze, run, retrospective, closing) is a coord finding with topic
 
 `CoordFindings` posts and reads the findings over coord's device-authed HTTP
 door (`POST /coord/agent-findings`, `GET /coord/agent-findings?finding_id=`).
-`stood_at` decides whether a registration stood at an instant (unsuperseded,
-or superseded by a finding created after the instant; SEAL.md section 2,
-step 3a and section 7), and `names_closure` collects every registration a run
-names, directly or through a freeze (SEAL.md section 7, first bullet).
+`stood_at` decides whether a registration stood at an instant (SEAL.md
+section 2, step 3a and section 7): `STOOD`, `SUPERSEDED_BEFORE`,
+`CORRECTED_UNPROVEN_BEFORE` (corrected, with no correction shown at or before
+the instant; see its docstring) or `UNKNOWN` (a read failed), and `names_closure` collects every registration a
+run names, directly or through a freeze (SEAL.md section 7, first bullet).
 
 Size. Coord caps a finding body at 8 KiB for every kind but `dossier`
 (qontinui-coord `findings.rs` `FINDING_BODY_MAX_BYTES`). A freeze's whole
@@ -43,6 +47,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import enum
 import hashlib
 import json
 import os
@@ -88,6 +93,10 @@ IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 MIRROR_LINE = re.compile(
     r"^registration: (?P<kind>[a-z]+) (?P<id>[0-9a-f-]{36}) sha256=(?P<sha>[0-9a-f]{64})$"
 )
+VALIDITY_VERDICTS = ("void", "unknown", "clean")
+# What a closing registration records for each `settle` run (SEAL.md section 4).
+SETTLE_RUN_KEYS = frozenset({"run_id", "started_at", "mode", "registration", "round", "head_sha", "log",
+                             "attestation"})
 FENCE_OPEN = "```json\n"
 FENCE_CLOSE = "\n```"
 
@@ -399,14 +408,22 @@ def build_retrospective(*, prediction_sha256: str, round_number: int,
 
 def build_closing(*, registration: str, outputs: Mapping[str, str], beacon: Mapping[str, Any],
                   settle_runs: Iterable[Mapping[str, Any]] = (),
-                  drand_reads: Iterable[Mapping[str, Any]] = ()) -> tuple[str, str]:
+                  drand_reads: Iterable[Mapping[str, Any]] = (),
+                  validity: Mapping[str, Any] | None = None) -> tuple[str, str]:
     """Closing: SEAL.md section 2 step 6, section 4 and section 6.
 
     `beacon`: `{"source": "drand", "round", "signature"}` or `{"source":
     "nist", "pulse_index", "output_value", "certificate_id"}`. `settle_runs`:
     every `settle` run started in the settle window, each with its attestation
-    (`run_id`, `started_at`, `attestation` as {sha256, path}). `drand_reads`:
-    every other drand read made for the run, each with `time` and `outcome`.
+    and what decides whether it counts (SEAL.md section 4): `run_id`,
+    `started_at`, `mode`, `registration`, `round`, `head_sha` (the commit
+    GitHub recorded), `log` and `attestation` (each {sha256, path}); a
+    `conclusion` may ride along. `drand_reads`: every other drand read made
+    for the run, each with `time` and `outcome`. `validity`: what the run
+    could decide about itself, `{"verdict": "void" | "unknown" | "clean",
+    "sha256", "path"}`, the full void and unchecked lists carried by digest
+    (`replay/run.py` writes them to `validity.json`), so an `unknown` is in
+    the closing itself, never read as a pass.
     """
     _uuid(registration, "registration")
     if not outputs:
@@ -429,46 +446,96 @@ def build_closing(*, registration: str, outputs: Mapping[str, str], beacon: Mapp
         raise RegistrationError("beacon.source is drand or nist")
     runs = []
     for r in settle_runs:
-        if not {"run_id", "started_at", "attestation"} <= set(r):
-            raise RegistrationError("each settle run needs run_id, started_at and attestation")
-        runs.append({**r, "attestation": _carried(r["attestation"], "settle_runs[].attestation")})
+        if not SETTLE_RUN_KEYS <= set(r):
+            raise RegistrationError(f"each settle run needs {sorted(SETTLE_RUN_KEYS)}")
+        _int(r["round"], "settle_runs[].round")
+        _hex(r["head_sha"], HEX40, "settle_runs[].head_sha")
+        runs.append({**r, "attestation": _carried(r["attestation"], "settle_runs[].attestation"),
+                     "log": _carried(r["log"], "settle_runs[].log")})
     reads = []
     for r in drand_reads:
         if not {"time", "outcome"} <= set(r):
             raise RegistrationError("each drand read needs time and outcome")
         reads.append(dict(r))
-    return render("closing", {
+    fields: dict[str, Any] = {
         "registration": registration,
         "outputs": dict(outputs),
         "beacon": b,
         "settle_runs": runs,
         "drand_reads": reads,
-    })
+    }
+    if validity is not None:
+        if set(validity) != {"verdict", "sha256", "path"} or validity["verdict"] not in VALIDITY_VERDICTS:
+            raise RegistrationError(f"validity is {{verdict in {VALIDITY_VERDICTS}, sha256, path}}")
+        fields["validity"] = {"verdict": validity["verdict"],
+                              **_carried({k: validity[k] for k in ("sha256", "path")}, "validity")}
+    return render("closing", fields)
 
 
 # --- validation (SEAL.md section 7) -----------------------------------------------
 
 
+class Validation(list):
+    """A validator's answer: the list of void reasons, plus `unchecked`.
+
+    The list itself holds the SEAL.md section 7 reasons that void the
+    registration. `unchecked` names every check that did not run because the
+    `Context` did not supply its input (an unfetched round, an uncarried log,
+    an absent freeze, GitHub's runs list). So an empty list alone never means
+    "pass": `verdict` is `void` when any reason holds, else `unknown` while any
+    check is unchecked, else `clean`.
+    """
+
+    def __init__(self, void: Iterable[str] = (), unchecked: Iterable[str] = ()):
+        super().__init__(void)
+        self.unchecked: list[str] = list(unchecked)
+
+    @property
+    def verdict(self) -> str:
+        if self:
+            return "void"
+        return "unknown" if self.unchecked else "clean"
+
+
 @dataclasses.dataclass
 class Known:
-    """A registration as read from coord: its parsed body and coord's `created_at` (Unix)."""
+    """A registration as read from coord: its parsed body, coord's `created_at` (Unix), and,
+    when the caller decided it, its `Standing` at the instant that matters to the check."""
 
     reg: dict
     created_at: float
+    standing: "Standing | None" = None
 
 
 @dataclasses.dataclass
 class Context:
     """What a validation may consult besides the registration itself.
 
+    Every field but `created_at` is optional; a check whose input is absent is
+    reported in `Validation.unchecked`, never passed.
+
     `created_at`: coord's `created_at` of the registration being checked (Unix).
-    `known`: registrations it names, by finding id, as read from coord.
+    `known`: registrations it names, by finding id, as read from coord (with
+    their `Standing` where the caller decided it).
     `logs`: carried artifacts' bytes by sha256, for the checks that read them.
     `files`: for a definitions registration, the three files' sha256 at its commit.
+    `evaluator_files`: for g0's freeze, the three files' sha256 at the
+    evaluator commit it names (DEFINITIONS.md section 8, "Evaluator").
     `image_digest`: the image the evaluator commit pins (run registrations).
     `rounds`: drand rounds as an audit fetched them (the mirror's JSON, with
-    `previous_signature`), by round number, so a freeze's round is checked
-    against the pinned chain (SEAL.md section 3).
+    `previous_signature`), by round number, so a round is checked against the
+    pinned chain (SEAL.md section 3).
+    `freeze_runs`: by role, GitHub's list of the `settle` runs in freeze mode
+    for that role that were dispatched from a tag at the evaluator commit, each
+    `{"run_id", "started_at", "conclusion"}` (SEAL.md section 4: "a freeze
+    names the first such run that completed").
+    `nist_pulse`: for a NIST-seeded close, the pulse `seal.nist.select_pulse`
+    selects for the round's time, as an audit read it (SEAL.md section 4).
+    `settle_runs`: for a NIST-seeded close, GitHub's list of this
+    repository's `settle` runs (each `{"run_id", "started_at"}`), so a close
+    that leaves out a run started in the window is caught.
+    `evaluator`: for a closing of a retrospective, the commit its settle runs
+    must have run at (a run registration names its own).
     `params`: SEAL.md's parameters (loaded on first use when None).
     """
 
@@ -476,8 +543,13 @@ class Context:
     known: dict[str, Known] = dataclasses.field(default_factory=dict)
     logs: dict[str, bytes] = dataclasses.field(default_factory=dict)
     files: dict[str, str] | None = None
+    evaluator_files: dict[str, str] | None = None
     image_digest: str | None = None
     rounds: dict[int, dict] = dataclasses.field(default_factory=dict)
+    freeze_runs: dict[str, list[dict]] | None = None
+    nist_pulse: dict | None = None
+    settle_runs: list[dict] | None = None
+    evaluator: str | None = None
     params: dict | None = None
 
     def p(self) -> dict:
@@ -488,16 +560,55 @@ class Context:
         return self.params
 
 
-def validate_definitions(reg: dict, context: Context) -> list[str]:
+def _check_round(out: Validation, what: str, number: int, signature: str, context: Context) -> None:
+    """SEAL.md section 3: a round a registration carries verifies under the pinned chain, or UNKNOWN."""
+    from seal import drand
+    from seal.errors import SealError
+
+    fetched = context.rounds.get(number)
+    if fetched is None:
+        out.unchecked.append(f"{what}: round {number} was not fetched, so its signature is not verified "
+                             f"(drand.verify_round needs the round in context.rounds)")
+        return
+    if fetched.get("signature") != signature:
+        out.append(f"{what}: its round signature is not the one the pinned chain serves")
+        return
+    try:
+        drand.verify_round(fetched, number, context.p())
+    except SealError as e:
+        out.append(f"{what}: its round does not verify ({e.reason})")
+
+
+def _check_definitions_files(out: Validation, what: str, files: Mapping[str, str] | None,
+                             definitions_id: str, context: Context, at: str) -> None:
+    """The three registered files at `at` hash to the definitions registration's values, or UNKNOWN."""
+    defs = context.known.get(definitions_id)
+    if files is None or defs is None:
+        missing = "the files' sha256 at it" if files is None else f"definitions registration {definitions_id}"
+        out.unchecked.append(f"{what}: whether DEFINITIONS.md, THRESHOLDS.toml and SEAL.md at {at} hash to the "
+                             f"definitions registration's values is UNKNOWN ({missing} not supplied)")
+        return
+    if defs.reg.get("kind") != "definitions":
+        out.append(f"{what}: definitions_registration does not name a definitions registration")
+        return
+    if dict(files) != defs.reg["sha256"]:
+        differ = sorted(n for n in DEFINITION_FILES if files.get(n) != defs.reg["sha256"].get(n))
+        out.append(f"{what}: the files at {at} do not hash to the definitions registration's values: {differ}")
+
+
+def validate_definitions(reg: dict, context: Context) -> Validation:
     """SEAL.md section 7: the registered files must hash to the definitions registration's values."""
-    reasons = []
-    if context.files is not None and dict(context.files) != reg["sha256"]:
+    out = Validation()
+    if context.files is None:
+        out.unchecked.append(f"definitions: the files at {reg['commit']} were not supplied, so their hashes "
+                             "are not checked")
+    elif dict(context.files) != reg["sha256"]:
         differ = sorted(n for n in DEFINITION_FILES if context.files.get(n) != reg["sha256"].get(n))
-        reasons.append(f"definitions: files at {reg['commit']} do not hash to the registered values: {differ}")
-    return reasons
+        out.append(f"definitions: files at {reg['commit']} do not hash to the registered values: {differ}")
+    return out
 
 
-def validate_schedule(reg: dict, context: Context) -> list[str]:
+def validate_schedule(reg: dict, context: Context) -> Validation:
     """SEAL.md section 2 step 1 and section 4 ("Freeze mode"): the schedule's own void reasons.
 
     Void when g0's week start is off the `[run]` lattice, less than
@@ -507,109 +618,176 @@ def validate_schedule(reg: dict, context: Context) -> list[str]:
     from seal import schedule
 
     p = context.p()
-    reasons = []
+    out = Validation()
     start = reg["g0_week_start"]
     if not schedule.is_lattice_point(start, p):
-        return ["schedule: g0's week start is not a [run] lattice point"]
+        out.append("schedule: g0's week start is not a [run] lattice point")
+        return out
     if not schedule.g0_week_valid(context.created_at, start, p):
-        reasons.append("schedule: g0's week starts less than schedule_notice_seconds after created_at")
+        out.append("schedule: g0's week starts less than schedule_notice_seconds after created_at")
     _, g2_close = schedule.role_window("g2", start, p)
     if reg["credential_expiry_unix"] < g2_close:
-        reasons.append(
+        out.append(
             f"schedule: the freeze credential expires ({reg['credential_expiry']}) before g2's "
             f"window closes ({utc(g2_close)})"
         )
     defs = context.known.get(reg["definitions_registration"])
-    if defs is not None and defs.reg.get("kind") != "definitions":
-        reasons.append("schedule: definitions_registration does not name a definitions registration")
-    return reasons
+    if defs is None:
+        out.unchecked.append(f"schedule: definitions registration {reg['definitions_registration']} is not known, "
+                             "so its kind is not checked")
+    elif defs.reg.get("kind") != "definitions":
+        out.append("schedule: definitions_registration does not name a definitions registration")
+    return out
 
 
-def validate_freeze(reg: dict, context: Context) -> list[str]:
-    """DEFINITIONS.md section 8 "Freezes" and SEAL.md section 2 step 1: a freeze's void reasons.
+def _first_completed(runs: list[dict], window: tuple[int, int]) -> tuple[dict | None, list[dict]]:
+    """GitHub's freeze-mode runs for a role, started in its window, ordered by start: the first
+    that completed (conclusion `success`) and every run started before it."""
+    from seal import schedule
+
+    counting = sorted((r for r in runs if schedule.within(parse_time(r["started_at"]), window)),
+                      key=lambda r: (parse_time(r["started_at"]), str(r["run_id"])))
+    for i, r in enumerate(counting):
+        if r.get("conclusion") == "success":
+            return r, counting[:i]
+    return None, counting
+
+
+def validate_freeze(reg: dict, context: Context) -> Validation:
+    """DEFINITIONS.md section 8 "Freezes" and SEAL.md section 2 step 1 / section 4: a freeze's void reasons.
 
     Decided here: posted outside its role's window; a round other than the one
-    drawing its role's instant (the first at or after its week's end); an
-    instant other than the one that round draws; a settle run dispatched with a
-    week start other than the schedule's plus the role's offset, or at a commit
-    other than the evaluator; a commit other than the one the carried log gives
-    at the instant (when the log's bytes are in `context.logs`); a log whose
-    bytes do not hash to the carried sha256; a land `merged_at` after the
-    instant; a schedule or definitions id that names another kind or another
-    definitions registration; g0's evaluator missing. Reviewed, not void: the
-    instant inside a committer-dated commit's interval (reported by
-    `freeze_reviews`).
+    drawing its role's instant (the first at or after its week's end), or one
+    that does not verify under the pinned chain; an instant other than the one
+    that round draws; a settle run dispatched with a week start other than the
+    schedule's plus the role's offset, started outside the role's window, or at
+    a commit other than the evaluator; for g0, an evaluator whose
+    DEFINITIONS.md, THRESHOLDS.toml and SEAL.md do not hash to the definitions
+    registration's values; a named run that is not the first completed one,
+    or an earlier failed one missing from `failed_runs` (from
+    `context.freeze_runs`); against the carried log (when its bytes are in
+    `context.logs`): bytes that do not hash to the carried sha256, a log that
+    is not a completed freeze-mode log for this role and week, a run that did
+    not start in the window, was not dispatched from a tag, ran another commit
+    or is another run than the one named, and a commit other than the one the
+    log gives at the instant; a land `merged_at` after the instant; a schedule
+    or definitions id that names another kind or another definitions
+    registration; g0's evaluator missing. Each check whose input is absent is
+    in `unchecked`. Reviewed, not void: the instant inside a committer-dated
+    commit's interval (reported by `freeze_reviews`).
     """
     from seal import schedule
 
     p = context.p()
-    reasons: list[str] = []
+    out = Validation()
     role = reg["role"]
     sched = context.known.get(reg["schedule_registration"])
     if sched is None:
-        return [f"freeze: schedule registration {reg['schedule_registration']} is not known"]
+        out.unchecked.append(f"freeze: schedule registration {reg['schedule_registration']} is not known, so "
+                             "nothing that depends on its week was checked")
+        return out
     if sched.reg.get("kind") != "schedule":
-        return ["freeze: schedule_registration does not name a schedule registration"]
+        out.append("freeze: schedule_registration does not name a schedule registration")
+        return out
     if sched.reg["definitions_registration"] != reg["definitions_registration"]:
-        reasons.append("freeze: its definitions registration is not the schedule's")
+        out.append("freeze: its definitions registration is not the schedule's")
     g0 = sched.reg["g0_week_start"]
     if not schedule.is_lattice_point(g0, p):
-        return reasons + ["freeze: its schedule's g0 week start is off the lattice (the schedule is void)"]
+        out.append("freeze: its schedule's g0 week start is off the lattice (the schedule is void)")
+        return out
     week_start, _ = schedule.role_week(role, g0, p)
-    open_, close = schedule.role_window(role, g0, p)
-    if not schedule.within(context.created_at, (open_, close)):
-        reasons.append(f"freeze: posted at {utc(context.created_at)}, outside {role}'s window "
-                       f"[{utc(open_)}, {utc(close)}]")
+    window = schedule.role_window(role, g0, p)
+    open_, close = window
+    if not schedule.within(context.created_at, window):
+        out.append(f"freeze: posted at {utc(context.created_at)}, outside {role}'s window "
+                   f"[{utc(open_)}, {utc(close)}]")
     if reg["round"]["number"] != schedule.drawing_round(role, g0, p):
-        reasons.append("freeze: its round is not the first round at or after its week's end")
-    fetched = context.rounds.get(reg["round"]["number"])
-    if fetched is not None:
-        from seal import drand
-        from seal.errors import SealError
-
-        if fetched.get("signature") != reg["round"]["signature"]:
-            reasons.append("freeze: its round signature is not the one the pinned chain serves")
-        else:
-            try:
-                drand.verify_round(fetched, reg["round"]["number"], p)
-            except SealError as e:
-                reasons.append(f"freeze: its round does not verify ({e.reason})")
+        out.append("freeze: its round is not the first round at or after its week's end")
+    _check_round(out, "freeze", reg["round"]["number"], reg["round"]["signature"], context)
     expected_instant = schedule.instant(role, g0, bytes.fromhex(reg["round"]["signature"]), p)
     if reg["instant"] != expected_instant:
-        reasons.append(f"freeze: its instant {reg['instant']} is not the one its round draws ({expected_instant})")
+        out.append(f"freeze: its instant {reg['instant']} is not the one its round draws ({expected_instant})")
     run = reg["settle_run"]
     if run["week_start"] != week_start or week_start != g0 + schedule.role_offset(role, p):
-        reasons.append("freeze: its settle run's week start is not the schedule's plus the role's offset")
+        out.append("freeze: its settle run's week start is not the schedule's plus the role's offset")
+    try:
+        started = parse_time(str(run["started_at"]))
+    except ValueError:
+        out.append(f"freeze: its settle run's started_at {run['started_at']!r} is not a time")
+    else:
+        if not schedule.within(started, window):
+            out.append(f"freeze: its settle run started at {run['started_at']}, outside {role}'s window "
+                       f"[{utc(open_)}, {utc(close)}]")
     if role == "g0":
         if "evaluator" not in reg:
-            reasons.append("freeze: g0's freeze names no evaluator")
-        elif run["head_sha"] != reg["evaluator"]:
-            reasons.append("freeze: its settle run did not run at the evaluator commit")
+            out.append("freeze: g0's freeze names no evaluator")
+        else:
+            if run["head_sha"] != reg["evaluator"]:
+                out.append("freeze: its settle run did not run at the evaluator commit")
+            _check_definitions_files(out, "freeze", context.evaluator_files, reg["definitions_registration"],
+                                     context, f"the evaluator {reg['evaluator']}")
     else:
-        g0_freeze = _standing_freeze_for(context, reg["schedule_registration"], "g0")
-        if g0_freeze is not None and run["head_sha"] != g0_freeze.reg.get("evaluator"):
-            reasons.append("freeze: its settle run did not run at the evaluator commit g0's freeze names")
+        g0_freeze, why = _standing_freeze_for(context, reg["schedule_registration"], "g0")
+        if g0_freeze is None:
+            out.unchecked.append(f"freeze: the evaluator its settle run ran at is not checked: {why}")
+        elif run["head_sha"] != g0_freeze.reg.get("evaluator"):
+            out.append("freeze: its settle run did not run at the evaluator commit g0's freeze names")
+    runs = None if context.freeze_runs is None else context.freeze_runs.get(role)
+    if runs is None:
+        out.unchecked.append(f"freeze: whether settle run {run['run_id']} is the first completed run in freeze mode "
+                             f"for {role}, and failed_runs every earlier one, needs GitHub's runs list "
+                             "(context.freeze_runs)")
+    else:
+        first, earlier = _first_completed(runs, window)
+        if first is None:
+            out.append(f"freeze: GitHub lists no completed run in freeze mode for {role} in its window")
+        elif str(first["run_id"]) != str(run["run_id"]):
+            out.append(f"freeze: it names settle run {run['run_id']}, not the first completed one ({first['run_id']})")
+        else:
+            recorded = {str(f["run_id"]) for f in reg["failed_runs"]}
+            missing = [str(r["run_id"]) for r in earlier if str(r["run_id"]) not in recorded]
+            if missing:
+                out.append(f"freeze: failed_runs omits earlier runs in freeze mode for {role}: {missing}")
     land = reg["land"]
     if isinstance(land, dict) and land.get("merged_at") is not None:
         if parse_time(land["merged_at"]) > reg["instant"]:
-            reasons.append("freeze: coord serves its commit's land merged_at after the instant")
+            out.append("freeze: coord serves its commit's land merged_at after the instant")
     log_bytes = context.logs.get(reg["log"]["sha256"])
-    if log_bytes is not None:
-        if hashlib.sha256(log_bytes).hexdigest() != reg["log"]["sha256"]:
-            reasons.append("freeze: the carried log does not hash to its registered sha256")
-        else:
-            from seal.settle import arm_at
+    if log_bytes is None:
+        out.unchecked.append(f"freeze: the carried log {reg['log']['sha256']} was not supplied, so its run, window, "
+                             "tag, commit and arm are not checked")
+    elif hashlib.sha256(log_bytes).hexdigest() != reg["log"]["sha256"]:
+        out.append("freeze: the carried log does not hash to its registered sha256")
+    else:
+        _check_freeze_log(out, reg, json.loads(log_bytes), role, week_start)
+    return out
 
-            log = json.loads(log_bytes)
-            if log.get("mode") != "freeze" or not log.get("ok"):
-                reasons.append("freeze: the carried log is not a completed freeze-mode log")
-            elif log.get("role") != role or log.get("week_start") != week_start:
-                reasons.append("freeze: the carried log is for another role or week")
-            else:
-                arm = arm_at(log, reg["instant"])
-                if arm["commit"] != reg["commit"]:
-                    reasons.append(f"freeze: the log gives {arm['commit']} at the instant, not {reg['commit']}")
-    return reasons
+
+def _check_freeze_log(out: Validation, reg: dict, log: dict, role: str, week_start: int) -> None:
+    """SEAL.md section 4: the carried log is the named run's, read in the window from a tag at the evaluator."""
+    from seal.settle import arm_at
+
+    run = reg["settle_run"]
+    if log.get("mode") != "freeze" or not log.get("ok"):
+        out.append("freeze: the carried log is not a completed freeze-mode log")
+        return
+    if log.get("role") != role or log.get("week_start") != week_start:
+        out.append("freeze: the carried log is for another role or week")
+        return
+    if log.get("in_window") is not True:
+        out.append("freeze: the carried log's run did not start in its role's freeze window")
+    github = log.get("github") or {}
+    ref = github.get("github_ref") or ""
+    if not ref.startswith("refs/tags/"):
+        out.append(f"freeze: the carried log's run was dispatched from {ref or 'no ref'}, not a tag")
+    if github.get("github_sha") != run["head_sha"]:
+        out.append(f"freeze: the carried log's run ran {github.get('github_sha')}, not settle_run.head_sha "
+                   f"{run['head_sha']}")
+    if str(github.get("github_run_id")) != str(run["run_id"]):
+        out.append(f"freeze: the carried log is run {github.get('github_run_id')}'s, not settle run {run['run_id']}'s")
+    arm = arm_at(log, reg["instant"])
+    if arm["commit"] != reg["commit"]:
+        out.append(f"freeze: the log gives {arm['commit']} at the instant, not {reg['commit']}")
 
 
 def freeze_reviews(reg: dict, log: dict) -> list[str]:
@@ -624,15 +802,28 @@ def freeze_reviews(reg: dict, log: dict) -> list[str]:
     return []
 
 
-def _standing_freeze_for(context: Context, schedule_id: str, role: str) -> Known | None:
-    for known in context.known.values():
-        r = known.reg
-        if r.get("kind") == "freeze" and r.get("role") == role and r.get("schedule_registration") == schedule_id:
-            return known
-    return None
+def _standing_freeze_for(context: Context, schedule_id: str, role: str) -> tuple[Known | None, str]:
+    """The ONE freeze of `role` under `schedule_id` that stood, or (None, why it cannot be named).
+
+    Only a freeze whose `Known.standing` is STOOD counts: a superseded freeze,
+    or one whose standing was not decided, is not the role's freeze. More than
+    one standing freeze for a role is ambiguous, so none is chosen.
+    """
+    candidates = [k for k in context.known.values()
+                  if k.reg.get("kind") == "freeze" and k.reg.get("role") == role
+                  and k.reg.get("schedule_registration") == schedule_id]
+    stood = [k for k in candidates if k.standing is not None and k.standing.state is StandingState.STOOD]
+    if len(stood) == 1:
+        return stood[0], ""
+    if len(stood) > 1:
+        return None, f"{len(stood)} {role} freezes under schedule {schedule_id} stood, so none is the role's freeze"
+    if candidates:
+        return None, (f"{len(candidates)} {role} freeze(s) under schedule {schedule_id} are known, none of them "
+                      "known to have stood")
+    return None, f"no {role} freeze under schedule {schedule_id} is known"
 
 
-def validate_run(reg: dict, context: Context) -> list[str]:
+def validate_run(reg: dict, context: Context) -> Validation:
     """SEAL.md section 2 step 3a and section 7: a run registration's void reasons.
 
     Decided here: arms other than DEFINITIONS.md section 8 lists for the
@@ -641,113 +832,203 @@ def validate_run(reg: dict, context: Context) -> list[str]:
     before the earliest for its `created_at` (SEAL.md section 3); a fallback
     pulse time other than the round's time (section 4); a pool cutoff off the
     `[run]` lattice or not after the newest arm's window closed; a check image
-    other than the one the evaluator pins (when `context.image_digest` is
-    given). The cutoff's pool size, the candidate list's recomputation and the
-    eligibility re-runs are an audit's, not decided here.
+    other than the one the evaluator pins (`context.image_digest`; unchecked
+    without it). A freeze or schedule not in `context.known` is unchecked. The
+    cutoff's pool size, the candidate list's recomputation and the eligibility
+    re-runs are an audit's, not decided here.
     """
     from seal import drand, schedule
 
     p = context.p()
-    reasons: list[str] = []
+    out = Validation()
     expected = PURPOSE_ARMS[reg["purpose"]]
     labels = tuple(a["label"] for a in reg["arms"])
     if labels != tuple(label for label, _ in expected):
-        reasons.append(f"run: arms {labels} are not the ones a {reg['purpose']} run executes")
+        out.append(f"run: arms {labels} are not the ones a {reg['purpose']} run executes")
     freezes: dict[str, Known] = {}
     for arm, (_, role) in zip(reg["arms"], expected):
         known = context.known.get(arm["freeze_registration"])
         if known is None:
-            reasons.append(f"run: freeze {arm['freeze_registration']} is not known")
+            out.unchecked.append(f"run: freeze {arm['freeze_registration']} is not known, so arm {arm['label']} "
+                                 "is not checked")
             continue
         if known.reg.get("kind") != "freeze" or known.reg.get("role") != role:
-            reasons.append(f"run: arm {arm['label']} names a registration that is not {role}'s freeze")
+            out.append(f"run: arm {arm['label']} names a registration that is not {role}'s freeze")
             continue
         freezes[arm["label"]] = known
     roots = {k.reg["definitions_registration"] for k in freezes.values()}
     if len(roots) > 1:
-        reasons.append("run: its freezes name different definitions registrations")
+        out.append("run: its freezes name different definitions registrations")
     ids = {a["label"]: a["freeze_registration"] for a in reg["arms"]}
     for label in ("g0-noise", "g0-regress"):
         if label in ids and "g0" in ids and ids[label] != ids["g0"]:
-            reasons.append(f"run: arm {label} names another freeze than g0's")
+            out.append(f"run: arm {label} names another freeze than g0's")
     g0f = freezes.get("g0")
     if g0f is not None and g0f.reg.get("evaluator") != reg["evaluator"]:
-        reasons.append("run: its evaluator is not the commit g0's freeze names")
+        out.append("run: its evaluator is not the commit g0's freeze names")
     if reg["round"] < drand.earliest_round(context.created_at, p):
-        reasons.append("run: its named round is earlier than the earliest round for its created_at")
+        out.append("run: its named round is earlier than the earliest round for its created_at")
     if reg["fallback_pulse_time"] != drand.round_time(reg["round"], p):
-        reasons.append("run: its fallback pulse time is not its round's time")
+        out.append("run: its fallback pulse time is not its round's time")
     if not schedule.is_lattice_point(reg["pool_cutoff"], p):
-        reasons.append("run: its pool cutoff is not a [run] lattice point")
+        out.append("run: its pool cutoff is not a [run] lattice point")
     if freezes:
         sched_ids = {k.reg["schedule_registration"] for k in freezes.values()}
         closes = []
         for sid in sched_ids:
             sched = context.known.get(sid)
             if sched is None:
-                reasons.append(f"run: schedule {sid} is not known")
+                out.unchecked.append(f"run: schedule {sid} is not known, so its arms' windows are not checked")
                 continue
             if not schedule.is_lattice_point(sched.reg["g0_week_start"], p):
-                reasons.append(f"run: schedule {sid} names an off-lattice week start (void)")
+                out.append(f"run: schedule {sid} names an off-lattice week start (void)")
                 continue
             for k in freezes.values():
                 if k.reg["schedule_registration"] == sid:
                     closes.append(schedule.role_window(k.reg["role"], sched.reg["g0_week_start"], p)[1])
         if closes and reg["pool_cutoff"] <= max(closes):
-            reasons.append("run: its pool cutoff is not after the newest arm's window closed")
+            out.append("run: its pool cutoff is not after the newest arm's window closed")
     if context.created_at < reg["pool_cutoff"]:
-        reasons.append("run: registered before its pool cutoff")
-    if context.image_digest is not None and reg["image_digest"] != context.image_digest:
-        reasons.append("run: its check ran in an image other than the one the evaluator commit pins")
-    return reasons
+        out.append("run: registered before its pool cutoff")
+    if context.image_digest is None:
+        out.unchecked.append("run: the image the evaluator commit pins was not supplied, so the check image is "
+                             "not compared")
+    elif reg["image_digest"] != context.image_digest:
+        out.append("run: its check ran in an image other than the one the evaluator commit pins")
+    return out
 
 
-def validate_retrospective(reg: dict, context: Context) -> list[str]:
+def validate_retrospective(reg: dict, context: Context) -> Validation:
     """SEAL.md sections 3 and 4: the round is not before the earliest, the fallback time is its time."""
     from seal import drand
 
     p = context.p()
-    reasons = []
+    out = Validation()
     if reg["round"] < drand.earliest_round(context.created_at, p):
-        reasons.append("retrospective: its named round is earlier than the earliest round for its created_at")
+        out.append("retrospective: its named round is earlier than the earliest round for its created_at")
     if reg["fallback_pulse_time"] != drand.round_time(reg["round"], p):
-        reasons.append("retrospective: its fallback pulse time is not its round's time")
-    return reasons
+        out.append("retrospective: its fallback pulse time is not its round's time")
+    return out
 
 
-def validate_closing(reg: dict, context: Context) -> list[str]:
-    """SEAL.md sections 4 and 7: a closing registration's void reasons for its run.
+def validate_closing(reg: dict, context: Context) -> Validation:
+    """SEAL.md sections 3, 4 and 7: a closing registration's void reasons for its run.
 
-    Decided here: the registration it closes is not a run or retrospective; a
-    drand beacon for another round than the registration names; a NIST-seeded
-    close posted before the settle window closed, or with no settle run
-    started in the window; no close `replay.run_close_weeks` weeks after the
+    Decided here: the registration it closes is not a run or retrospective
+    (unchecked when not in `context.known`). A drand beacon: another round
+    than the registration names, or a round that does not verify under the
+    pinned chain (unchecked without the round in `context.rounds`). A NIST
+    beacon: a close posted before the settle window closed; a pulse other than
+    the one section 4 selects (`context.nist_pulse`, else unchecked); no drand
+    read recorded as failing `fallback_wait_seconds` after the round's time;
+    and the settling read, decided from the FIRST counting run alone. A settle
+    run counts when it ran in settle mode, for this registration and its
+    round, at the evaluator commit, and started in the window; counting runs
+    are ordered by `started_at`. With none, the run has no settling read. The
+    first's carried log (`context.logs`, else unchecked) must be that run's,
+    and when it logged a mirror serving the round so that it verifies
+    (`any_verifies`), the NIST outputs decide nothing and the run must be run
+    again on the drand seed. No close `replay.run_close_weeks` weeks after the
     round is an absence, decided by whoever reads at that time.
     """
     from seal import schedule
 
     p = context.p()
-    reasons: list[str] = []
+    out = Validation()
     target = context.known.get(reg["registration"])
     if target is None:
-        return [f"closing: registration {reg['registration']} is not known"]
+        out.unchecked.append(f"closing: registration {reg['registration']} is not known, so nothing that depends "
+                             "on it was checked")
+        return out
     if target.reg.get("kind") not in ("run", "retrospective"):
-        return ["closing: it does not close a run or retrospective registration"]
+        out.append("closing: it does not close a run or retrospective registration")
+        return out
     beacon = reg["beacon"]
     if beacon["source"] == "drand":
         if beacon["round"] != target.reg["round"]:
-            reasons.append("closing: its drand beacon is not the registration's round")
+            out.append("closing: its drand beacon is not the registration's round")
+        _check_round(out, "closing", beacon["round"], beacon["signature"], context)
+        return out
+    round_number = target.reg["round"]
+    window = schedule.settle_window(round_number, p)
+    open_, close = window
+    if context.created_at < close:
+        out.append("closing: a NIST-seeded close posted before the settle window closed")
+    if context.nist_pulse is None:
+        out.unchecked.append(f"closing: the pulse section 4 selects for round {round_number}'s time was not "
+                             "supplied, so pulse index and outputValue are not checked")
     else:
-        open_, close = schedule.settle_window(target.reg["round"], p)
-        if context.created_at < close:
-            reasons.append("closing: a NIST-seeded close posted before the settle window closed")
-        started = [parse_time(r["started_at"]) for r in reg["settle_runs"]]
-        if not any(schedule.within(s, (open_, close)) for s in started):
-            reasons.append("closing: a NIST-seeded run with no settle run started in the window")
-    return reasons
+        selected = context.nist_pulse
+        if int(selected.get("pulseIndex", -1)) != beacon["pulse_index"]:
+            out.append(f"closing: it used pulse {beacon['pulse_index']}, not the one section 4 selects "
+                       f"({selected.get('pulseIndex')})")
+        elif str(selected.get("outputValue", "")).lower() != beacon["output_value"]:
+            out.append("closing: its outputValue is not the selected pulse's")
+    allowed_from = schedule.fallback_allowed_from(round_number, p)
+    failing = [r for r in reg["drand_reads"]
+               if r.get("outcome") != "verified" and parse_time(str(r["time"])) >= allowed_from]
+    if not failing:
+        out.append(f"closing: no drand read recorded as failing at or after {utc(allowed_from)}, "
+                   "fallback_wait_seconds after the round's time, so the NIST fallback did not count")
+    evaluator = target.reg.get("evaluator") or context.evaluator
+    if evaluator is None:
+        out.unchecked.append("closing: no evaluator is known for a retrospective close, so its settle runs' commit "
+                             "is not checked (context.evaluator)")
+    if context.settle_runs is None:
+        out.unchecked.append("closing: whether settle_runs names every settle run started in the window needs "
+                             "GitHub's runs list (context.settle_runs)")
+    else:
+        named = {str(r["run_id"]) for r in reg["settle_runs"]}
+        omitted = sorted(str(r["run_id"]) for r in context.settle_runs
+                         if schedule.within(parse_time(str(r["started_at"])), window)
+                         and str(r["run_id"]) not in named)
+        if omitted:
+            out.append(f"closing: settle_runs omits runs GitHub started in the window: {omitted}")
+    counting = sorted(
+        (r for r in reg["settle_runs"]
+         if r["mode"] == "settle" and r["registration"] == reg["registration"] and r["round"] == round_number
+         and (evaluator is None or r["head_sha"] == evaluator)
+         and schedule.within(parse_time(str(r["started_at"])), window)),
+        key=lambda r: (parse_time(str(r["started_at"])), str(r["run_id"])),
+    )
+    if not counting:
+        out.append("closing: a NIST-seeded run with no counting settle run started in the window")
+        return out
+    first = counting[0]
+    if first.get("conclusion") not in (None, "success"):
+        out.append(f"closing: the first counting settle run {first['run_id']} ended {first['conclusion']}, so the "
+                   "run has no settling read")
+        return out
+    log_bytes = context.logs.get(first["log"]["sha256"])
+    if log_bytes is None:
+        out.unchecked.append(f"closing: the first counting settle run {first['run_id']}'s log was not supplied, so "
+                             "whether the NIST outputs count is UNKNOWN")
+        return out
+    if hashlib.sha256(log_bytes).hexdigest() != first["log"]["sha256"]:
+        out.append(f"closing: settle run {first['run_id']}'s carried log does not hash to its recorded sha256")
+        return out
+    try:
+        log = json.loads(log_bytes)
+    except json.JSONDecodeError:
+        out.append(f"closing: settle run {first['run_id']}'s carried log is not JSON")
+        return out
+    github = log.get("github") or {}
+    if (log.get("mode") != "settle" or log.get("registration") != reg["registration"]
+            or log.get("round") != round_number or str(github.get("github_run_id")) != str(first["run_id"])
+            or github.get("github_sha") != first["head_sha"]
+            or not str(github.get("github_ref") or "").startswith("refs/tags/")):
+        out.append(f"closing: settle run {first['run_id']}'s carried log is not that run's settling read of "
+                   "this registration's round from a tag")
+        return out
+    if log.get("any_verifies") is True:
+        out.append(f"closing: the first counting settle run {first['run_id']} logged the drand round verifying, "
+                   "so the NIST-seeded outputs decide nothing and the run must be run again on the drand seed")
+    elif log.get("any_verifies") is not False:
+        out.unchecked.append(f"closing: settle run {first['run_id']}'s log records no any_verifies")
+    return out
 
 
-VALIDATORS: dict[str, Callable[[dict, Context], list[str]]] = {
+VALIDATORS: dict[str, Callable[[dict, Context], Validation]] = {
     "definitions": validate_definitions,
     "schedule": validate_schedule,
     "freeze": validate_freeze,
@@ -757,7 +1038,7 @@ VALIDATORS: dict[str, Callable[[dict, Context], list[str]]] = {
 }
 
 
-def validate(reg: dict, context: Context) -> list[str]:
+def validate(reg: dict, context: Context) -> Validation:
     """Dispatch to the kind's validator."""
     return VALIDATORS[reg["kind"]](reg, context)
 
@@ -857,8 +1138,12 @@ class CoordFindings:
 
         Refuses unless coord answers 201 with the finding stored, and the
         by-id read returns the same body (SEAL.md section 6: "read back by id
-        when posted"). A deduplicated answer means an identical live finding
-        already exists; its id is returned, since that finding IS this body.
+        when posted"). A deduplicated answer (coord's `finding.deduplicated`:
+        an identical live finding by this device already existed, and nothing
+        was inserted) is refused: a registration must be a FRESH finding,
+        because its own `created_at` decides its window, its earliest round
+        and its notice (SEAL.md sections 2 and 3), and the old finding's
+        `created_at` is not the one this post was built against.
         """
         payload: dict[str, Any] = {"title": title, "body": body, "kind": FINDING_KIND,
                                    "topic": TOPIC, "resource_keys": list(resource_keys)}
@@ -870,9 +1155,15 @@ class CoordFindings:
             answer = json.loads(raw)
         except json.JSONDecodeError as e:
             raise CoordError(f"POST /coord/agent-findings answered {status} with no JSON") from e
-        if status != 201 or not answer.get("posted"):
+        if status != 201 or not isinstance(answer, dict) or not answer.get("posted"):
             raise CoordError(f"POST /coord/agent-findings answered {status}: {answer}")
-        finding_id = answer["finding"]["finding_id"]
+        finding = answer.get("finding") or {}
+        if finding.get("deduplicated"):
+            raise CoordError(f"POST /coord/agent-findings deduplicated onto finding {finding.get('finding_id')}: "
+                             "a registration must be a fresh finding with its own created_at")
+        finding_id = finding.get("finding_id")
+        if not isinstance(finding_id, str):
+            raise CoordError(f"POST /coord/agent-findings answered {status} with no finding id: {answer}")
         back = self.read(finding_id)
         if back["row"] is None or back["row"]["body"] != body:
             raise CoordError(f"finding {finding_id} did not read back with the posted body")
@@ -893,7 +1184,12 @@ class CoordFindings:
         status, raw = self._transport("GET", url, self._headers(), None)
         if status != 200:
             raise CoordError(f"GET /coord/agent-findings?finding_id= answered {status}")
-        answer = json.loads(raw)
+        try:
+            answer = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise CoordError(f"GET /coord/agent-findings?finding_id= answered {status} with no JSON") from e
+        if not isinstance(answer, dict):
+            raise CoordError("GET /coord/agent-findings?finding_id= answered with no JSON object")
         if answer.get("available") is False:
             raise CoordError("coord.findings is not available: the read is UNKNOWN")
         if answer.get("finding_id_applied") != finding_id:
@@ -904,58 +1200,116 @@ class CoordFindings:
         return {"row": rows[0] if rows else None, "superseded_by": answer.get("superseded_by")}
 
 
-@dataclasses.dataclass
-class Standing:
-    """Whether a registration stood at an instant; truthy only when it did."""
+class StandingState(enum.Enum):
+    """Whether a registration stood at an instant (SEAL.md section 2, step 3a).
 
-    stood: bool
+    - STOOD: coord reads it back unsuperseded, so no correction existed at the instant.
+    - SUPERSEDED_BEFORE: a correction was created at or before the instant. The run was not
+      carried out and spends nothing.
+    - CORRECTED_UNPROVEN_BEFORE: coord's answer shows it WAS corrected, but no correction is
+      shown at or before the instant: the newest correction coord names was created after it
+      (coord names only the newest, so an earlier one cannot be ruled out), or the correction
+      chain could not be followed to a readable time. A correction made after the round must
+      not let a session escape the count, so such a run IS carried out, and void.
+    - UNKNOWN: nothing was decided: a coord read failed (transport, malformed answer, store
+      unavailable), or the registration reads back as neither a row nor superseded.
+    """
+
+    STOOD = "stood"
+    SUPERSEDED_BEFORE = "superseded_before"
+    CORRECTED_UNPROVEN_BEFORE = "corrected_unproven_before"
+    UNKNOWN = "unknown"
+
+
+@dataclasses.dataclass(frozen=True)
+class Standing:
+    """A registration's standing at an instant: more than two-valued, so it has no truth value.
+
+    `bool(standing)` raises: a two-valued reading would fold the other states into one of two.
+    Compare `state` (or read `stood`, true only for STOOD).
+    """
+
+    state: StandingState
     reason: str | None = None
     superseded_by: str | None = None
 
     def __bool__(self) -> bool:
-        return self.stood
+        raise TypeError("a Standing has no truth value (STOOD, SUPERSEDED_BEFORE, CORRECTED_UNPROVEN_BEFORE, "
+                        "UNKNOWN); compare .state")
+
+    @property
+    def stood(self) -> bool:
+        return self.state is StandingState.STOOD
 
 
 def stood_at(finding_id: str, instant: float, reader: CoordFindings, max_hops: int = 16) -> Standing:
     """SEAL.md section 2 step 3a: did the registration stand when `instant` came?
 
-    It stood when it reads back unsuperseded, or superseded by a finding whose
-    `created_at` is after the instant. A by-id read of a superseded finding is
-    empty plus `superseded_by`, naming the IMMEDIATE correction; when that
-    correction was itself corrected, its own read is empty too and its
-    `created_at` cannot be read. A correction is posted after what it
-    corrects, so the first readable finding down the chain bounds the first
-    correction's `created_at` from above: at or before the instant means the
-    registration was superseded before it; after the instant leaves the first
-    correction's time UNKNOWN, and the registration is not shown to have stood.
+    The rule: it stood only if NO finding superseding it has `created_at` at
+    or before the instant; it was superseded before the instant if one has.
+
+    What coord can establish (qontinui-coord findings.rs, read on origin/main
+    2026-12-17). A by-id read of a superseded finding is an empty page plus
+    `superseded_by`, which `superseded_by()` computes as the NEWEST finding
+    whose `supersedes` names it (`ORDER BY s.created_at DESC LIMIT 1`). A
+    finding can be superseded more than once, and no coord read lists every
+    finding that supersedes a given id: the list read (`recent`) serves only
+    live, unexpired heads (`NOT EXISTS (... s.supersedes = f.finding_id)` and
+    `expires_at > now()`), so a correction that was itself corrected, or that
+    expired, is on no list; and a `resource_keys` convention
+    (`supersedes:<id>`) binds only the sessions that follow it, while the
+    session this rule guards against is the one that would not. So:
+
+    - the finding reads back as a row: nothing supersedes it now, so nothing
+      did at the instant: STOOD;
+    - it reads back superseded by `by`, and `by` was created at or before the
+      instant: SUPERSEDED_BEFORE. When `by` was itself corrected, its own
+      `created_at` is hidden, but a correction is posted after what it
+      corrects, so any finding down `by`'s chain created at or before the
+      instant puts `by` there too;
+    - `by` (or the first readable finding down its chain) was created after
+      the instant, or the chain breaks or runs past `max_hops`: it was
+      corrected, and no correction is shown at or before the instant, so
+      CORRECTED_UNPROVEN_BEFORE (an earlier correction may exist and no read
+      can show it). This is the case a session could otherwise exploit:
+      correct a registration before the round, see the seed, then correct it
+      again after;
+    - a coord read fails (`CoordError`), or the finding reads back as neither
+      a row nor superseded (absent, or another tenant's): UNKNOWN.
     """
-    first = reader.read(finding_id)
+    try:
+        first = reader.read(finding_id)
+    except CoordError as e:
+        return Standing(StandingState.UNKNOWN, f"unknown: the read of {finding_id} failed: {e}")
     if first["row"] is not None:
-        return Standing(True)
+        return Standing(StandingState.STOOD)
     by = first["superseded_by"]
     if by is None:
-        return Standing(False, "absent: the finding reads back as neither a row nor superseded")
-    hop, hops = by, 0
-    while True:
-        hops += 1
-        if hops > max_hops:
-            return Standing(False, "unknown: the supersession chain is longer than max_hops", by)
-        answer = reader.read(hop)
+        return Standing(StandingState.UNKNOWN, "absent: the finding reads back as neither a row nor superseded")
+    hop = by
+    for _ in range(max_hops):
+        try:
+            answer = reader.read(hop)
+        except CoordError as e:
+            return Standing(StandingState.UNKNOWN, f"unknown: the read of correction {hop} failed: {e}", by)
         if answer["row"] is not None:
-            created = parse_time(answer["row"]["created_at"])
-            if hop == by:
-                if created > instant:
-                    return Standing(True, None, by)
-                return Standing(False, f"superseded by {by} at {answer['row']['created_at']}, "
-                                       f"at or before the instant", by)
-            if created <= instant:
-                return Standing(False, f"superseded by {by}, whose own correction chain reaches "
-                                       f"{hop} created at or before the instant", by)
-            return Standing(False, f"unknown: superseded by {by}, itself superseded, so its "
-                                   f"created_at cannot be read", by)
+            created_text = answer["row"]["created_at"]
+            via = "" if hop == by else f", whose own correction chain reaches {hop}, created"
+            if parse_time(created_text) <= instant:
+                return Standing(StandingState.SUPERSEDED_BEFORE,
+                                f"superseded by {by}{via} at {created_text}, at or before the instant", by)
+            return Standing(StandingState.CORRECTED_UNPROVEN_BEFORE,
+                            f"superseded by {by}{via} at {created_text}, after the instant; coord names only the "
+                            "newest correction and lists no other, so an earlier one at or before the instant "
+                            "cannot be ruled out", by)
         if answer["superseded_by"] is None:
-            return Standing(False, f"unknown: correction {hop} reads back as neither a row nor superseded", by)
+            return Standing(StandingState.CORRECTED_UNPROVEN_BEFORE,
+                            f"superseded by {by}; correction {hop} reads back as neither a row nor superseded, so "
+                            "no correction is shown at or before the instant", by)
         hop = answer["superseded_by"]
+    return Standing(StandingState.CORRECTED_UNPROVEN_BEFORE,
+                    f"superseded by {by}; the correction chain is longer than max_hops, so no correction is "
+                    "shown at or before the instant", by)
 
 
 def names_closure(run_registration: dict, reader: CoordFindings) -> dict[str, dict]:

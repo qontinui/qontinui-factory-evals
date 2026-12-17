@@ -38,6 +38,11 @@ the sign matrix (replay/compare.py `sign_matrix`). design/power_sim.py is the
 synthetic design study this follows; its RandomState(seed + i) streams are not
 used here.
 
+**Canonical.** `--simulations`, `--power-permutations` and `--permutations`
+(and a thresholds table other than THRESHOLDS.toml's) are for trials only: when
+any of them differs from THRESHOLDS.toml, the output records `canonical:
+false` and the overrides, and replay/verdict.py refuses to read it.
+
 The **verdict table** decides nothing and is published before the verdict
 run. Draws come from the stream `verdict-table`, in this order per draw: the
 task indices, g0's, g1's and g2's results (three `binomial(r, p)`), and one
@@ -241,6 +246,14 @@ def calibrate(doc: dict, scores_sha256: str, thresholds: dict, *, simulations: i
                           nominal=rp["nominal_rate"], step=rp["interval_grid_step"],
                           margin=rp["second_gain_margin"], confidence=thresholds["intervals"]["confidence"],
                           **common)
+    file_th = compare.load_thresholds()
+    overrides = {name: given for name, given, want in (
+        ("simulations", simulations, file_th["replay"]["power_simulations"]),
+        ("power_permutations", power_permutations, file_th["replay"]["power_permutations"]),
+        ("permutations", permutations, file_th["replay"]["comparison_permutations"]),
+    ) if given is not None and given != want}
+    if thresholds != file_th:
+        overrides["thresholds"] = "differs from THRESHOLDS.toml"
     noise_ok = noise["direction"] == "flat"
     seeded_ok = ctl["seeded_defects"]["all_failed"]
     power_ok = Fraction(power["falls"], power["draws"]) >= exact(rp["power_min"])
@@ -260,6 +273,8 @@ def calibrate(doc: dict, scores_sha256: str, thresholds: dict, *, simulations: i
         "thresholds_sha256": hashlib.sha256((compare.ROOT / "THRESHOLDS.toml").read_bytes()).hexdigest(),
         "passed": not failures,
         "failures": failures,
+        "canonical": not overrides,
+        "overrides": overrides,
         "noise": noise,
         "planted_regression": {"comparison": regress, "detected": regress["direction"] == "falls",
                                "note": "published beside the pass rule; it decides nothing"},

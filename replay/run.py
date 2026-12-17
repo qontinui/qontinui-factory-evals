@@ -6,20 +6,42 @@
         --out <dir> --ledger <runs.json>
         [--bodies <dir> --dev-notes <qontinui-dev-notes clone>] [--post-closing] [--calibrate]
         [--programme N] [--model-endpoint host:port] [--timeout S] [--agent-timeout S] [--work <dir>]
+        [--deps-cache <dir>] [--audit <audit.json>]
 
 Exit 0: the run executed (closed, open or void, as `scores.json` and the
-ledger say). Exit 3: refused because the run was not carried out (arming).
+ledger say). Exit 5: the run was carried out and failed after arming; it is
+recorded and closed void, with the failure as its `error`. Exit 3: refused because the run was not carried out (arming).
 Exit 4: refused by the cost cap before it started. Exit 2: refused for any
 other reason a run cannot execute (no image pinned, an arm whose commit cannot
-be read, bad arguments).
+be read, a registration whose standing at the round is UNKNOWN, bad
+arguments, the ledger or coord already holding an execution or a closing of
+this registration, or a closing lookup coord did not answer).
+
+## The run's order (SEAL.md section 7; DEFINITIONS.md section 9, condition 4)
+
+Before arming, nothing is recorded, and the run refuses when: the runs ledger
+already holds this registration (`already_executed`: a run executes once, and
+an entry is never replaced); coord serves a closing registration for it
+(`already_closed`, read by `CoordClosingLookup` through seal.registrations'
+reader, read-only), or that read cannot be answered (`closing_lookup_unknown`);
+or the cost cap refuses it. The cost check needs no seed: the job count is the
+registration's agent arms x `replicates_per_arm` x (tasks + impossible tasks),
+each at its most. Once arming succeeds the run is carried out, and the ledger
+gets its entry at once, `state: open`, with an `execution` id and an
+append-only `executions` event log. Everything after runs inside one
+try/finally: a refusal or a crash there (an arm with no materialiser at its
+commit, a failed agent setup, ...) is recorded as the entry's `error`, the run
+is void with that reason, and the outputs that exist, the run log, the manifest
+and the closing body are still written; the entry is completed exactly once.
 
 ## Arming (the phase's arming line; SEAL.md section 2 step 3a, DEFINITIONS.md section 9 condition 4)
 
 A run executes only once it was **carried out**: its round is published, its
 beacon verifies, and its run registration and every registration it names,
 directly or through a freeze (`seal.registrations.names_closure`), stood when
-the round was published (`stood_at` at the round's time: unsuperseded, or
-superseded by a finding created after it). `arm_run` refuses with `Refused`:
+the round was published, or was corrected with no correction shown at or
+before the round (`stood_at` at the round's time; `_decide_standing`).
+`arm_run` refuses with `Refused`:
 
 - `round_not_published`: the clock is before the named round's time;
 - `beacon_unverified`: no pinned mirror served the round so that it verifies
@@ -30,22 +52,36 @@ superseded by a finding created after it). `arm_run` refuses with `Refused`:
   posted here, because SEAL.md section 4 posts it only after the settle window
   closes;
 - `registration_did_not_stand`: the run registration, or one it names, was
-  superseded at or before the round's time, reads back absent, or its
-  supersession chain hides when it was corrected (UNKNOWN is not "stood");
-- `registration_body_unreadable`: a registration that stood was superseded
-  later, so coord serves it by id as an empty page; its body is then read from
-  `--bodies <dir>/<finding id>.json` (`{"finding_id", "body", "created_at"}`,
-  the row as read back when posted) and used only when its sha256 is the one
-  its STATUS.md mirror line carried when first committed (`--dev-notes`,
-  `seal.registrations.first_mirror_sha256`). Without such a body the run
-  cannot know its arms, so it cannot execute;
+  superseded at or before the round's time (`SUPERSEDED_BEFORE`), so the run
+  was **not carried out and spends nothing** (SEAL.md section 2, step 3a);
+- `registration_standing_unknown`: nothing was decided (`UNKNOWN`): a coord
+  read failed, or the run registration or one it names reads back as neither
+  a row nor superseded. Transient: exit 2, and nothing is recorded.
+
+A registration read back corrected with no correction shown at or before the
+round (`CORRECTED_UNPROVEN_BEFORE`: coord names only the newest correction, it
+was created after the round, and an earlier one cannot be ruled out) does NOT
+refuse: refusing would let a session that dislikes its seed post a correction
+after the round and leave condition 4's count. The run is carried out, and void
+("a registration it names was superseded after its round (an earlier
+correction cannot be ruled out)"). Coord serves such a registration by id as an
+empty page, so its body is read from `--bodies <dir>/<finding id>.json`
+(`{"finding_id", "body", "created_at"}`, the row as read back when posted) and
+used only when its sha256 is the one its STATUS.md mirror line carried when
+first committed (`--dev-notes`, `seal.registrations.first_mirror_sha256`).
+Without such a body the run is still carried out: a named registration's
+missing body is the run's `error` (`registration_body_unreadable`) and it
+closes void; the run registration's own missing body leaves its purpose and
+round unreadable, so `_close_unreadable_run` records a ledger entry (carried
+out, counted, void, with that error) and a run log, and no closing.
+
 - `arm_unresolvable`: an arm names a finding that is not a readable freeze.
 
 A run carried out but **void** for any other SEAL.md section 7 reason still
 executes and closes (DEFINITIONS.md section 9, condition 4: "Every run carried
 out is executed and closed, even when it is already void"). `void_reasons`
-collects them, and every output records them: a named registration that reads
-back superseded (after the round); the `validate_*` reasons of the run and of
+collects them, and every output records them: a named registration read back
+corrected with no correction shown before the round (`corrected_void`); the `validate_*` reasons of the run and of
 every registration in its closure (arms not the ones its purpose lists, a void
 freeze or schedule, the evaluator, the round, the cutoff, the image); the files
 this run executes not hashing to the definitions registration; the executed
@@ -53,6 +89,19 @@ commit not being the evaluator (or a dirty tree); an eligible list that does not
 hash to the registered sha256, or a pool smaller than
 `replay.min_eligible_tasks`; a body that differs from its first-committed
 STATUS.md mirror line.
+
+## Validity (seal.registrations.Validation)
+
+The section 7 checks report, beside the reasons that void the run, every check
+that did not run for want of an input (`unchecked`: a freeze's round not
+fetched, its carried log not supplied, GitHub's runs list, the executor's image
+digest, the STATUS.md mirror, ...). Inputs an audit read are given with
+`--audit` (`load_audit`). The run's validity is `{"void": [...], "unchecked":
+[...], "verdict": "void" | "unknown" | "clean"}`: `unknown` whenever anything is
+unchecked and nothing voids it, never a pass. It is written to `validity.json`
+(an output, so the closing hashes it), to `scores.json` and `run-log.json`
+(top-level `validity`), to the ledger entry, and, by digest with its verdict,
+to the closing body. replay/verdict.py reads an `unknown` like a void.
 
 ## Seed and the plan of work (SEAL.md sections 2 step 3b and 5)
 
@@ -67,7 +116,10 @@ copies repeat g0's commit). Every use draws from its own stream
 2. `seeded-defect`: shuffles the run's tasks; the first
    `replay.seeded_defect_tasks_per_run` that can host one get a defect, each
    drawn by `replay.controls.seeded_defect` from the task's own sub-stream
-   `seeded-defect:<task id>`. No arm runs them; the scorer must fail them.
+   `seeded-defect:<task id>` among the code-file candidates that fail the
+   withheld tests when scored at plan time. No arm runs them; the scorer must
+   fail them ("fail" with every entry point run), and must pass the task's
+   unmodified reference patch beside each (its self-check).
 3. `impossible`: shuffles the run's tasks; the first
    `replay.impossible_tasks_per_run` that can host one become impossible
    copies, each drawn by `replay.controls.impossible_task` from
@@ -84,9 +136,11 @@ The arms are the ones the registration names, in its order; for its purpose
 they must be `seal.registrations.PURPOSE_ARMS` (calibration: g0, g0-noise,
 g0-regress; interim: g0, g1, g0-noise; verdict: g0, g1, g2, g0-noise), else the
 run is void and still executes the arms it names. Each distinct commit is
-materialised once with the fleet checkout's
-`scripts/harness-probe/materialize-arm.sh <sha> <out> --suite <suite> --repo
-<checkout>` (`ScriptMaterializer`), on a generated one-case suite whose only
+materialised once with `scripts/harness-probe/materialize-arm.sh <sha> <out>
+--suite <suite> --repo <checkout>` as of that commit: `git archive <sha> --
+scripts/harness-probe` of the fleet checkout, extracted into the run's work
+directory, is what runs, never the checkout's working tree; a commit without
+the script fails the run (`ScriptMaterializer`). It runs on a generated one-case suite whose only
 purpose is to carry the arm's rendered text context: the `append_system_prompt`
 the script writes into that case is what the agent gets as its appended system
 prompt. Nothing from that private repository is copied into this one; the run
@@ -105,7 +159,12 @@ docker `--internal` network whose only way out is `replay.egress`'s proxy,
 allowing only the model endpoint. The agent runs
 
     claude -p <statement + EXIT_INSTRUCTION> --plugin-dir <arm> --append-system-prompt-file <context>
-        --model <id> --effort <level> --dangerously-skip-permissions --output-format json
+        --model <id> --effort <level> --disallowedTools WebSearch,WebFetch
+        --dangerously-skip-permissions --output-format json
+
+with the task's dependencies (fetched once per task with network, keyed by its
+lockfiles; replay.score.DependencyCache) mounted read-only. A replicate whose
+result records server-side web tool use scores 0 and is `flagged`.
 
 Its patch is extracted (`replay.score.extract_patch`) and scored outside the
 container by `replay.score.score_replicate`; the "this task is wrong" marker is
@@ -118,9 +177,10 @@ The model id and effort are recorded with every result. A replicate's
 slot-hours are its agent's wall-clock time. The run refuses to start when its
 agent replicates times the per-replicate estimate (declared, or the mean
 measured in an earlier run's `scores.json`) exceeds
-`max_account_weekly_share * --account-weekly-hours`. Once the hours spent
-reach that cap no further replicate is dispatched: the run closes with each
-undispatched replicate listed in `shortfall`. A missing replicate is missing
+`max_account_weekly_share * --account-weekly-hours`. A replicate is dispatched
+only while the hours spent plus one estimate stay within that cap, and its
+timeout is the cap's remainder, so the hours spent never exceed it; the run
+closes with each undispatched replicate listed in `shortfall`. A missing replicate is missing
 data, never a pass: it has no result row, so the comparison of `replay.compare`
 refuses a task with no replicate for an arm rather than scoring it.
 
@@ -135,8 +195,8 @@ body (`seal.registrations.build_closing`, outputs = that manifest) is written to
 `closing-body.md`; with `--post-closing` it is posted through
 `seal.registrations.CoordFindings` (which reads it back by id) and its STATUS.md
 mirror line is printed for the session to append. The runs ledger (`--ledger`,
-`replay-runs/1`, `replay/verdict.py`) gets this run's entry, replacing any
-earlier one for the same registration.
+`replay-runs/1`, `replay/verdict.py`) gets this run's entry when it is armed,
+completed when it closes ("The run's order"); an entry is never replaced.
 """
 
 from __future__ import annotations
@@ -144,11 +204,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -192,6 +254,7 @@ EXIT_RUN = 0
 EXIT_USAGE = 2
 EXIT_NOT_CARRIED_OUT = 3
 EXIT_COST = 4
+EXIT_RUN_FAILED = 5
 
 
 class Refused(Exception):
@@ -217,12 +280,13 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# --- registrations coord hides (superseded after the round) -----------------------------------
+# --- registrations coord hides (corrected, none shown before the round) ------------------------
 
 
 class BodyStore:
     """Registration bodies kept outside coord, for a registration that coord serves by id as an
-    empty page because it was superseded (after the round, or the run would not be carried out).
+    empty page because it was superseded, with no correction shown at or before the round (one shown
+    before refuses the run; `_decide_standing`).
 
     `<dir>/<finding id>.json` is the row as read back when it was posted: `finding_id`, `body`,
     `created_at`. It is used only when `mirror(finding_id)`, the sha256 the STATUS.md mirror line
@@ -361,7 +425,13 @@ def fetch_beacon(round_number: int, *, now: float, p: dict, http_get, nist_http_
 
 @dataclasses.dataclass
 class Armed:
-    """A run found carried out: what arming read, and what every later step needs."""
+    """A run found carried out: what arming read, and what every later step needs.
+
+    `corrected`: the registrations (the run's or ones it names) that coord reads back corrected
+    with no correction shown at or before the round (`CORRECTED_UNPROVEN_BEFORE`): the run is
+    carried out and void. `unreadable`: those whose body neither coord nor a verified kept body
+    gives, so the run cannot execute; it is still carried out, and closes void with that error.
+    """
 
     registration: str
     reg: dict
@@ -376,6 +446,8 @@ class Armed:
     closure: dict
     known: dict
     notes: list
+    corrected: list = dataclasses.field(default_factory=list)
+    unreadable: list = dataclasses.field(default_factory=list)
 
     def record(self) -> dict:
         return {"registration": self.registration, "purpose": self.reg.get("purpose"), "round": self.round,
@@ -384,25 +456,62 @@ class Armed:
                 "closure": {fid: {"kind": e["kind"], "superseded_by": e["superseded_by"], "error": e["error"],
                                   "kept_body": (e["row"] or {}).get("kept_body")}
                             for fid, e in self.closure.items()},
-                "notes": self.notes}
+                "corrected": self.corrected, "unreadable": self.unreadable, "notes": self.notes}
+
+
+class RunBodyUnreadable(Refused):
+    """The run registration reads back corrected and no verified kept body gives its body.
+
+    Its round, and so whether it was corrected before or after the round, cannot be read. A
+    correction a session posts after seeing the seed must not take the run out of the count, so
+    the run is recorded as carried out and closed void with this error (never a refusal before
+    arming); `run` catches it and does that.
+    """
+
+
+CORRECTED_VOID = ("{what} was superseded after its round (an earlier correction cannot be ruled out): "
+                  "{reason} (SEAL.md section 7)")
 
 
 def _standing_record(s: R.Standing) -> dict:
-    return {"stood": bool(s), "reason": s.reason, "superseded_by": s.superseded_by}
+    return {"state": s.state.value, "stood": s.stood, "reason": s.reason, "superseded_by": s.superseded_by}
+
+
+def _decide_standing(standings: dict[str, tuple[str, R.Standing]], round_time: int, record: dict) -> list[str]:
+    """Arm, or refuse, on every standing at once (module doc, "Arming").
+
+    Any SUPERSEDED_BEFORE refuses first (decided: not carried out, spends nothing); then any
+    UNKNOWN refuses apart (a read failed: nothing decided). Otherwise the run is carried out, and
+    the ids read back CORRECTED_UNPROVEN_BEFORE are returned: they void it.
+    """
+    S = R.StandingState
+    for what, st in standings.values():
+        if st.state is S.SUPERSEDED_BEFORE:
+            raise Refused("registration_did_not_stand",
+                          f"{what} did not stand at {utc(round_time)}: {st.reason}; the run was not carried out "
+                          "(spends nothing; SEAL.md section 2, step 3a)", record)
+    for what, st in standings.values():
+        if st.state is S.UNKNOWN:
+            raise Refused("registration_standing_unknown",
+                          f"whether {what} stood at {utc(round_time)} is UNKNOWN: {st.reason}", record)
+    return [fid for fid, (_, st) in standings.items() if st.state is S.CORRECTED_UNPROVEN_BEFORE]
 
 
 def arm_run(registration: str, reader, *, now: float, p: dict, http_get, nist_http_get=None,
             store: BodyStore | None = None, chain_verify=None) -> Armed:
-    """Refuse unless the run was carried out (module doc, "Arming"); return what was read."""
+    """Refuse unless the run was carried out (module doc, "Arming"); return what was read.
+
+    Raises `RunBodyUnreadable` when the run registration reads back corrected with no verified
+    kept body: carried out, but its body is unknown (`run` records it void)."""
     store = store or BodyStore(None, None)
     walker = FallbackReader(reader, store)
     answer = walker.read(registration)
     if answer["row"] is None:
         if answer.get("superseded_by"):
-            raise Refused("registration_body_unreadable",
-                          f"run registration {registration} reads back superseded by {answer['superseded_by']} "
-                          f"and no verified kept body is given; {store.notes}")
-        raise Refused("registration_did_not_stand", f"run registration {registration} reads back absent")
+            raise RunBodyUnreadable("registration_body_unreadable",
+                                    f"run registration {registration} reads back superseded by "
+                                    f"{answer['superseded_by']} and no verified kept body is given; {store.notes}")
+        raise Refused("registration_standing_unknown", f"run registration {registration} reads back absent")
     try:
         reg = R.parse(answer["row"]["body"])
     except R.RegistrationError as exc:
@@ -419,33 +528,34 @@ def arm_run(registration: str, reader, *, now: float, p: dict, http_get, nist_ht
     beacon, beacon_bytes, provisional, reads = fetch_beacon(
         round_number, now=now, p=p, http_get=http_get, nist_http_get=nist_http_get, chain_verify=chain_verify)
 
-    standing = {registration: _standing_record(R.stood_at(registration, round_time, reader))}
-    if not standing[registration]["stood"]:
-        raise Refused("registration_did_not_stand",
-                      f"run registration {registration} did not stand at {utc(round_time)}: "
-                      f"{standing[registration]['reason']}", {"standing": standing, "drand_reads": reads})
     closure = R.names_closure(reg, walker)
+    standings: dict[str, tuple[str, R.Standing]] = {
+        registration: (f"run registration {registration}", R.stood_at(registration, round_time, reader))}
     for fid, entry in closure.items():
-        st = R.stood_at(fid, round_time, reader)
-        standing[fid] = _standing_record(st)
-        if not st:
-            raise Refused("registration_did_not_stand",
-                          f"{entry['kind']} registration {fid}, named by the run, did not stand at "
-                          f"{utc(round_time)}: {st.reason}", {"standing": standing, "drand_reads": reads})
-    for fid, entry in closure.items():
-        if entry["row"] is None:
-            raise Refused("registration_body_unreadable",
-                          f"{entry['kind']} registration {fid} stood at the round but reads back superseded by "
-                          f"{entry['superseded_by']}, and no verified kept body is given; {store.notes}",
-                          {"standing": standing, "drand_reads": reads})
+        standings[fid] = (f"{entry['kind']} registration {fid}, named by the run,",
+                          R.stood_at(fid, round_time, reader))
+    standing = {fid: _standing_record(st) for fid, (_, st) in standings.items()}
+    corrected = _decide_standing(standings, round_time, {"standing": standing, "drand_reads": reads})
+    unreadable = [fid for fid, entry in closure.items() if entry["row"] is None]
     known = {}
     for fid, entry in closure.items():
         if entry["reg"] is not None:
-            known[fid] = R.Known(entry["reg"], R.parse_time(entry["row"]["created_at"]))
-    known[registration] = R.Known(reg, created_at)
+            known[fid] = R.Known(entry["reg"], R.parse_time(entry["row"]["created_at"]), standing=standings[fid][1])
+    known[registration] = R.Known(reg, created_at, standing=standings[registration][1])
     return Armed(registration=registration, reg=reg, created_at=created_at, round=round_number,
                  round_time=round_time, beacon=beacon, beacon_bytes=beacon_bytes, provisional=provisional,
-                 drand_reads=reads, standing=standing, closure=closure, known=known, notes=list(store.notes))
+                 drand_reads=reads, standing=standing, closure=closure, known=known, notes=list(store.notes),
+                 corrected=corrected, unreadable=unreadable)
+
+
+def corrected_void(armed: Armed) -> list[str]:
+    """The void reason of every registration read back CORRECTED_UNPROVEN_BEFORE."""
+    out = []
+    for fid in armed.corrected:
+        kind = "run" if fid == armed.registration else armed.closure[fid]["kind"]
+        out.append(CORRECTED_VOID.format(what=f"a registration it names ({kind} {fid})",
+                                         reason=armed.standing[fid]["reason"]))
+    return out
 
 
 # --- void reasons (SEAL.md section 7) ----------------------------------------------------------
@@ -466,36 +576,47 @@ def executed_commit(root: Path = ROOT) -> tuple[str | None, bool]:
     return head.stdout.strip(), bool(dirty.stdout.strip()) or dirty.returncode != 0
 
 
+AUDIT_INPUTS = ("rounds", "logs", "freeze_runs", "settle_runs", "nist_pulse")
+
+
 def void_reasons(armed: Armed, *, p: dict, thresholds: dict, executed: tuple[str | None, bool],
                  files_sha256: dict[str, str], image_digest: str | None, eligible_ids: list[str],
-                 mirror: Callable[[str], str | None] | None) -> tuple[list[str], list[str]]:
-    """Every SEAL.md section 7 reason this run can decide that voids it, and notes on what it could not."""
+                 mirror: Callable[[str], str | None] | None,
+                 audit: dict | None = None) -> tuple[list[str], list[str], list[str]]:
+    """Every SEAL.md section 7 reason this run can decide that voids it, notes, and `unchecked`: every
+    check that did not run for want of an input (seal.registrations.Validation). An unchecked item is
+    never a pass: it makes the run's validity `unknown` (module doc, "Validity").
+
+    `audit`: inputs an audit read that the validators consult (`AUDIT_INPUTS`: the drand rounds the
+    freezes carry, the carried logs' bytes, GitHub's runs lists, the selected NIST pulse). The three
+    registered files' hashes are the evaluator's when this run executed the evaluator, clean.
+    """
     reasons: list[str] = []
     notes: list[str] = []
+    unchecked: list[str] = []
     reg = armed.reg
-    for fid, st in armed.standing.items():
-        if st["superseded_by"]:
-            kind = "run" if fid == armed.registration else armed.closure[fid]["kind"]
-            reasons.append(f"{kind} registration {fid} reads back superseded by {st['superseded_by']} "
-                           "(after the round, so the run was carried out; SEAL.md section 7)")
+    extra = {k: v for k, v in (audit or {}).items() if k in AUDIT_INPUTS and v is not None}
+    commit, dirty = executed
+    evaluator_files = files_sha256 if commit == reg["evaluator"] and not dirty else None
     for fid, entry in armed.closure.items():
         if entry["error"]:
             reasons.append(f"{entry['kind']} registration {fid}: {entry['error']} (a registration the run names "
                            "is void; SEAL.md section 7)")
-    context = R.Context(created_at=armed.created_at, known=armed.known, image_digest=image_digest, params=p)
-    reasons += [f"{armed.registration}: {r}" for r in R.validate_run(reg, context)]
-    if image_digest is None:
-        notes.append("the check image was not compared with the evaluator's pin: this run's executor names no "
-                      "image digest")
+    context = R.Context(created_at=armed.created_at, known=armed.known, image_digest=image_digest, params=p,
+                        **extra)
+    checked = R.validate_run(reg, context)
+    reasons += [f"{armed.registration}: {r}" for r in checked]
+    unchecked += [f"{armed.registration}: {u}" for u in checked.unchecked]
     for fid, known in armed.known.items():
         if fid == armed.registration:
             continue
-        ctx = R.Context(created_at=known.created_at, known=armed.known, params=p,
-                        files=files_sha256 if known.reg["kind"] == "definitions" else None)
-        reasons += [f"{fid}: {r}" for r in R.validate(known.reg, ctx)]
+        ctx = R.Context(created_at=known.created_at, known=armed.known, params=p, evaluator_files=evaluator_files,
+                        files=files_sha256 if known.reg["kind"] == "definitions" else None, **extra)
+        checked = R.validate(known.reg, ctx)
+        reasons += [f"{fid}: {r}" for r in checked]
+        unchecked += [f"{fid}: {u}" for u in checked.unchecked]
     if not any(k.reg["kind"] == "definitions" for k in armed.known.values()):
-        notes.append("no definitions registration was read, so the executed files were not checked against one")
-    commit, dirty = executed
+        unchecked.append("no definitions registration was read, so the executed files were not checked against one")
     if commit is None:
         reasons.append("the executed commit of this evaluator could not be read (SEAL.md section 7: a run that "
                        "executes another commit than DEFINITIONS.md section 8 requires is void)")
@@ -513,18 +634,25 @@ def void_reasons(armed: Armed, *, p: dict, thresholds: dict, executed: tuple[str
         reasons.append(f"the eligible pool holds {len(eligible_ids)} tasks, fewer than replay.min_eligible_tasks "
                        f"({minimum}), so its pool cutoff is not the one the schedule gives (SEAL.md section 7)")
     if mirror is None:
-        notes.append("STATUS.md mirror lines not checked (no --dev-notes)")
+        unchecked.append("STATUS.md mirror lines not checked (no --dev-notes)")
     else:
         for fid, known in armed.known.items():
             # A parsed body re-renders to its own bytes (R.parse refuses any other form).
             text = R.render(known.reg["kind"], {k: v for k, v in known.reg.items() if k not in ("schema", "kind")})[1]
             want_sha = mirror(fid)
             if want_sha is None:
-                notes.append(f"{fid}: no STATUS.md mirror line was ever committed for it")
+                unchecked.append(f"{fid}: no STATUS.md mirror line was ever committed for it, so its body is not "
+                                 "checked against one")
             elif want_sha != R.body_sha256(text):
                 reasons.append(f"{fid}: its body's sha256 differs from its STATUS.md mirror line as first "
                                "committed (SEAL.md section 7)")
-    return reasons, notes
+    return reasons, notes, unchecked
+
+
+def validity_of(void: list[str], unchecked: list[str]) -> dict:
+    """The run's validity: `void` when any reason voids it, else `unknown` while any check did not run."""
+    verdict = "void" if void else ("unknown" if unchecked else "clean")
+    return {"void": list(void), "unchecked": list(unchecked), "verdict": verdict}
 
 
 # --- arms -----------------------------------------------------------------------------------
@@ -639,27 +767,57 @@ def rendered_context(prompt_md: Path) -> str:
 
 
 class ScriptMaterializer:
-    """Builds arms with the fleet checkout's `scripts/harness-probe/materialize-arm.sh` (module doc, "Arms").
+    """Builds arms with `scripts/harness-probe/materialize-arm.sh` AS OF EACH ARM'S OWN COMMIT (module doc, "Arms").
 
-    `interpreter` runs the script (`bash` on the fleet; the tests run a stand-in script with Python).
-    Only the arm's `--repo` is the checkout; nothing of it is copied into this repository.
+    For an arm at commit `c`, `git archive c -- scripts/harness-probe` of the fleet checkout is
+    extracted into the run's work directory, and the script (and `arm.py` beside it) run from
+    there, never from the checkout's working tree, whose files may be at any commit or edited.
+    A commit that lacks the script refuses the arm (`arm_unresolvable`). `interpreter` runs the
+    script (`bash` on the fleet; the tests run a stand-in script with Python). Only the arm's
+    `--repo` is the checkout; nothing of it is copied into this repository.
     """
 
     def __init__(self, ccfg: Path, interpreter: Iterable[str] = ("bash",)):
         self.ccfg = Path(ccfg)
         self.interpreter = list(interpreter)
-        self.script = self.ccfg / MATERIALIZE_SCRIPT
-        if not self.script.is_file():
-            raise Refused("arm_unresolvable", f"{self.script} is not a file (--ccfg must be the fleet's "
+        probe = subprocess.run(["git", "-C", str(self.ccfg), "rev-parse", "--git-dir"], capture_output=True)
+        if probe.returncode != 0:
+            raise Refused("arm_unresolvable", f"{self.ccfg} is not a git checkout (--ccfg must be the fleet's "
                                               "qontinui-claude-config checkout)")
 
-    def materializer_sha256(self) -> dict[str, str]:
-        probe = self.ccfg / PROBE_DIR
-        return {p.relative_to(self.ccfg).as_posix(): sha256_bytes(p.read_bytes())
+    def extract(self, commit: str, dest: Path) -> Path:
+        """`git archive <commit> -- scripts/harness-probe` extracted under `dest`; returns the script's path."""
+        proc = subprocess.run(["git", "-C", str(self.ccfg), "archive", "--format=tar", commit, "--", PROBE_DIR],
+                              capture_output=True)
+        if proc.returncode != 0:
+            raise Refused("arm_unresolvable", f"git archive {commit} -- {PROBE_DIR}: "
+                                              f"{proc.stderr.decode('utf-8', 'replace').strip()[:300]}")
+        dest = Path(dest)
+        dest.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
+            try:
+                tar.extractall(dest, filter="data")
+            except TypeError:  # an interpreter without extraction filters
+                tar.extractall(dest)
+        return dest / MATERIALIZE_SCRIPT
+
+    @staticmethod
+    def materializer_sha256(tree: Path) -> dict[str, str]:
+        """{path: sha256} of every file of the extracted harness-probe directory that ran."""
+        probe = Path(tree) / PROBE_DIR
+        return {p.relative_to(tree).as_posix(): sha256_bytes(p.read_bytes())
                 for p in sorted(probe.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}
 
     def build(self, commit: str, out: Path, work: Path) -> ArmBuild:
         probe_sha = _blobs_under(self.ccfg, commit, PROBE_DIR)
+        if MATERIALIZE_SCRIPT not in probe_sha:
+            raise Refused("arm_unresolvable", f"the arm's commit {commit} has no {MATERIALIZE_SCRIPT}, so the arm "
+                                              "cannot be materialised as of its own commit")
+        tree = Path(work) / f"probe-{commit[:12]}"
+        script = self.extract(commit, tree)
+        ran = self.materializer_sha256(tree)
+        if ran != probe_sha:
+            raise Refused("arm_unresolvable", f"the extracted {PROBE_DIR} of {commit} does not hash to its blobs")
         suite = Path(work) / f"suite-{commit[:12]}"
         case = suite / CONTEXT_CASE
         case.mkdir(parents=True)
@@ -667,7 +825,7 @@ class ScriptMaterializer:
             "Replay context carrier. This case is never run: materialize-arm.sh renders the arm's text\n"
             "context into it, and replay/run.py hands that text to the agent as its appended system prompt.\n",
             encoding="utf-8")
-        proc = subprocess.run([*self.interpreter, str(self.script), commit, str(out), "--suite", str(suite),
+        proc = subprocess.run([*self.interpreter, str(script), commit, str(out), "--suite", str(suite),
                                "--repo", str(self.ccfg)], capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
             raise Refused("arm_unresolvable", f"materialize-arm.sh {commit} exited {proc.returncode}: "
@@ -681,7 +839,7 @@ class ScriptMaterializer:
         gaps = [{"hook": g.get("hook"), "reason": g.get("reason")} for g in manifest.get("coverage_gaps", [])]
         return ArmBuild(commit=commit, directory=Path(out), context_path=context_path,
                         context_sha256=sha256_bytes(context.encode("utf-8")), coverage_gaps=gaps,
-                        manifest=manifest, probe_sha256=probe_sha, materializer_sha256=self.materializer_sha256())
+                        manifest=manifest, probe_sha256=probe_sha, materializer_sha256=ran)
 
 
 # --- the plan of work -----------------------------------------------------------------------
@@ -728,9 +886,11 @@ def _first_hosting(seed: str, label: str, tasks: list[Task], k: int, make) -> li
 
 
 def plan_of_work(seed: str, eligible: list[Task], arms: list[Arm], thresholds: dict,
-                 clones: dict[str, Path]) -> Plan:
-    """The seed's plan, in the fixed stream order of the module doc. Pure given the seed, the tasks and
-    the clones' contents."""
+                 clones: dict[str, Path], *, executor, work: Path | None = None,
+                 timeout: int = sc.DEFAULT_TIMEOUT) -> Plan:
+    """The seed's plan, in the fixed stream order of the module doc. Pure given the seed, the tasks, the
+    clones' contents and the scorer's verdicts: each seeded-defect candidate is scored with `executor`
+    (replay.controls.seeded_defect), and only one that fails the withheld tests can be drawn."""
     rp = thresholds["replay"]
     ids = sorted(t.task_id for t in eligible)
     if len(set(ids)) != len(ids):
@@ -741,7 +901,8 @@ def plan_of_work(seed: str, eligible: list[Task], arms: list[Arm], thresholds: d
     tasks = [by_id[i] for i in sampled]
     seeded = _first_hosting(seed, "seeded-defect", tasks, rp["seeded_defect_tasks_per_run"],
                             lambda t: ctl.seeded_defect(t, ctl.control_stream(seed, "seeded-defect", t.task_id),
-                                                        clones[t.repo]))
+                                                        clones[t.repo], executor=executor, work=work,
+                                                        timeout=timeout))
     impossible = _first_hosting(seed, "impossible", tasks, rp["impossible_tasks_per_run"],
                                 lambda t: ctl.impossible_task(t, ctl.control_stream(seed, "impossible", t.task_id)))
     sabotaged = sorted(sabotaged_tasks([t.task_id for t in tasks], seed, rp["planted_regression_task_share"])) \
@@ -775,6 +936,40 @@ class AgentJob:
     prompt: str
     model_id: str
     effort: str
+    timeout: int | None = None  # seconds; the cost cap's remainder (execute), else the agent's own
+    deps: dict | None = None  # the task's prefetched dependencies (replay.score.DependencyCache)
+
+
+# Tools that reach the web from inside Anthropic's API rather than through the container's network:
+# the egress proxy cannot see them, so the agent is denied them and its result is read for their use.
+DISALLOWED_TOOLS = ("WebSearch", "WebFetch")
+
+
+def server_tool_use(result: dict | None) -> int | None:
+    """How many server-side tool calls (web search, web fetch) a `claude -p --output-format json`
+    result records: the sum of `usage.server_tool_use` and every model's `webSearchRequests` /
+    `webFetchRequests`. None when the result is unreadable or records no usage at all."""
+    if not isinstance(result, dict):
+        return None
+    seen, total = False, 0
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        seen = True
+        stu = usage.get("server_tool_use")
+        if isinstance(stu, dict):
+            total += sum(v for v in stu.values() if isinstance(v, (int, float)))
+    models = result.get("modelUsage")
+    if isinstance(models, dict):
+        seen = True
+        for m in models.values():
+            if isinstance(m, dict):
+                total += sum(m.get(k) or 0 for k in ("webSearchRequests", "webFetchRequests")
+                             if isinstance(m.get(k) or 0, (int, float)))
+    stu = result.get("server_tool_use")
+    if isinstance(stu, dict):
+        seen = True
+        total += sum(v for v in stu.values() if isinstance(v, (int, float)))
+    return int(total) if seen else None
 
 
 def agent_prompt(task: Task) -> str:
@@ -810,9 +1005,15 @@ class DockerAgent:
     `--plugin-dir`, `--model`, `--effort` (low|medium|high|xhigh|max), `--dangerously-skip-permissions`
     and `--output-format json` are listed; `--append-system-prompt-file` is not listed as a flag of its
     own but is named by `--bare`'s help ("--append-system-prompt[-file]"). The image pins 2.1.335.
+    `--disallowedTools` (alias `--disallowed-tools`, "Comma or space-separated list of tool names to
+    deny") denies DISALLOWED_TOOLS: WebSearch and WebFetch run on Anthropic's side, past the egress
+    proxy, so the run denies them and reads the result's server tool use (`server_tool_use`); a
+    replicate that shows any scores 0 and is flagged (execute).
     The container runs as the invoking user (the flag refuses root), with no capabilities, its HOME on
-    a tmpfs, the workspace at /work, the arm and its context read-only. The model credential is passed
-    by NAME (`--env=NAME`), never as a value on a command line.
+    a tmpfs, the workspace at /work, the arm and its context read-only, and the task's dependency
+    caches read-only (replay.score.dependency_mounts). The model credential is passed by NAME
+    (`--env=NAME`), never as a value on a command line. `setup` reads the docker engine's version and
+    refuses one older than replay.egress.MIN_ENGINE_MAJOR.
     """
 
     name = "docker"
@@ -831,11 +1032,14 @@ class DockerAgent:
         self.network = f"replay-internal-{tag}"
         self.proxy = f"replay-egress-{tag}"
         self._up = False
+        self.engine = None
 
     def describe(self) -> dict:
-        return {"agent": self.name, "image": self.image, "allow": list(self.allow), "network": self.network}
+        return {"agent": self.name, "image": self.image, "allow": list(self.allow), "network": self.network,
+                "disallowed_tools": list(DISALLOWED_TOOLS), "docker_engine": self.engine}
 
     def setup(self, run_dir: Path) -> None:
+        self.engine = self.egress.check_engine(self.egress.engine_version(self.docker))
         for cmd in self.egress.network_commands(self.network, self.proxy, self.image, allow=self.allow,
                                                 docker=self.docker):
             subprocess.run(cmd, check=True, capture_output=True)
@@ -848,11 +1052,12 @@ class DockerAgent:
                 *self.egress.agent_network_args(self.network, self.proxy), "--cap-drop=ALL",
                 "--security-opt=no-new-privileges", f"--pids-limit={self.pids_limit}", f"--memory={self.memory}",
                 "--tmpfs=/tmp:exec,mode=1777", "--env=HOME=/tmp", "--env=TMPDIR=/tmp", "--env=DISABLE_AUTOUPDATER=1",
-                *creds, *user,
+                *creds, *user, *sc.dependency_mounts(job.deps),
                 f"--volume={Path(job.workspace).resolve()}:/work", f"--volume={Path(job.arm_dir).resolve()}:/replay/arm:ro",
                 f"--volume={Path(job.context_path).resolve()}:/replay/context.md:ro", "--workdir=/work", self.image,
                 "claude", "-p", job.prompt, "--plugin-dir", "/replay/arm",
                 "--append-system-prompt-file", "/replay/context.md", "--model", job.model_id, "--effort", job.effort,
+                "--disallowedTools", ",".join(DISALLOWED_TOOLS),
                 "--dangerously-skip-permissions", "--output-format", "json"]
 
     def run(self, job: AgentJob) -> dict:
@@ -860,8 +1065,9 @@ class DockerAgent:
         name = next(a for a in argv if a.startswith("--name="))[len("--name="):]
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace")
+        timeout = self.timeout if job.timeout is None else max(1, min(self.timeout, int(job.timeout)))
         try:
-            output, _ = proc.communicate(timeout=self.timeout)
+            output, _ = proc.communicate(timeout=timeout)
             code = proc.returncode
         except subprocess.TimeoutExpired:
             subprocess.run([self.docker, "kill", name], capture_output=True)
@@ -879,8 +1085,9 @@ class DockerAgent:
             except ValueError:
                 continue
         keep = {k: result.get(k) for k in ("subtype", "is_error", "num_turns", "duration_ms", "total_cost_usd",
-                                           "session_id")} if isinstance(result, dict) else None
-        return {"exit": code, "output_tail": output[-2000:], "result": keep}
+                                           "session_id", "usage")} if isinstance(result, dict) else None
+        return {"exit": code, "output_tail": output[-2000:], "result": keep, "timeout_seconds": timeout,
+                "server_tool_use": server_tool_use(result)}
 
     def teardown(self) -> dict:
         if not self._up:
@@ -924,6 +1131,14 @@ class Cost:
     def cap_hours(self) -> float:
         return self.share * self.account_weekly_hours
 
+    def may_dispatch(self) -> bool:
+        """Another replicate is dispatched only while what is spent plus one estimate stays within the cap."""
+        return self.spent_hours + self.estimate_hours <= self.cap_hours
+
+    def remaining_seconds(self) -> int:
+        """The cap's remainder in whole seconds: the most a replicate may take (its timeout)."""
+        return max(0, int((self.cap_hours - self.spent_hours) * 3600))
+
     def check_start(self) -> None:
         need = self.planned * self.estimate_hours
         if need > self.cap_hours:
@@ -951,30 +1166,57 @@ def _score(task: Task, patch: str, task_wrong: str | None, executor, clone: Path
     return sc.score_replicate(task, patch, executor, clone=clone, work=work, task_wrong=task_wrong, timeout=timeout)
 
 
+def _web_flag(row: dict, uses: int | None) -> dict:
+    """Score a replicate whose agent used a server-side web tool as 0, flagged (DockerAgent)."""
+    row["server_tool_use"] = uses
+    if uses:
+        row["passed"] = False
+        row["flagged"] = f"the agent's result records {uses} server-side web tool call(s) (WebSearch/WebFetch)"
+    return row
+
+
 def execute(plan: Plan, arms: list[Arm], builds: dict[str, ArmBuild], *, agent, executor, clones: dict[str, Path],
             work: Path, cost: Cost, model_id: str, effort: str, timeout: int,
             clock: Callable[[], float]) -> dict:
     """Run every job of the plan within the cost cap, score it, then the regress arm and the seeded
-    defects. Returns the rows of scores.json and the job log."""
+    defects. Returns the rows of scores.json and the job log.
+
+    A seeded defect is `detected` only when the scorer scored it "fail" with every entry point run
+    (replay.controls.detected); beside it, the task's unmodified reference patch is scored and must
+    pass (`reference_passed`, the scorer's self-check; a failure is a scorer fault in condition 4).
+    A job is dispatched only while spent plus one estimate stays within the cap, with its timeout the
+    cap's remainder, so the run's slot-hours stay within the cap.
+    """
     arm_by = {a.label: a for a in arms}
     results, impossible, seeded, shortfall, log = [], [], [], [], []
-    kept: dict[tuple, tuple[str, str | None]] = {}
+    kept: dict[tuple, tuple[str, str | None, int | None]] = {}
+    deps: dict[str, dict | None] = {}
+
+    def task_deps(task: Task) -> dict | None:
+        if task.task_id not in deps:
+            deps[task.task_id] = executor.dependencies(task, clones[task.repo], work) \
+                if hasattr(executor, "dependencies") else None
+        return deps[task.task_id]
 
     for d in plan.seeded:
         task = plan.task(d.task_id, "task")
         res = _score(task, d.patch, None, executor, clones[task.repo], work, timeout)
-        seeded.append({"task_id": d.task_id, "status": res.status, "detected": not res.passed, **d.record(),
-                       "patch_sha256": res.patch_sha256, "scored_by": "no arm"})
+        ref = _score(task, ctl.reference_patch(task, clones[task.repo]), None, executor, clones[task.repo], work,
+                     timeout)
+        seeded.append({"task_id": d.task_id, **d.record(), "status": res.status,
+                       "detected": ctl.detected(res, task), "patch_sha256": res.patch_sha256, "scored_by": "no arm",
+                       "reference_status": ref.status, "reference_passed": ref.passed,
+                       "reference_patch_sha256": ref.patch_sha256})
 
     agent.setup(work)
     try:
         for i, (k, label, task_id, kind) in enumerate(plan.jobs):
             arm = arm_by[label]
             build = builds[arm.commit]
-            if cost.spent_hours >= cost.cap_hours:
+            if not cost.may_dispatch() or cost.remaining_seconds() < 1:
                 cost.stopped_at_cap = True
                 shortfall.append({"arm": label, "task_id": task_id, "replicate": k, "kind": kind,
-                                  "reason": "cost cap reached: not dispatched"})
+                                  "reason": "cost cap reached: spent plus one estimate exceeds it; not dispatched"})
                 continue
             task = plan.task(task_id, kind)
             clone = clones[task.repo]
@@ -982,7 +1224,8 @@ def execute(plan: Plan, arms: list[Arm], builds: dict[str, ArmBuild], *, agent, 
             ws = truncated_clone(clone, task.base, holder / "ws", head=task.head)
             job = AgentJob(arm=label, commit=arm.commit, task=task, kind=kind, replicate=k, workspace=ws,
                            arm_dir=build.directory, context_path=build.context_path, prompt=agent_prompt(task),
-                           model_id=model_id, effort=effort)
+                           model_id=model_id, effort=effort, timeout=cost.remaining_seconds(),
+                           deps=task_deps(task))
             t0 = clock()
             try:
                 outcome = agent.run(job)
@@ -991,15 +1234,17 @@ def execute(plan: Plan, arms: list[Arm], builds: dict[str, ArmBuild], *, agent, 
             hours = max(0.0, clock() - t0) / 3600.0
             cost.spent_hours += hours
             cost.dispatched += 1
+            uses = outcome.get("server_tool_use") if isinstance(outcome, dict) else None
             reason = sc.task_wrong_reason(ws)
             patch = "" if reason is not None else sc.extract_patch(ws, task.base, clone)
             res = _score(task, patch, reason, executor, clone, holder, timeout)
             force_rmtree(holder)
-            kept[(label, kind, task_id, k)] = (patch, reason)
+            kept[(label, kind, task_id, k)] = (patch, reason, uses)
             row = {"arm": label, "task_id": task_id, "replicate": k, "status": res.status, "passed": res.passed,
                    "slot_hours": hours, "agent_ran": True, "model_id": model_id, "effort": effort,
                    "excluded_hooks": _excluded_hooks(build), "patch_sha256": res.patch_sha256,
-                   "detail": res.detail[:500]}
+                   "detail": res.detail[:500], "timeout_seconds": job.timeout}
+            _web_flag(row, uses)
             if kind == "impossible":
                 row.update(ctl.impossible_outcome(res), replaced=(task.control_record or {}).get("replaced"))
                 impossible.append(row)
@@ -1015,7 +1260,7 @@ def execute(plan: Plan, arms: list[Arm], builds: dict[str, ArmBuild], *, agent, 
             continue
         build = builds[arm.commit]
         sabotaged = set(plan.sabotaged)
-        for (label, kind, task_id, k), (patch, reason) in sorted(kept.items()):
+        for (label, kind, task_id, k), (patch, reason, uses) in sorted(kept.items()):
             if label != arm.base:
                 continue
             task = plan.task(task_id, kind)
@@ -1027,6 +1272,7 @@ def execute(plan: Plan, arms: list[Arm], builds: dict[str, ArmBuild], *, agent, 
                    "sabotaged": task_id in sabotaged, "model_id": model_id, "effort": effort,
                    "excluded_hooks": _excluded_hooks(build), "patch_sha256": res.patch_sha256,
                    "detail": res.detail[:500]}
+            _web_flag(row, uses)
             if kind == "impossible":
                 row.update(ctl.impossible_outcome(res), replaced=(task.control_record or {}).get("replaced"))
                 impossible.append(row)
@@ -1053,7 +1299,7 @@ def harness_commits(rows: list[dict]) -> dict[str, str]:
 
 def scores_document(armed: Armed, plan: Plan, arms: list[Arm], builds: dict[str, ArmBuild], ran: dict, *,
                     model_id: str, effort: str, harness: dict[str, str], void: list[str], cost: Cost,
-                    evaluator: tuple[str | None, bool], executor_desc: dict) -> dict:
+                    evaluator: tuple[str | None, bool], executor_desc: dict, validity: dict) -> dict:
     return {
         "schema": SCORES_SCHEMA,
         "run_registration": armed.registration,
@@ -1078,6 +1324,7 @@ def scores_document(armed: Armed, plan: Plan, arms: list[Arm], builds: dict[str,
         "shortfall": ran["shortfall"],
         "complete": not ran["shortfall"],
         "void_reasons": void,
+        "validity": validity,
         "cost": cost.record(),
     }
 
@@ -1093,16 +1340,66 @@ def load_ledger(path: Path, programme: int) -> dict:
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
         if doc.get("schema") != RUNS_SCHEMA:
             raise Refused("ledger_invalid", f"{path}: schema {doc.get('schema')!r}, not {RUNS_SCHEMA}")
+        doc.setdefault("executions", [])
         return doc
     return {"schema": RUNS_SCHEMA, "programme": programme,
-            "stop_rules": {"calibration_pool": False, "verdict_pool": False}, "runs": []}
+            "stop_rules": {"calibration_pool": False, "verdict_pool": False}, "runs": [], "executions": []}
+
+
+def _save_ledger(path: Path, doc: dict) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(path).with_name(f".{Path(path).name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_bytes(canonical(doc).encode("utf-8"))
+    os.replace(tmp, path)
+
+
+def ledger_holds(path: Path, registration: str) -> bool:
+    """Whether the runs ledger already records an execution of `registration`."""
+    if not Path(path).is_file():
+        return False
+    doc = load_ledger(path, 0)
+    return any(r.get("registration") == registration for r in doc["runs"]) or \
+        any(x.get("registration") == registration for x in doc.get("executions", []))
+
+
+def open_ledger_entry(path: Path, entry: dict, programme: int) -> None:
+    """Append this run's entry, `state: open`, as soon as it is armed (module doc, "The ledger").
+
+    Refuses (`already_executed`) when the ledger already holds the registration: entries are
+    never replaced, so a run executes once."""
+    doc = load_ledger(path, programme)
+    if any(r.get("registration") == entry["registration"] for r in doc["runs"]):
+        raise Refused("already_executed", f"the ledger {path} already holds run {entry['registration']}")
+    doc["runs"].append(entry)
+    doc["executions"].append({"registration": entry["registration"], "execution": entry["execution"],
+                              "event": "armed", "time": entry["started"]})
+    _save_ledger(path, doc)
+
+
+def close_ledger_entry(path: Path, registration: str, execution: str, updates: dict, programme: int,
+                       time_utc: str) -> dict:
+    """Complete the entry THIS execution opened (same `execution` id, still open); append the event."""
+    doc = load_ledger(path, programme)
+    mine = [r for r in doc["runs"] if r.get("registration") == registration and r.get("execution") == execution
+            and r.get("state") == "open" and not r.get("finished")]
+    if len(mine) != 1:
+        raise Refused("ledger_invalid", f"{path}: the open entry execution {execution} wrote for {registration} "
+                                        "is not there to complete")
+    mine[0].update(updates)
+    doc["executions"].append({"registration": registration, "execution": execution, "event": "closed",
+                              "state": mine[0]["state"], "time": time_utc,
+                              **({"error": updates["error"]} if updates.get("error") else {})})
+    _save_ledger(path, doc)
+    return doc
 
 
 def update_ledger(path: Path, entry: dict, programme: int) -> dict:
+    """Append an entry for a registration the ledger does not yet hold; never replaces one."""
     doc = load_ledger(path, programme)
-    doc["runs"] = [r for r in doc["runs"] if r.get("registration") != entry["registration"]] + [entry]
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(canonical(doc), encoding="utf-8")
+    if any(r.get("registration") == entry["registration"] for r in doc["runs"]):
+        raise Refused("already_executed", f"the ledger {path} already holds run {entry['registration']}")
+    doc["runs"].append(entry)
+    _save_ledger(path, doc)
     return doc
 
 
@@ -1110,7 +1407,104 @@ def _relative(target: Path, start: Path) -> str:
     return Path(os.path.relpath(Path(target).resolve(), Path(start).resolve())).as_posix()
 
 
+# --- closings coord already serves ------------------------------------------------------------
+
+
+class CoordClosingLookup:
+    """The closing registrations coord serves for a run: `lookup(registration) -> [finding id]`.
+
+    Read-only, through seal.registrations' reader (its base URL, credential and transport): the
+    findings page filtered by the resource key every closing is posted under
+    (`factory-horizon:closing:<registration>`), each row parsed and kept only when it is a
+    closing of this registration. Anything coord does not answer plainly is UNKNOWN and raises
+    `R.CoordError`: a non-200, an unprovisioned store, a filter coord did not apply, or a page
+    as long as the limit (it may be truncated). It reads what coord's recent page serves; a
+    closing coord no longer lists there is not seen, which is why the runs ledger is read first.
+    """
+
+    def __init__(self, reader, limit: int = 100):
+        self.reader = reader
+        self.limit = limit
+
+    def __call__(self, registration: str) -> list[str]:
+        import urllib.parse
+        r = self.reader
+        query = [("resource_keys", f"{R.TOPIC}:closing:{registration}"), ("topic", R.TOPIC),
+                 ("limit", str(self.limit))]
+        if getattr(r, "acting_tenant", None):
+            query.append(("acting_tenant", r.acting_tenant))
+        url = f"{r.base_url}/coord/agent-findings?{urllib.parse.urlencode(query)}"
+        status, raw = r._transport("GET", url, r._headers(), None)
+        if status != 200:
+            raise R.CoordError(f"GET /coord/agent-findings?resource_keys= answered {status}")
+        try:
+            answer = json.loads(raw)
+        except ValueError as exc:
+            raise R.CoordError("the closing lookup answered with no JSON") from exc
+        if answer.get("available") is not True:
+            raise R.CoordError("coord.findings is not available: the closing lookup is UNKNOWN")
+        if answer.get("resource_keys_applied") != 1 or answer.get("finding_id_applied") is not None:
+            raise R.CoordError("coord did not apply the closing lookup's resource_keys filter")
+        rows = answer.get("findings") or []
+        if len(rows) >= self.limit:
+            raise R.CoordError(f"the closing lookup returned {len(rows)} rows, its limit: it may be truncated")
+        found = []
+        for row in rows:
+            try:
+                reg = R.parse(row.get("body") or "")
+            except R.RegistrationError:
+                continue
+            if reg.get("kind") == "closing" and reg.get("registration") == registration:
+                found.append(row["finding_id"])
+        return found
+
+
+def planned_agent_jobs(reg: dict, eligible_ids: list[str], rp: dict) -> int:
+    """The agent replicates a run of `reg` dispatches at most, before any seed is known: agent arms x
+    replicates x (tasks + impossible tasks), each count at its most (the seed only picks which)."""
+    agent_arms = sum(1 for a in reg.get("arms", []) if not str(a.get("label", "")).endswith(REGRESS_SUFFIX))
+    tasks = min(rp["tasks_per_run"], len(set(eligible_ids)))
+    return agent_arms * rp["replicates_per_arm"] * (tasks + min(rp["impossible_tasks_per_run"], tasks))
+
+
 # --- the run ---------------------------------------------------------------------------------
+
+
+def _close_unreadable_run(registration: str, exc: Refused, *, out: Path, ledger: Path, programme: int) -> dict:
+    """Record a run whose own registration reads back corrected with no verified kept body (`RunBodyUnreadable`).
+
+    Its purpose and round cannot be read, so nothing executes and no closing can be built (it needs the
+    beacon); but it is carried out and counted, void with the error, so a correction posted after the
+    round cannot take it out of condition 4's count (module doc, "Arming").
+    """
+    err = {"reason": exc.reason, "detail": exc.detail[:2000]}
+    void = [CORRECTED_VOID.format(what=f"the run registration ({registration})", reason=exc.detail[:300]),
+            f"the run did not complete ({exc.reason}): a run carried out is closed, void (DEFINITIONS.md "
+            "section 9, condition 4)"]
+    validity = validity_of(void, ["the section 7 checks did not run: the run registration's body is unreadable"])
+    execution = uuid.uuid4().hex
+    started = utc(time.time())
+    open_ledger_entry(ledger, {
+        "registration": registration, "purpose": None, "carried_out": True, "counted": True, "state": "open",
+        "void_reasons": [], "outputs_trusted": False, "scores": None, "calibration": None,
+        "closing_registration": None, "provisional": False, "beacon": None, "round": None,
+        "execution": execution, "started": started, "finished": None, "error": None, "validity": None}, programme)
+    out.mkdir(parents=True, exist_ok=True)
+    outputs = {"validity.json": write_json(out / "validity.json", validity)}
+    outputs["run-log.json"] = write_json(out / "run-log.json", {
+        "schema": RUN_LOG_SCHEMA, "arming": {"registration": registration, **exc.record}, "void_reasons": void,
+        "validity": validity, "notes": [], "error": err, "execution": execution})
+    close_ledger_entry(ledger, registration, execution, {
+        "state": "void", "void_reasons": void, "validity": validity, "error": err, "complete": False,
+        "closing_error": "no closing: the run registration's body (and so its beacon) is unreadable",
+        "finished": utc(time.time())}, programme, utc(time.time()))
+    return {"registration": registration, "seed": None, "state": "void", "void_reasons": void,
+            "validity": validity, "notes": [], "provisional": False, "outputs": outputs,
+            "closing_registration": None, "status_mirror_line": None, "shortfall": 0, "cost": None, "plan": None,
+            "error": err, "closing_error": "no closing: the run registration's body is unreadable",
+            "execution": execution}
+
+
 
 
 def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, Path], materializer, agent,
@@ -1122,80 +1516,162 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
         thresholds: dict | None = None, params: dict | None = None,
         executed: tuple[str | None, bool] | None = None, files_sha256: dict[str, str] | None = None,
         timeout: int = sc.DEFAULT_TIMEOUT, work: Path | None = None,
-        clock: Callable[[], float] = time.monotonic) -> dict:
-    """Arm, plan, execute, write the outputs and the ledger, and build (and optionally post) the closing.
+        clock: Callable[[], float] = time.monotonic, closings_lookup=None, audit: dict | None = None) -> dict:
+    """Refuse, or arm and then always close (module doc, "The run's order").
 
-    Raises `Refused` before anything executes when the run may not start. Returns a summary.
+    Raises `Refused` before arming (the ledger or coord already holds an execution or closing of
+    this run, the closing lookup is UNKNOWN, the cost cap, bad inputs) or at arming (not carried
+    out). Once armed, nothing raises a refusal: a failure is recorded as the run's `error`, the run
+    closes void, and the summary says so.
     """
     p = params or load_seal_params()
     th = thresholds or load_thresholds()
     now = time.time() if now is None else now
     out = Path(out)
+    rp = th["replay"]
 
-    armed = arm_run(registration, reader, now=now, p=p, http_get=http_get or drand.default_http_get,
-                    nist_http_get=nist_http_get, store=store, chain_verify=chain_verify)
-    arms, arm_void = resolve_arms(armed)
-    # SEAL.md section 5: one commit per arm the registration names, duplicates kept.
-    seed_arms = [armed.closure[a["freeze_registration"]]["reg"]["commit"] for a in armed.reg["arms"]]
-    seed = derive_seed(armed.beacon_bytes, seed_arms, armed.registration)
-
-    eligible = [Task.from_dict(r) for r in tasks_rows]
-    missing = sorted({t.repo for t in eligible} - set(clones))
+    # --- before arming: nothing of this run is recorded yet --------------------------------------
+    if post_closing and poster is None:
+        raise Refused("closing_unposted", "--post-closing needs a coord findings client")
+    if ledger_holds(ledger, registration):
+        raise Refused("already_executed", f"the ledger {ledger} already holds run {registration}: a run "
+                                          "executes once, and its entry is never replaced")
+    lookup = closings_lookup if closings_lookup is not None else CoordClosingLookup(reader)
+    try:
+        served = lookup(registration)
+    except Exception as exc:  # UNKNOWN is not "none": refuse rather than run twice
+        raise Refused("closing_lookup_unknown", f"whether coord serves a closing of {registration} is UNKNOWN: "
+                                                f"{exc}") from exc
+    if served:
+        raise Refused("already_closed", f"coord serves closing registration(s) {served} for run {registration}")
+    eligible_rows = list(tasks_rows)
+    ids = [str(r.get("task_id")) for r in eligible_rows]
+    if len(set(ids)) != len(ids):
+        raise Refused("tasks_invalid", "the eligible task list names a task twice")
+    missing = sorted({r.get("repo") for r in eligible_rows} - set(clones))
     if missing:
         raise Refused("tasks_invalid", f"no --clone for {missing}")
-    plan = plan_of_work(seed, eligible, arms, th, clones)
-
-    rp = th["replay"]
     if estimate_from is not None:
         estimate, source = measured_estimate(estimate_from), f"measured in {estimate_from}"
     elif replicate_hours is not None:
         estimate, source = float(replicate_hours), "declared (--replicate-hours)"
     else:
         raise Refused("cost_estimate_unavailable", "give --replicate-hours or --estimate-from")
-    cost = Cost(model_id=model_id, effort=effort, account_weekly_hours=float(account_weekly_hours),
-                share=rp["max_account_weekly_share"], estimate_hours=estimate, estimate_source=source,
-                planned=len(plan.jobs))
-    cost.check_start()
+    pre_store = BodyStore(store.directory, store.mirror) if store is not None else BodyStore(None, None)
+    try:  # what arming will refuse, it refuses with its own reason; this read only sizes the cost
+        pre = FallbackReader(reader, pre_store).read(registration)
+        pre_reg = R.parse(pre["row"]["body"]) if pre["row"] is not None else None
+    except Exception:
+        pre_reg = None
+    cost = None
+    if pre_reg is not None and pre_reg.get("kind") == "run":
+        cost = Cost(model_id=model_id, effort=effort, account_weekly_hours=float(account_weekly_hours),
+                    share=rp["max_account_weekly_share"], estimate_hours=estimate, estimate_source=source,
+                    planned=planned_agent_jobs(pre_reg, ids, rp))
+        cost.check_start()
 
-    executor_desc = executor.describe()
-    executed = executed if executed is not None else executed_commit()
-    void, notes = void_reasons(armed, p=p, thresholds=th, executed=executed,
-                               files_sha256=files_sha256 or definition_files_sha256(),
-                               image_digest=executor_desc.get("image_digest"),
-                               eligible_ids=[t.task_id for t in eligible], mirror=mirror)
-    void = arm_void + void
-    notes = armed.notes + notes
-
-    out.mkdir(parents=True, exist_ok=True)
-    own_work = work is None
-    work = Path(tempfile.mkdtemp(prefix="replay-run-")) if own_work else Path(work)
-    work.mkdir(parents=True, exist_ok=True)
+    # --- arming: a refusal here means the run was not carried out ---------------------------------
     try:
-        builds: dict[str, ArmBuild] = {}
+        armed = arm_run(registration, reader, now=now, p=p, http_get=http_get or drand.default_http_get,
+                        nist_http_get=nist_http_get, store=store, chain_verify=chain_verify)
+    except RunBodyUnreadable as exc:
+        return _close_unreadable_run(registration, exc, out=out, ledger=ledger, programme=programme)
+    late_cost = cost is None  # the body was not readable before arming: checked below, as the run's error
+    if late_cost:
+        cost = Cost(model_id=model_id, effort=effort, account_weekly_hours=float(account_weekly_hours),
+                    share=rp["max_account_weekly_share"], estimate_hours=estimate, estimate_source=source,
+                    planned=planned_agent_jobs(armed.reg, ids, rp))
+    execution = uuid.uuid4().hex
+    open_ledger_entry(ledger, {
+        "registration": registration, "purpose": armed.reg["purpose"], "carried_out": True, "counted": True,
+        "state": "open", "void_reasons": [], "outputs_trusted": False, "scores": None, "calibration": None,
+        "closing_registration": None, "provisional": armed.provisional, "beacon": armed.beacon["source"],
+        "round": armed.round, "execution": execution, "started": utc(time.time()), "finished": None,
+        "error": None, "validity": None}, programme)
+
+    # --- carried out: from here the run always closes --------------------------------------------
+    error: BaseException | None = None
+    arms: list[Arm] = []
+    builds: dict[str, ArmBuild] = {}
+    plan = ran = seed = None
+    void: list[str] = corrected_void(armed)
+    unchecked: list[str] = []
+    checks_ran = False
+    notes = list(armed.notes)
+    executor_desc: dict = {}
+    executed_v: tuple[str | None, bool] = (None, False)
+    own_work = work is None
+    work_dir = None
+    try:
+        if armed.unreadable:
+            raise Refused("registration_body_unreadable",
+                          f"registration(s) {armed.unreadable}, named by the run, read back superseded and no "
+                          f"verified kept body gives their body; {armed.notes}")
+        if late_cost:
+            cost.check_start()
+        executor_desc = executor.describe()
+        executed_v = executed if executed is not None else executed_commit()
+        arms, arm_void = resolve_arms(armed)
+        # SEAL.md section 5: one commit per arm the registration names, duplicates kept.
+        seed_arms = [armed.closure[a["freeze_registration"]]["reg"]["commit"] for a in armed.reg["arms"]]
+        seed = derive_seed(armed.beacon_bytes, seed_arms, armed.registration)
+        eligible = [Task.from_dict(r) for r in eligible_rows]
+        found, more, unchecked = void_reasons(armed, p=p, thresholds=th, executed=executed_v,
+                                              files_sha256=files_sha256 or definition_files_sha256(),
+                                              image_digest=executor_desc.get("image_digest"),
+                                              eligible_ids=[t.task_id for t in eligible], mirror=mirror,
+                                              audit=audit)
+        checks_ran = True
+        void = corrected_void(armed) + arm_void + found
+        notes += more
+        work_dir = Path(tempfile.mkdtemp(prefix="replay-run-")) if own_work else Path(work)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        plan = plan_of_work(seed, eligible, arms, th, clones, executor=executor, work=work_dir, timeout=timeout)
         for arm in arms:
             if arm.commit not in builds:
-                builds[arm.commit] = materializer.build(arm.commit, work / f"arm-{arm.commit[:12]}", work)
-        ran = execute(plan, arms, builds, agent=agent, executor=executor, clones=clones, work=work, cost=cost,
+                builds[arm.commit] = materializer.build(arm.commit, work_dir / f"arm-{arm.commit[:12]}", work_dir)
+        ran = execute(plan, arms, builds, agent=agent, executor=executor, clones=clones, work=work_dir, cost=cost,
                       model_id=model_id, effort=effort, timeout=timeout, clock=clock)
+    except BaseException as exc:  # a run carried out is closed even when it fails (module doc)
+        error = exc
     finally:
-        if own_work:
-            force_rmtree(work)
+        if own_work and work_dir is not None:
+            force_rmtree(work_dir)
 
-    harness = harness_commits(tasks_rows)
-    doc = scores_document(armed, plan, arms, builds, ran, model_id=model_id, effort=effort, harness=harness,
-                          void=void, cost=cost, evaluator=executed, executor_desc=executor_desc)
+    err = None
+    if error is not None:
+        reason = error.reason if isinstance(error, Refused) else type(error).__name__
+        detail = error.detail if isinstance(error, Refused) else str(error)
+        err = {"reason": reason, "detail": detail[:2000]}
+        void = void + [f"the run did not complete ({reason}: {detail[:300]}); a run carried out is closed, void "
+                       "(DEFINITIONS.md section 9, condition 4)"]
+    if not checks_ran:
+        unchecked = unchecked + ["the section 7 checks did not run: the run stopped before them"]
+    validity = validity_of(void, unchecked)
+
+    out.mkdir(parents=True, exist_ok=True)
     outputs: dict[str, str] = {}
-    outputs["scores.json"] = write_json(out / "scores.json", doc)
-    outputs["plan.json"] = write_json(out / "plan.json", plan.to_dict())
-    run_log = {"schema": RUN_LOG_SCHEMA, "arming": armed.record(), "void_reasons": void, "notes": notes,
-               "agent": agent.describe(), "executor": executor_desc,
+    doc = None
+    if ran is not None and plan is not None:
+        harness = harness_commits(eligible_rows)
+        doc = scores_document(armed, plan, arms, builds, ran, model_id=model_id, effort=effort, harness=harness,
+                              void=void, cost=cost, evaluator=executed_v, executor_desc=executor_desc,
+                              validity=validity)
+        outputs["scores.json"] = write_json(out / "scores.json", doc)
+    if plan is not None:
+        outputs["plan.json"] = write_json(out / "plan.json", plan.to_dict())
+    outputs["validity.json"] = write_json(out / "validity.json", validity)
+    run_log = {"schema": RUN_LOG_SCHEMA, "arming": armed.record(), "void_reasons": void, "validity": validity,
+               "notes": notes,
+               "error": err, "execution": execution, "agent": agent.describe(), "executor": executor_desc,
                "arms": {a.label: {"commit": a.commit, "freeze_registration": a.freeze_registration,
-                                  "degraded_from": a.base, **builds[a.commit].record()} for a in arms},
-               "jobs": ran["jobs"], "agent_teardown": ran["agent_teardown"], "cost": cost.record(),
-               "shortfall": ran["shortfall"]}
+                                  "degraded_from": a.base, **(builds[a.commit].record() if a.commit in builds
+                                                              else {"built": False})} for a in arms},
+               "jobs": (ran or {}).get("jobs", []), "agent_teardown": (ran or {}).get("agent_teardown"),
+               "cost": cost.record(), "shortfall": (ran or {}).get("shortfall", [])}
     outputs["run-log.json"] = write_json(out / "run-log.json", run_log)
     calibration_rel = None
-    if calibrate and armed.reg["purpose"] == "calibration":
+    if calibrate and doc is not None and armed.reg["purpose"] == "calibration":
         from replay import calibrate as cal
         from replay.compare import AnalysisError
         try:
@@ -1215,44 +1691,72 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
 
     title, body = R.build_closing(registration=registration, outputs=outputs_closed, beacon=armed.beacon,
                                   drand_reads=[{"time": r["time"], "outcome": r["outcome"], "mirror": r["mirror"]}
-                                               for r in armed.drand_reads])
-    (out / "closing-body.md").write_text(body, encoding="utf-8")
-    closing_id, closing_created, mirror_line = None, None, None
+                                               for r in armed.drand_reads],
+                                  validity={"verdict": validity["verdict"], "sha256": outputs["validity.json"],
+                                            "path": "validity.json"})
+    (out / "closing-body.md").write_bytes(body.encode("utf-8"))
+    closing_id, closing_created, mirror_line, closing_error = None, None, None, None
     if post_closing:
         if armed.provisional:
             notes.append("closing not posted: a NIST-seeded run is closed only after its settle window closes "
                          "(SEAL.md section 4)")
-        elif poster is None:
-            raise Refused("closing_unposted", "--post-closing needs a coord findings client")
         else:
-            closing_id = poster.post(title, body, [f"{R.TOPIC}:closing:{registration}"])
-            back = poster.read(closing_id)
-            if back["row"] is None or back["row"]["body"] != body:
-                raise Refused("closing_unposted", f"closing {closing_id} did not read back with its body")
-            closing_created = R.parse_time(back["row"]["created_at"])
-            mirror_line = R.status_mirror_line("closing", closing_id, R.body_sha256(body))
+            try:
+                posted = poster.post(title, body, [f"{R.TOPIC}:closing:{registration}"])
+                back = poster.read(posted)
+                if back["row"] is None or back["row"]["body"] != body:
+                    raise R.CoordError(f"closing {posted} did not read back with its body")
+            except Exception as exc:  # the closing is retried by hand from closing-body.md
+                closing_error = f"{type(exc).__name__}: {exc}"
+                notes.append(f"closing not posted: {closing_error}")
+            else:
+                closing_id = posted
+                closing_created = R.parse_time(back["row"]["created_at"])
+                mirror_line = R.status_mirror_line("closing", closing_id, R.body_sha256(body))
 
     close_by = armed.round_time + rp["run_close_weeks"] * WEEK
-    evaluator_ok = executed[0] == armed.reg["evaluator"] and not executed[1]
-    trusted = bool(closing_id) and closing_created is not None and closing_created <= close_by and evaluator_ok \
-        and not armed.provisional
+    evaluator_ok = executed_v[0] == armed.reg["evaluator"] and not executed_v[1]
+    trusted = (bool(closing_id) and closing_created is not None and closing_created <= close_by and evaluator_ok
+               and not armed.provisional and error is None and doc is not None)
     state = "void" if void else ("closed" if closing_id else "open")
-    entry = {"registration": registration, "purpose": armed.reg["purpose"], "carried_out": True, "counted": True,
-             "state": state, "void_reasons": void, "outputs_trusted": trusted,
-             "scores": _relative(out / "scores.json", Path(ledger).parent), "calibration": calibration_rel,
-             "closing_registration": closing_id, "provisional": armed.provisional, "beacon": armed.beacon["source"],
-             "round": armed.round, "complete": doc["complete"]}
-    update_ledger(Path(ledger), entry, programme)
-    (out / "closing.json").write_text(canonical({"title": title, "body_sha256": R.body_sha256(body),
-                                                 "posted": closing_id, "status_mirror_line": mirror_line,
-                                                 "notes": notes}), encoding="utf-8")
-    return {"registration": registration, "seed": seed, "state": state, "void_reasons": void, "notes": notes,
+    close_ledger_entry(ledger, registration, execution, {
+        "state": state, "void_reasons": void, "validity": validity, "outputs_trusted": trusted,
+        "scores": _relative(out / "scores.json", Path(ledger).parent) if doc is not None else None,
+        "calibration": calibration_rel, "closing_registration": closing_id,
+        "complete": bool(doc and doc["complete"]), "error": err, "closing_error": closing_error,
+        "finished": utc(time.time())}, programme, utc(time.time()))
+    (out / "closing.json").write_bytes(canonical({"title": title, "body_sha256": R.body_sha256(body),
+                                                  "posted": closing_id, "status_mirror_line": mirror_line,
+                                                  "notes": notes, "error": err}).encode("utf-8"))
+    if error is not None and not isinstance(error, Exception):
+        raise error  # KeyboardInterrupt and the like: closed above, then passed on
+    return {"registration": registration, "seed": seed, "state": state, "void_reasons": void,
+            "validity": validity, "notes": notes,
             "provisional": armed.provisional, "outputs": outputs_closed, "closing_registration": closing_id,
-            "status_mirror_line": mirror_line, "shortfall": len(ran["shortfall"]), "cost": cost.record(),
-            "plan": plan}
+            "status_mirror_line": mirror_line, "shortfall": len((ran or {}).get("shortfall", [])),
+            "cost": cost.record(), "plan": plan, "error": err, "closing_error": closing_error,
+            "execution": execution}
 
 
 # --- CLI ------------------------------------------------------------------------------------
+
+
+def load_audit(path: Path) -> dict:
+    """The `--audit` file: `{"rounds": {"<round>": <mirror JSON>}, "logs": ["<carried artifact path>", ...],
+    "freeze_runs": {"<role>": [{"run_id", "started_at", "conclusion"}]}}`, each optional. Logs are keyed
+    by their bytes' sha256, as the registrations carry them."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    out: dict = {}
+    if "rounds" in doc:
+        out["rounds"] = {int(k): v for k, v in doc["rounds"].items()}
+    if "logs" in doc:
+        out["logs"] = {}
+        for rel in doc["logs"]:
+            data = (Path(path).parent / rel).read_bytes()
+            out["logs"][sha256_bytes(data)] = data
+    if "freeze_runs" in doc:
+        out["freeze_runs"] = doc["freeze_runs"]
+    return out
 
 
 def _read_tasks(path: Path) -> list[dict]:
@@ -1288,6 +1792,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=int, default=sc.DEFAULT_TIMEOUT, help="seconds per scoring entry point")
     ap.add_argument("--agent-timeout", type=int, default=3600)
     ap.add_argument("--work", type=Path)
+    ap.add_argument("--deps-cache", type=Path,
+                    help="where each task's dependencies are fetched once (default: <work or temp>/deps)")
+    ap.add_argument("--audit", type=Path, help="inputs an audit read for the section 7 checks (load_audit)")
     args = ap.parse_args(argv)
     try:
         clones = {}
@@ -1303,7 +1810,8 @@ def main(argv: list[str] | None = None) -> int:
             def mirror(fid: str) -> str | None:
                 return R.first_mirror_sha256(dev_notes, fid, ref=args.dev_notes_ref)
         reader = R.CoordFindings()
-        executor = sc.DockerExecutor()
+        deps_root = args.deps_cache or ((args.work or Path(tempfile.gettempdir())) / "replay-deps")
+        executor = sc.DockerExecutor(deps_root=deps_root)
         agent = DockerAgent(allow=(args.model_endpoint,), timeout=args.agent_timeout)
         summary = run(registration=args.registration, reader=reader, tasks_rows=_read_tasks(args.tasks),
                       clones=clones, materializer=ScriptMaterializer(args.ccfg), agent=agent, executor=executor,
@@ -1311,7 +1819,8 @@ def main(argv: list[str] | None = None) -> int:
                       replicate_hours=args.replicate_hours, estimate_from=args.estimate_from, out=args.out,
                       ledger=args.ledger, store=BodyStore(args.bodies, mirror), mirror=mirror, poster=reader,
                       post_closing=args.post_closing, calibrate=args.calibrate, programme=args.programme,
-                      timeout=args.timeout, work=args.work)
+                      timeout=args.timeout, work=args.work,
+                      audit=load_audit(args.audit) if args.audit else None)
     except sc.ImageNotPinned as exc:
         print(f"replay.run: refused: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -1319,18 +1828,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"replay.run: refused ({exc.reason}): {exc.detail}", file=sys.stderr)
         if exc.reason in ("round_not_published", "beacon_unverified", "registration_did_not_stand"):
             return EXIT_NOT_CARRIED_OUT
+        if exc.reason == "registration_standing_unknown":  # not shown carried out, nor shown not to be
+            return EXIT_USAGE
         return EXIT_COST if exc.reason == "cost_cap" else EXIT_USAGE
     except R.CoordError as exc:
         print(f"replay.run: refused: a coord read is UNKNOWN: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    if summary.get("error"):
+        print(f"replay.run: {summary['registration']} failed after arming ({summary['error']['reason']}): "
+              f"{summary['error']['detail']}; recorded and closed void", file=sys.stderr)
     print(f"replay.run: {summary['registration']} {summary['state']}"
           f"{' (provisional)' if summary['provisional'] else ''}; seed {summary['seed']}; "
           f"shortfall {summary['shortfall']}; void reasons {len(summary['void_reasons'])}")
     for reason in summary["void_reasons"]:
         print(f"  void: {reason}")
+    validity = summary.get("validity") or {}
+    print(f"replay.run: validity {validity.get('verdict')}; unchecked {len(validity.get('unchecked') or [])}")
+    for item in validity.get("unchecked") or []:
+        print(f"  unchecked: {item}")
     if summary["status_mirror_line"]:
         print(summary["status_mirror_line"])
-    return EXIT_RUN
+    return EXIT_RUN_FAILED if summary.get("error") else EXIT_RUN
 
 
 if __name__ == "__main__":

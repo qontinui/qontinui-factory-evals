@@ -12,7 +12,17 @@
 # Every download is pinned: the base by its index digest (ubuntu
 # noble-20261110), Node and rustup by sha256, the Rust toolchain and Claude
 # Code by version, Python packages by sha256 (--require-hashes). Every pinned
-# version is at least 14 days old when chosen. apt packages come from the
+# version is at least 14 days old when chosen. Both claims were checked on
+# 2026-12-17 (this file was first committed that day): Docker Hub's
+# /v2/repositories/library/ubuntu/tags/noble-20261110 answers digest
+# sha256:73b99939...c4d6a8 (pushed 2026-11-16), the one FROM pins; and the
+# release dates are Node v22.23.5 2026-11-11 (nodejs.org/dist/index.json),
+# rustup 1.29.3 2026-11-03 (Last-Modified of its archive, whose .sha256 is
+# RUSTUP_SHA256), Rust 1.100.1 2026-11-27 (channel-rust-1.100.1.toml date),
+# Claude Code 2.1.335 2026-12-02 (registry.npmjs.org time), and the latest of
+# the 52 PyPI pins in test-requirements.txt and ci/poetry-requirements.txt
+# 2026-11-23 (pypi.org/pypi/<name>/<version>/json upload_time), all on or
+# before 2026-12-03. apt packages come from the
 # base's Ubuntu archive at build time and are not pinned by version: the
 # image digest is what pins them.
 #

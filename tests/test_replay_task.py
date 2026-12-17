@@ -894,7 +894,9 @@ def test_eligibility_drops_only_when_no_run_shows_it(fx, monkeypatch):
     assert eligibility.check_candidate(fx.task, local(), fx.clone, fx.root, 3)["kept"] is True
 
 
-def test_eligibility_cli_refuses_without_a_pinned_image(tmp_path, capsys):
+def test_eligibility_cli_refuses_without_a_pinned_image(tmp_path, capsys, monkeypatch):
+    unpinned = {**score.load_image_lock(), "digest": "", "inputs_sha256": ""}
+    monkeypatch.setattr(score, "load_image_lock", lambda *a, **k: unpinned)
     assert eligibility.main(["--candidates", str(tmp_path / "c.jsonl"), "--work", str(tmp_path),
                              "--out", str(tmp_path / "o.json")]) == 2
     assert "image not pinned" in capsys.readouterr().err
@@ -904,20 +906,32 @@ def test_eligibility_cli_refuses_without_a_pinned_image(tmp_path, capsys):
 # The image lock and the executors
 
 
-def test_the_image_lock_refuses_until_a_digest_is_pinned(tmp_path):
-    lock = score.load_image_lock()
-    assert lock["image"] == "ghcr.io/qontinui/qontinui-factory-evals-replay"
-    if not lock["digest"]:
-        with pytest.raises(score.ImageNotPinned, match="image not pinned"):
-            score.pinned_image()
-        with pytest.raises(score.ImageNotPinned, match="image not pinned"):
-            score.DockerExecutor()
+def test_the_image_lock_refuses_until_a_digest_is_pinned(monkeypatch):
+    unpinned = {**score.load_image_lock(), "digest": "", "inputs_sha256": ""}
+    monkeypatch.setattr(score, "load_image_lock", lambda *a, **k: unpinned)
+    with pytest.raises(score.ImageNotPinned, match="image not pinned"):
+        score.pinned_image()
+    with pytest.raises(score.ImageNotPinned, match="image not pinned"):
+        score.DockerExecutor()
     good = {"image": "ghcr.io/x/y", "digest": "sha256:" + "a" * 64, "inputs_sha256": score.image_inputs_sha256()}
     assert score.pinned_image(good) == "ghcr.io/x/y@sha256:" + "a" * 64
     with pytest.raises(score.ImageNotPinned, match="not a sha256 digest"):
         score.pinned_image({**good, "digest": "latest"})
     with pytest.raises(score.ImageNotPinned, match="inputs"):
         score.pinned_image({**good, "inputs_sha256": "0" * 64})
+
+
+def test_the_committed_image_lock_pins_this_commits_inputs():
+    # The evaluator commit fixes the image (DEFINITIONS.md section 8, "Sample"): the committed lock names
+    # the digest image.yml built and pushed from these exact inputs (run 50005238983, tag
+    # replay-image-2026-12-17 at a5afe29), so pinned_image() resolves without a supplied lock.
+    lock = score.load_image_lock()
+    assert lock["image"] == "ghcr.io/qontinui/qontinui-factory-evals-replay"
+    assert lock["digest"] == "sha256:e584bd52c5e84d9a5ceb80e50f92f6c41db40b473e022d7c0fa93c0ffe888d65"
+    assert lock["inputs_sha256"] == score.image_inputs_sha256()
+    assert score.pinned_image() == (
+        "ghcr.io/qontinui/qontinui-factory-evals-replay"
+        "@sha256:e584bd52c5e84d9a5ceb80e50f92f6c41db40b473e022d7c0fa93c0ffe888d65")
 
 
 def test_docker_executor_container_has_no_network():

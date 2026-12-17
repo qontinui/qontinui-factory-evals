@@ -11,5 +11,5 @@
 # from; a lock whose value differs from this commit's files pins nothing this
 # commit describes, and is refused too.
 image = "ghcr.io/qontinui/qontinui-factory-evals-replay"
-digest = ""
-inputs_sha256 = ""
+digest = "sha256:e584bd52c5e84d9a5ceb80e50f92f6c41db40b473e022d7c0fa93c0ffe888d65"
+inputs_sha256 = "9f6ef451e2d9d1a1025c544dee65c07cc8c3989c70e0477121ccdff2273dac8c"

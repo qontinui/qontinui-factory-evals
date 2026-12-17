@@ -969,9 +969,12 @@ def settle_run_differences(named: Mapping[str, Any], github: Mapping[str, Any]) 
 
 
 def counting_settle_runs(github_runs: Iterable[Mapping[str, Any]], registration: str, round_number: int,
-                         evaluator: str | None, window: tuple[int, int]) -> tuple[list[dict], list[dict]]:
+                         evaluator: str | None, window: tuple[int, int],
+                         attempt_unknown: list | None = None) -> tuple[list[dict], list[dict]]:
     """SEAL.md section 4, from GitHub's record alone: `(counting runs ordered by GitHub's created_at, in-window
-    runs at the evaluator whose dispatch inputs GitHub's record does not let us read)`.
+    runs at the evaluator whose dispatch inputs GitHub's record does not let us read)`. An in-window run at
+    the evaluator whose `run_attempt` GitHub's record serves as null is neither: whether it is a first
+    attempt is UNKNOWN, so it goes to `attempt_unknown` (when given), never to the unreadable runs that void.
 
     The commit is checked FIRST: a run GitHub recorded at another commit than the evaluator cannot count,
     whatever its inputs, so it is set aside before they are read and never makes a decision UNKNOWN. A run
@@ -992,6 +995,10 @@ def counting_settle_runs(github_runs: Iterable[Mapping[str, Any]], registration:
             unreadable.append(dict(r))
             continue
         if not schedule.within(started, window):
+            continue
+        if "run_attempt" in r and r.get("run_attempt") is None:
+            if attempt_unknown is not None:
+                attempt_unknown.append(dict(r))
             continue
         if r.get("mode") is None or r.get("run_attempt", 1) != 1:
             unreadable.append(dict(r))
@@ -1068,8 +1075,15 @@ def settle_decision(registration: str, round_number: int, evaluator: str | None,
     if github_runs is None:
         return {**base, "state": "unknown", "why": "GitHub's record of the settle runs was not read"}
     runs = list(github_runs)
-    counting, unreadable = counting_settle_runs(runs, registration, round_number, evaluator, window)
+    attempt_unknown: list[dict] = []
+    counting, unreadable = counting_settle_runs(runs, registration, round_number, evaluator, window,
+                                                attempt_unknown)
     blocking = _blocking(counting, unreadable)
+    pending = _blocking(counting, attempt_unknown)
+    if pending and not blocking:
+        return {**base, "state": "unknown",
+                "why": f"GitHub's record serves no run_attempt for settle run(s) {pending} at the evaluator, created "
+                       "in the window no later than any counting run, so which run decides is UNKNOWN"}
     if blocking:
         return {**base, "state": "void",
                 "why": f"run(s) {blocking} at the evaluator, created in the window no later than any counting run, "
@@ -1201,9 +1215,16 @@ def validate_closing(reg: dict, context: Context) -> Validation:
             omitted.append(run_id)
     if omitted:
         out.append(f"closing: settle_runs omits runs GitHub started in the window: {omitted}")
+    attempt_unknown: list[dict] = []
     counting, unreadable = counting_settle_runs(context.settle_runs, reg["registration"], round_number,
-                                                evaluator, window)
+                                                evaluator, window, attempt_unknown)
     blocking = _blocking(counting, unreadable)
+    pending = _blocking(counting, attempt_unknown)
+    if pending and not blocking:
+        out.unchecked.append(f"closing: GitHub's record serves no run_attempt for settle run(s) {pending} at the "
+                             "evaluator, created in the window no later than any counting run, so which run decides "
+                             "is UNKNOWN")
+        return out
     if blocking:
         out.append(f"closing: GitHub's record does not let the dispatch inputs of settle run(s) {blocking} at the "
                    "evaluator be read, and they were created in the window no later than any counting run, so which "
@@ -1438,6 +1459,11 @@ class DevNotesMirror:
         self._history()
         return [dict(e) for e in self._executions if e["registration"] == registration]
 
+    def all_executions(self) -> list[dict]:
+        """Every execution line committed, whatever registration it names, in first-commit order."""
+        self._history()
+        return [dict(e) for e in self._executions]
+
     def body(self, finding_id: str) -> str | None:
         want = self.sha256(finding_id)
         if want is None:
@@ -1509,8 +1535,9 @@ def github_settle_run(api_run: Mapping[str, Any]) -> dict:
     """One run as GitHub's runs API serves it (`GET .../actions/workflows/settle.yml/runs`, or one attempt
     of it, `.../runs/{id}/attempts/{n}`), normalised.
 
-    `{"run_id", "head_sha", "started_at", "created_at", "run_started_at", "run_attempt", "status",
-    "conclusion", "event", "display_title", "mode", "registration", "round", "role", "week_start"}`.
+    `{"run_id", "head_sha", "started_at", "created_at", "run_started_at", "run_attempt", "head_branch",
+    "status", "conclusion", "event", "display_title", "mode", "registration", "round", "role", "week_start"}`
+    (`head_branch`: for a dispatch from a tag, the tag's name).
     `started_at` is GitHub's `created_at`, the dispatch time: a re-run moves `run_started_at` but never
     `created_at`, so the window and the order are read from it (SEAL.md section 4). The dispatch inputs are
     read from `display_title` (SETTLE_RUN_NAME); a title that does not match, or a run not dispatched by
@@ -1526,7 +1553,7 @@ def github_settle_run(api_run: Mapping[str, Any]) -> dict:
     return {"run_id": api_run.get("id"), "head_sha": api_run.get("head_sha"),
             "started_at": api_run.get("created_at"), "created_at": api_run.get("created_at"),
             "run_started_at": api_run.get("run_started_at"), "run_attempt": api_run.get("run_attempt"),
-            "status": api_run.get("status"),
+            "head_branch": api_run.get("head_branch"), "status": api_run.get("status"),
             "conclusion": api_run.get("conclusion"), "event": api_run.get("event"), "display_title": title,
             **inputs}
 

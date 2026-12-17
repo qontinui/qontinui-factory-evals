@@ -23,6 +23,7 @@ import dataclasses
 import io
 import os
 import subprocess
+import re
 import sys
 from pathlib import Path
 
@@ -505,8 +506,8 @@ def test_a_pytest_entry_point_passes_only_with_a_passed_test_in_the_scorers_juni
 
 
 def test_pytest_reads_only_the_scorers_config_file_with_the_heads_options_merged(tmp_path):
-    """A10: every pytest run gets `-c <the scorer's file>` (outside the tree), `--rootdir` the tree and
-    `--confcutdir`; the head's options (found as pytest finds them) are merged into that file, a `paths`
+    """A10: every pytest run gets `-c <the scorer's file>` (outside the tree), and `--rootdir` and
+    `--confcutdir` the directory of the head's pytest configuration (else the tree); the head's options (found as pytest finds them) are merged into that file, a `paths`
     option made absolute."""
     tree = tmp_path / "t"
     (tree / "pkg" / "src").mkdir(parents=True)
@@ -533,7 +534,8 @@ def test_pytest_reads_only_the_scorers_config_file_with_the_heads_options_merged
     assert runs[0]["exit"] == 0 and runs[0]["junit_passed"] == 1, runs
     cmd = runs[0]["command"]
     config = Path(cmd[cmd.index("-c") + 1])
-    assert tree.resolve() not in config.parents and f"--rootdir={tree.resolve()}" in cmd
+    assert tree.resolve() not in config.parents and f"--rootdir={(tree / 'pkg').resolve()}" in cmd
+    assert f"--confcutdir={(tree / 'pkg').resolve()}" in cmd
     assert not config.exists()  # the scorer's file is removed with its junit directory
     # A pytest.toml the head holds in the entry's directory decides over the pyproject above it.
     (tree / "pkg" / "tests" / "pytest.toml").write_text("[pytest]\naddopts = ['-p', 'no:randomly']\n")
@@ -834,6 +836,56 @@ def test_eligibility_keeps_a_task_failing_at_base_and_drops_one_passing_there(fx
     assert report["runs_per_candidate"] == 2 and report["executor"]["executor"] == "local"
     assert report["eligible_sha256"] == eligibility.list_sha256(["fixture/calc#1"])
     assert report["candidates_sha256"] == eligibility.list_sha256(["fixture/calc#2", "fixture/calc#1"])
+
+
+class RecordingExecutor(score.LocalExecutor):
+    """The local executor, recording each pytest command with the tree and the scorer's temporary files
+    (its config and junit report) normalised away."""
+
+    def __init__(self):
+        super().__init__(python=sys.executable)
+        self.commands: list[list[str]] = []
+
+    def run(self, tree, entries, timeout, **kw):
+        runs = super().run(tree, entries, timeout, **kw)
+        root = str(Path(tree).resolve())
+        for r in runs:
+            norm = []
+            for a in r["command"]:
+                a = a.replace(root, "<tree>")
+                a = re.sub(r"[^=]*replay-junit-[^/\\]*[/\\]", "<scorer>/", a)
+                norm.append(a)
+            self.commands.append(norm)
+        return runs
+
+
+def test_eligibility_runs_pytest_with_exactly_the_scorers_flags(tmp_path):
+    """A8: the base run, the head run and the scorer's run of the same pytest task have the same command
+    line (one function decides --noconftest for all three; --rootdir follows the head's config)."""
+    clone = tmp_path / "j"
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--template=")
+    base = commit(clone, {"calc.py": CALC_BASE}, "base")
+    head = commit(clone, {"calc.py": CALC_HEAD, "tests/pytest.ini": b"[pytest]\nmarkers =\n    slow: slow\n",
+                          "tests/test_calc.py":
+                          b"import sys, os\nsys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))\n"
+                          b"from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"}, "fix (#9)")
+    task = task_from_range(clone, "fixture/j", 9, base, head, "Fix add.", size_bucket="S")
+    assert [e["kind"] for e in task.entry_points] == ["pytest"]
+    ex = RecordingExecutor()
+    (tmp_path / "elig").mkdir()
+    got = eligibility.check_once(task, ex, clone, tmp_path / "elig", 120)
+    assert got["eligible"], got
+    base_cmd, head_cmd = ex.commands
+    scored = RecordingExecutor()
+    ref = controls.reference_patch(task, clone)
+    res = score.score_replicate(task, ref, scored, clone=clone, work=tmp_path)
+    assert res.status == "pass", res.to_dict()
+    (score_cmd,) = scored.commands
+    assert base_cmd == head_cmd == score_cmd, (base_cmd, head_cmd, score_cmd)
+    assert "--noconftest" in score_cmd and "--rootdir=<tree>/tests" in score_cmd
+    assert score.pytest_noconftest({"tests/test_x.py": b""}) is True
+    assert score.pytest_noconftest({"tests/conftest.py": b""}) is False
 
 
 def test_eligibility_drops_only_when_no_run_shows_it(fx, monkeypatch):

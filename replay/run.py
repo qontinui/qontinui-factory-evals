@@ -41,7 +41,13 @@ sets it.
 ## The run's order (SEAL.md section 7; DEFINITIONS.md section 9, condition 4)
 
 Before arming, nothing is recorded, and the run refuses when: the runs ledger
-already holds this registration (`already_executed`); coord LISTS an
+already holds this registration (`already_executed`); it is a calibration
+registered after `replay.max_calibration_runs` others of its programme, or an
+interim or verdict run registered after another of its purpose
+(`purpose_spent`, exit 3, nothing spent: `purpose_not_spent`, from the
+programme's registrations on the mirror and in coord, ordered by coord's
+`created_at`), or those registrations cannot be read
+(`purpose_order_unknown`); coord LISTS an
 "execution opened" finding for it (`already_executed`; see "Execute once"), or
 that list read cannot be answered (`execution_lookup_unknown`); coord serves a
 closing registration for it (`already_closed`, read by `CoordClosingLookup`), or
@@ -52,8 +58,10 @@ most. Once arming succeeds, the execution is opened in coord and mirrored
 ("Execute once"), and the ledger gets its entry at once, `state: open`, with an
 `execution` id and an append-only `executions` event log; every ledger update
 holds an exclusive lock file (`ledger_lock`), which records its pid, host and
-time: a lock whose pid is dead on this host, or older than an hour, is
-recovered with a note. The finally retries closing the entry; if it still
+time: a lock whose pid is dead on this host (on Windows, only when
+OpenProcess fails with ERROR_INVALID_PARAMETER), or older than an hour, is
+recovered with a note, by renaming it aside and removing it only when it still
+holds the bytes judged stale. The finally retries closing the entry; if it still
 cannot, the run's `error` says so and it exits 5. Everything after runs inside one try/finally whose
 finally completes the entry: a refusal or a crash anywhere after it (an arm
 with no materialiser at its commit, a failed agent setup, writing an output, a
@@ -82,9 +90,13 @@ commits `execution <registration> <execution id> source=<drand|nist>`
 dev-notes origin/main by plumbing, pushes it without force, and reads it back
 off a fresh `ls-remote` and fetch (`DevNotesOrigin.append_execution`). A prior
 execution line for that (registration, source) on origin refuses
-(`already_executed`, before arming when it is a drand line); a line not shown
-refuses (`execution_unmirrored`, no agent job runs). Once the line is shown the
-run counts: a refusal after it is flagged `carried_out` (exit 5). The closing
+(`already_executed`, before arming when it is a drand line), and so does one
+found on the new base inside any retry of the push, with nothing written; a
+line not pushed refuses (`execution_unmirrored`, no agent job runs). Once a
+push returned 0 the run counts: every failure after it (the line not reading
+back, the read-back failing, an earlier line, the ledger) is flagged
+`carried_out` (exit 5), and its ledger entry is opened and closed void with
+that failure. The closing
 names its execution id (`execution`), and replay/verdict.py counts the lines:
 more than one per source voids the run, and a closing that does not name the
 first line's id for its source is void. Unlike coord's list, the mirror's
@@ -117,11 +129,15 @@ read, never from the ledger flag.
 
 A settle log is read only when `gh attestation verify` (`gh_attestation_verify`:
 `--repo`, `--signer-workflow` settle.yml, `--source-digest <evaluator>`,
-`--deny-self-hosted-runners`, `--format json`) passes AND its JSON shows the
-attestation was made by attempt 1 of that very run (`runInvocationURI`), by the
-settle workflow at a tag, at the evaluator, on a GitHub-hosted runner
-(`attestation_matches`); and the log itself must say attempt 1. Otherwise it is
-not that run's log, never a read.
+`--deny-self-hosted-runners`, `--format json`; gh also offers `--source-ref` and
+`--signer-digest`, and `--source-ref refs/tags/<tag>` is passed too whenever
+GitHub names the tag the run was dispatched from, its `head_branch`) passes AND
+its JSON shows at least one verified attestation made by attempt 1 of that very
+run (`runInvocationURI`), the attempt the log itself records, by the settle
+workflow at a tag (that tag, when known), at the evaluator, on a GitHub-hosted
+runner (`attestation_matches`; other attestations of the same digest are
+recorded as anomalies, not rejections); and the log itself must say attempt 1.
+Otherwise it is not that run's log, never a read.
 
 ## Arming (the phase's arming line; SEAL.md section 2 step 3a, DEFINITIONS.md section 9 condition 4)
 
@@ -1504,10 +1520,12 @@ def _pid_alive(pid: int) -> bool | None:
         return False
     if os.name == "nt":
         import ctypes
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            return False
+            # ERROR_INVALID_PARAMETER (87): no process has that id. Any other failure (access denied, ...)
+            # says nothing about whether it lives.
+            return _windows_open_failure(ctypes.get_last_error())
         try:
             code = ctypes.c_ulong()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -1526,17 +1544,33 @@ def _pid_alive(pid: int) -> bool | None:
     return True
 
 
-def _stale_lock(lock: Path, now: float, alive: Callable[[int], bool | None]) -> str | None:
-    """Why the lock at `lock` is stale (its holder is dead on this host, or it is older than an hour), or
-    None while it may be held. A lock that cannot be read is judged by its file's age alone."""
+def _windows_open_failure(error: int) -> bool | None:
+    """What an OpenProcess failure says about the pid: dead only for ERROR_INVALID_PARAMETER (87)."""
+    return False if error == 87 else None
+
+
+def _read_lock(lock: Path) -> tuple[bytes, float] | None:
+    """The lock file's bytes and mtime, or None when it is gone."""
     try:
-        doc = json.loads(lock.read_text(encoding="utf-8"))
+        return lock.read_bytes(), lock.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _stale_lock(lock: Path, now: float, alive: Callable[[int], bool | None],
+                seen: tuple[bytes, float] | None = None) -> str | None:
+    """Why the lock at `lock` (read as `seen`, else now) is stale (its holder is dead on this host, or it is
+    older than an hour), or None while it may be held. A lock that cannot be read is judged by its file's age
+    alone."""
+    seen = seen if seen is not None else _read_lock(lock)
+    if seen is None:
+        return None
+    data, mtime = seen
+    try:
+        doc = json.loads(data.decode("utf-8"))
         pid, host, made = int(doc["pid"]), str(doc["host"]), float(doc["time"])
-    except (OSError, ValueError, KeyError, TypeError):
-        try:
-            made = lock.stat().st_mtime
-        except OSError:
-            return None
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError):
+        made = mtime
         pid, host = None, None
     if now - made > LEDGER_LOCK_STALE:
         return f"it is {int(now - made)} s old (over {int(LEDGER_LOCK_STALE)} s)"
@@ -1551,7 +1585,9 @@ def ledger_lock(path: Path, timeout: float = LEDGER_LOCK_TIMEOUT,
     """An exclusive lock on the runs ledger for one read-modify-write: `<ledger>.lock`, created with
     O_CREAT | O_EXCL (atomic on every platform the run executes on) and removed after. It records
     `{"pid", "host", "time"}`. A lock whose pid is dead on this host, or older than an hour, is stale: it is
-    recovered (removed and taken), with a note in `LOCK_NOTES`. A live lock not released within `timeout`
+    recovered (`_take_stale`: renamed aside atomically and removed only when the renamed file holds
+    the bytes judged stale, so two writers recovering at once never remove a lock a third took), with a
+    note in `LOCK_NOTES`. A live lock not released within `timeout`
     seconds refuses (`ledger_locked`) rather than writing unlocked."""
     lock = Path(path).with_name(Path(path).name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -1560,13 +1596,13 @@ def ledger_lock(path: Path, timeout: float = LEDGER_LOCK_TIMEOUT,
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            stale = _stale_lock(lock, clock(), alive)
+            seen = _read_lock(lock)
+            stale = _stale_lock(lock, clock(), alive, seen) if seen is not None else None
             if stale is not None:
-                try:
-                    os.unlink(lock)
-                except FileNotFoundError:
-                    pass
-                LOCK_NOTES.append(f"recovered the stale ledger lock {lock}: {stale}")
+                if _take_stale(lock, seen[0]):
+                    LOCK_NOTES.append(f"recovered the stale ledger lock {lock}: {stale}")
+                continue
+            if seen is None:  # released between the create and the read: try again at once
                 continue
             if time.monotonic() >= deadline:
                 raise Refused("ledger_locked", f"{lock} is held; remove it only once no run is writing the ledger")
@@ -1583,6 +1619,37 @@ def ledger_lock(path: Path, timeout: float = LEDGER_LOCK_TIMEOUT,
             os.unlink(lock)
         except FileNotFoundError:
             pass
+
+
+def _take_stale(lock: Path, judged: bytes) -> bool:
+    """Remove the lock judged stale, by an atomic rename-and-compare: rename `lock` to a name of this
+    process's own, then delete it only when it holds the bytes that were judged (`judged`). When it holds
+    others, another writer took the lock between the judgement and the rename: it is put back (never over a
+    lock created since) and nothing is removed. True when the judged lock was removed."""
+    aside = lock.with_name(f"{lock.name}.stale-{os.getpid()}-{uuid.uuid4().hex}")
+    try:
+        os.rename(lock, aside)
+    except OSError:  # gone already, or renamed by another writer: judge again
+        return False
+    try:
+        data = aside.read_bytes()
+    except OSError:
+        data = None
+    if data == judged:
+        try:
+            os.unlink(aside)
+        except OSError:
+            pass
+        return True
+    try:  # someone else's live lock: restore it unless a newer one exists
+        os.link(aside, lock)
+    except OSError:
+        pass
+    try:
+        os.unlink(aside)
+    except OSError:
+        pass
+    return False
 
 
 def _beacon_of(entry: dict) -> str | None:
@@ -1820,9 +1887,12 @@ class DevNotesOrigin:
         sha = R.resolve_remote_main(self.repo, self.remote)
         return sha, R.DevNotesMirror(self.repo, ref=sha)
 
-    def _contains(self, ancestor: str, descendant: str) -> bool | None:
+    def contains(self, ancestor: str, descendant: str) -> bool | None:
+        """Whether `ancestor` is an ancestor of (or is) `descendant` in this clone; None when git cannot say."""
         proc = self._git("merge-base", "--is-ancestor", ancestor, descendant, check=False)
         return {0: True, 1: False}.get(proc.returncode)
+
+    _contains = contains
 
     def activity(self) -> list[dict]:
         if self._activity is not None:
@@ -1831,40 +1901,33 @@ class DevNotesOrigin:
         return st.dev_notes_activity(self.token or os.environ.get("GITHUB_TOKEN") or None)
 
     def mirrored(self, registration: str) -> dict:
-        from seal import settle as st
         try:
             sha, mirror = self.head()
         except R.MirrorError as e:
             return {"state": "unknown", "why": str(e)}
-        line = mirror.first(registration)
-        if line is None:
-            return {"state": "not_mirrored", "why": f"no STATUS.md mirror line for {registration} on origin/main {sha}"}
-        body = mirror.body(registration)
-        if body is None:
-            return {"state": "not_mirrored", "why": f"no body verifying against {registration}'s mirror line on "
-                                                    f"origin/main {sha}: {mirror.notes}"}
-        body_commit = mirror.body_commit(registration)
-        line_commit = line["commit"]
-        later = body_commit if self._contains(line_commit, body_commit) else line_commit
-        if self._contains(body_commit, later) is not True or self._contains(line_commit, later) is not True:
-            return {"state": "unknown", "why": "the mirror line's and the body's commits are not ordered on main"}
-        try:
-            pushed = st.first_push_time(self.activity(), later, self._contains)
-        except Exception as e:  # an unread activity record is UNKNOWN, never "not pushed"
-            return {"state": "unknown", "why": f"GitHub's activity record of qontinui-dev-notes main: {e}"}
-        if pushed is None:
-            return {"state": "not_mirrored", "why": f"GitHub's activity record shows no push of {later} to main"}
-        return {"state": "mirrored", "why": f"{later} reached main at {utc(pushed)}", "commit": later,
-                "pushed_at": pushed, "body": body}
+        return mirror_state(mirror, sha, registration, self.activity, self.contains)
 
     def executions(self, registration: str) -> list[dict]:
         _, mirror = self.head()
         return mirror.executions(registration)
 
     def append_execution(self, line: str, attempts: int = 4) -> str:
+        """Commit `line` on origin/main (class doc). Inside every attempt the new base's STATUS.md history is
+        read again, and a line already there for the same (registration, source) aborts with nothing written
+        (`ExecutionAlreadyMirrored`). Once a push returned 0 the line may be on main, so any later failure
+        raises `ExecutionPushed` (the run counts as carried out)."""
+        parsed = R.parse_execution_line(line)
+        if parsed is None:
+            raise R.MirrorError(f"{line!r} is not an execution line")
         last = ""
         for _ in range(attempts):
             base = R.resolve_remote_main(self.repo, self.remote)
+            prior = [x for x in R.DevNotesMirror(self.repo, ref=base).executions(parsed["registration"])
+                     if x["source"] == parsed["source"]]
+            if prior:
+                raise ExecutionAlreadyMirrored(
+                    f"origin/main {base} already holds execution line(s) {[x['execution'] for x in prior]} of "
+                    f"{parsed['registration']} on the {parsed['source']} beacon; nothing was written")
             shown = self._git("show", f"{base}:{R.STATUS_PATH}", check=False)
             text = shown.stdout.decode("utf-8") if shown.returncode == 0 else ""
             if text and not text.endswith("\n"):
@@ -1885,13 +1948,63 @@ class DevNotesOrigin:
             if pushed.returncode != 0:
                 last = (pushed.stderr or b"").decode("utf-8", "replace").strip()[:300]
                 continue
-            now_sha = R.resolve_remote_main(self.repo, self.remote)
-            back = self._git("show", f"{now_sha}:{R.STATUS_PATH}", check=False)
-            if (self._contains(commit, now_sha) is True and back.returncode == 0
-                    and line in back.stdout.decode("utf-8", "replace").splitlines()):
+            try:  # the push returned 0: from here on every failure leaves a line that may be on main
+                now_sha = R.resolve_remote_main(self.repo, self.remote)
+                back = self._git("show", f"{now_sha}:{R.STATUS_PATH}", check=False)
+                shown_back = (self.contains(commit, now_sha) is True and back.returncode == 0
+                              and line in back.stdout.decode("utf-8", "replace").splitlines())
+            except Exception as exc:
+                raise ExecutionPushed(commit, f"the push returned 0 and the line could not be read back: "
+                                              f"{type(exc).__name__}: {exc}") from exc
+            if shown_back:
                 return commit
-            raise R.MirrorError(f"the execution line did not read back off origin/main {now_sha}")
+            raise ExecutionPushed(commit, f"the push returned 0 and the execution line did not read back off "
+                                          f"origin/main {now_sha}")
         raise R.MirrorError(f"the execution line was not pushed to main: {last}")
+
+
+class ExecutionAlreadyMirrored(R.MirrorError):
+    """origin/main already holds an execution line for this (registration, source): nothing was written."""
+
+
+class ExecutionPushed(R.MirrorError):
+    """The execution line's push returned 0, and what followed failed: the line may be on main, so the run
+    counts as carried out (`commit`: the commit pushed)."""
+
+    def __init__(self, commit: str, detail: str):
+        super().__init__(detail)
+        self.commit = commit
+
+
+def mirror_state(mirror, sha: str | None, registration: str, activity: Callable[[], list[dict]],
+                 contains: Callable[[str, str], bool | None]) -> dict:
+    """Whether the run registration's STATUS.md mirror line AND a body verifying against it are in `mirror`
+    (a `R.DevNotesMirror` at `sha`, the commit the real remote's main named), and WHEN GitHub's activity record
+    (`activity()`, read through `seal.settle.dev_notes_activity`) first shows the later of the two commits
+    reached main (`seal.settle.first_push_time`). `{"state": "mirrored" | "not_mirrored" | "unknown", "why",
+    "commit", "pushed_at", "body"}`. A commit time is never used: a session sets it."""
+    from seal import settle as st
+
+    line = mirror.first(registration)
+    if line is None:
+        return {"state": "not_mirrored", "why": f"no STATUS.md mirror line for {registration} on origin/main {sha}"}
+    body = mirror.body(registration)
+    if body is None:
+        return {"state": "not_mirrored", "why": f"no body verifying against {registration}'s mirror line on "
+                                                f"origin/main {sha}: {getattr(mirror, 'notes', [])}"}
+    body_commit = mirror.body_commit(registration)
+    line_commit = line["commit"]
+    later = body_commit if contains(line_commit, body_commit) else line_commit
+    if contains(body_commit, later) is not True or contains(line_commit, later) is not True:
+        return {"state": "unknown", "why": "the mirror line's and the body's commits are not ordered on main"}
+    try:
+        pushed = st.first_push_time(activity(), later, contains)
+    except Exception as e:  # an unread activity record is UNKNOWN, never "not pushed"
+        return {"state": "unknown", "why": f"GitHub's activity record of qontinui-dev-notes main: {e}"}
+    if pushed is None:
+        return {"state": "not_mirrored", "why": f"GitHub's activity record shows no push of {later} to main"}
+    return {"state": "mirrored", "why": f"{later} reached main at {utc(pushed)}", "commit": later,
+            "pushed_at": pushed, "body": body}
 
 
 def mirrored_before_round(registration: str, origin, p: dict) -> dict:
@@ -1925,6 +2038,74 @@ def mirrored_before_round(registration: str, origin, p: dict) -> dict:
     return reg
 
 
+SINGLE_SHOT_PURPOSES = ("interim", "verdict")
+
+
+def purpose_not_spent(registration: str, reg: dict, *, reader, store: BodyStore | None, origin, thresholds: dict,
+                      now: float, p: dict) -> dict | None:
+    """SEAL.md section 2 step 3a, before arming (nothing is spent): among the run registrations of its
+    programme (the definitions registration its freezes name), read from the mirror on dev-notes origin/main
+    and coord (replay/verdict.py `programme_ranks`: ordered by coord's `created_at`, those superseded before
+    their round, or whose mirror had not reached main before it, set aside), a calibration must be among the
+    first `replay.max_calibration_runs` and an interim or verdict run the first of its purpose. Refuses
+    `purpose_spent` (exit 3, not carried out) otherwise, and `purpose_order_unknown` (exit 2) when the
+    programme's registrations cannot be read. Returns this registration's rank (None when its freezes do not
+    read: arming refuses that itself)."""
+    from replay import verdict as V
+
+    try:
+        closure = R.names_closure(reg, FallbackReader(reader, store or BodyStore(None)))
+    except Exception as exc:
+        raise Refused("purpose_order_unknown", f"the registrations {registration} names could not be read: "
+                                               f"{type(exc).__name__}: {exc}") from exc
+    roots = sorted({e["reg"]["definitions_registration"] for e in closure.values()
+                    if e["kind"] == "freeze" and e.get("reg") and e["reg"].get("kind") == "freeze"})
+    if not roots:
+        return None
+    try:
+        sha, mirror = origin.head()
+    except Exception as exc:
+        raise Refused("purpose_order_unknown", f"dev-notes origin/main could not be read for the programme's "
+                                               f"registrations: {exc}") from exc
+    activity, contains = getattr(origin, "activity", None), getattr(origin, "contains", None)
+    if callable(activity) and callable(contains):
+        try:
+            entries = activity()
+        except Exception as exc:
+            raise Refused("purpose_order_unknown", f"GitHub's activity record of qontinui-dev-notes main could not "
+                                                   f"be read: {exc}") from exc
+
+        def state(rid: str) -> dict:
+            return mirror_state(mirror, sha, rid, lambda: entries, contains)
+    else:
+        state = origin.mirrored
+
+    def mirrored_at(rid: str) -> float | None:
+        try:
+            m = state(rid)
+        except Exception:
+            return None
+        return m.get("pushed_at") if m.get("state") == "mirrored" else None
+
+    mine = None
+    for root in roots:
+        try:
+            ranks = V.programme_ranks(mirror=mirror, reader=reader, thresholds=thresholds, definitions=root,
+                                      now=now, p=p, mirrored_at=mirrored_at)
+        except Exception as exc:
+            raise Refused("purpose_order_unknown", f"the run registrations of programme {root} could not be read: "
+                                                   f"{type(exc).__name__}: {exc}") from exc
+        got = ranks.get(registration)
+        if got is not None and got["excess"]:
+            what = (f"replay.max_calibration_runs ({got['limit']}) calibrations"
+                    if reg["purpose"] == "calibration" else f"a {reg['purpose']} run")
+            raise Refused("purpose_spent", f"{registration} was registered after {what} of programme {root} "
+                                           f"({', '.join(got['earlier'])}): it is not run, and nothing is spent "
+                                           "(SEAL.md section 2, step 3a)")
+        mine = mine or got
+    return mine
+
+
 def _open_entry(ledger: Path, programme: int, entry: dict) -> None:
     open_ledger_entry(ledger, entry, programme)
 
@@ -1953,7 +2134,9 @@ def attested_log_reader(artifacts: Path | None, verify: Callable[..., bool] | No
         if artifacts is None or evaluator is None:
             return None
         path = Path(artifacts) / str(run["run_id"]) / "settle-log.json"
-        if not path.is_file() or not verify(path, run_id=run["run_id"], evaluator=evaluator):
+        tag = run.get("head_branch")  # GitHub's name of the tag the run was dispatched from, when it serves one
+        extra = {"tag": str(tag)} if tag else {}
+        if not path.is_file() or not verify(path, run_id=run["run_id"], evaluator=evaluator, **extra):
             return None
         return path.read_bytes()
     return read
@@ -1965,51 +2148,90 @@ RUN_INVOCATION = re.compile(r"^https://github\.com/(?P<repo>[^/]+/[^/]+)/actions
                             r"/attempts/(?P<attempt>[0-9]+)$")
 
 
-def attestation_matches(results: Any, *, run_id: Any, evaluator: str) -> str | None:
-    """Why `gh attestation verify --format json` output is not an attestation of attempt 1 of settle run
-    `run_id`, made by the settle workflow from a tag at `evaluator` on a GitHub-hosted runner; None when every
-    verified attestation it lists is (and it lists at least one)."""
-    if not isinstance(results, list) or not results:
-        return "the verify output lists no verified attestation"
-    for item in results:
-        cert = (((item or {}).get("verificationResult") or {}).get("signature") or {}).get("certificate") \
-            if isinstance(item, dict) else None
-        if not isinstance(cert, dict):
-            return "a verified attestation carries no certificate summary"
-        m = RUN_INVOCATION.match(str(cert.get("runInvocationURI") or ""))
-        if m is None or m["repo"] != EVALS_REPO:
-            return f"its run invocation {cert.get('runInvocationURI')!r} is not a run of {EVALS_REPO}"
-        if m["run"] != str(run_id):
-            return f"it was made by run {m['run']}, not settle run {run_id}"
-        if m["attempt"] != "1":
-            return f"it was made by attempt {m['attempt']} of run {run_id}, not attempt 1"
-        signer = str(cert.get("buildSignerURI") or "")
-        if not signer.startswith(f"https://github.com/{SETTLE_WORKFLOW}@refs/tags/"):
-            return f"its signer {signer!r} is not the settle workflow at a tag"
-        if not str(cert.get("sourceRepositoryRef") or "").startswith("refs/tags/"):
-            return f"its source ref {cert.get('sourceRepositoryRef')!r} is not a tag"
-        if cert.get("sourceRepositoryDigest") != evaluator:
-            return f"its source digest {cert.get('sourceRepositoryDigest')!r} is not the evaluator {evaluator}"
-        if cert.get("runnerEnvironment") != "github-hosted":
-            return f"it ran on a {cert.get('runnerEnvironment')!r} runner"
+_UNSET = object()
+
+
+def _attestation_problem(item: Any, *, run_id: Any, evaluator: str, log_attempt: Any, tag: str | None) -> str | None:
+    """Why one verified attestation is not of attempt 1 of settle run `run_id` (and of the log's own attempt),
+    by the settle workflow from a tag (`tag`, when known) at `evaluator` on a GitHub-hosted runner."""
+    cert = (((item or {}).get("verificationResult") or {}).get("signature") or {}).get("certificate") \
+        if isinstance(item, dict) else None
+    if not isinstance(cert, dict):
+        return "a verified attestation carries no certificate summary"
+    m = RUN_INVOCATION.match(str(cert.get("runInvocationURI") or ""))
+    if m is None or m["repo"] != EVALS_REPO:
+        return f"its run invocation {cert.get('runInvocationURI')!r} is not a run of {EVALS_REPO}"
+    if m["run"] != str(run_id):
+        return f"it was made by run {m['run']}, not settle run {run_id}"
+    if m["attempt"] != "1":
+        return f"it was made by attempt {m['attempt']} of run {run_id}, not attempt 1"
+    if log_attempt is not _UNSET and str(log_attempt) != m["attempt"]:
+        return f"it was made by attempt {m['attempt']}, and the log says attempt {log_attempt!r}"
+    signer = str(cert.get("buildSignerURI") or "")
+    if not signer.startswith(f"https://github.com/{SETTLE_WORKFLOW}@refs/tags/"):
+        return f"its signer {signer!r} is not the settle workflow at a tag"
+    ref = str(cert.get("sourceRepositoryRef") or "")
+    if not ref.startswith("refs/tags/"):
+        return f"its source ref {cert.get('sourceRepositoryRef')!r} is not a tag"
+    if tag is not None and (ref != f"refs/tags/{tag}" or signer != f"https://github.com/{SETTLE_WORKFLOW}@{ref}"):
+        return f"its source ref {ref!r} is not the tag GitHub dispatched the run from (refs/tags/{tag})"
+    if cert.get("sourceRepositoryDigest") != evaluator:
+        return f"its source digest {cert.get('sourceRepositoryDigest')!r} is not the evaluator {evaluator}"
+    if cert.get("runnerEnvironment") != "github-hosted":
+        return f"it ran on a {cert.get('runnerEnvironment')!r} runner"
     return None
 
 
-def gh_attestation_verify(path: Path, *, run_id: Any, evaluator: str,
+def attestation_matches(results: Any, *, run_id: Any, evaluator: str, log_attempt: Any = _UNSET,
+                        tag: str | None = None, anomalies: list | None = None) -> str | None:
+    """Why `gh attestation verify --format json` output shows no attestation of attempt 1 of settle run
+    `run_id` (and, when `log_attempt` is given, of the attempt the log itself names), made by the settle
+    workflow from a tag (`tag`, GitHub's name of it, when known) at `evaluator` on a GitHub-hosted runner;
+    None when at least one verified attestation it lists matches every pin. The other attestations of the
+    same digest it lists are not rejections: each is appended to `anomalies` (when given) with why."""
+    if not isinstance(results, list) or not results:
+        return "the verify output lists no verified attestation"
+    problems = [_attestation_problem(item, run_id=run_id, evaluator=evaluator, log_attempt=log_attempt, tag=tag)
+                for item in results]
+    if all(pr is not None for pr in problems):
+        return problems[0]
+    if anomalies is not None:
+        anomalies.extend(f"another attestation of the same digest: {pr}" for pr in problems if pr is not None)
+    return None
+
+
+ATTESTATION_ANOMALIES: list[str] = []  # other attestations of a verified log's digest, published, not rejections
+
+
+def _log_attempt(path: Path) -> str:
+    """The attempt the settle log itself records (`github.github_run_attempt`), or "unreadable"."""
+    try:
+        doc = json.loads(Path(path).read_bytes())
+        return str(((doc.get("github") or {}) if isinstance(doc, dict) else {}).get("github_run_attempt"))
+    except (OSError, ValueError, AttributeError):
+        return "unreadable"
+
+
+def gh_attestation_verify(path: Path, *, run_id: Any, evaluator: str, tag: str | None = None,
                           runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> bool:
     """`gh attestation verify <path> --repo qontinui/qontinui-factory-evals --signer-workflow
     qontinui/qontinui-factory-evals/.github/workflows/settle.yml --source-digest <evaluator>
     --deny-self-hosted-runners --format json`, exit 0, AND its JSON shows every verified attestation was
     made by attempt 1 of settle run `run_id` (its run invocation URI), by the settle workflow at a tag
     (signer and source ref under refs/tags/), at the evaluator, on a GitHub-hosted runner
-    (`attestation_matches`). gh's --signer-workflow cannot carry the ref constraint (it is exclusive with
-    --cert-identity-regex), so the ref is checked on the certificate summary gh prints. Anything else: the
-    log is not that run's log, never a read."""
+    (`attestation_matches`), and of the attempt the log itself records. gh's --signer-workflow cannot carry
+    the ref constraint (it is exclusive with --cert-identity-regex), but gh also offers --source-ref and
+    --signer-digest: when GitHub names the tag the run was dispatched from (`tag`, its `head_branch`),
+    `--source-ref refs/tags/<tag>` is passed as well, and the ref is checked on the certificate summary gh
+    prints in every case. One matching attestation suffices; the others of the same digest are recorded in
+    `ATTESTATION_ANOMALIES`. Anything else: the log is not that run's log, never a read."""
+    argv = ["gh", "attestation", "verify", str(path), "--repo", EVALS_REPO,
+            "--signer-workflow", SETTLE_WORKFLOW, "--source-digest", evaluator,
+            "--deny-self-hosted-runners", "--format", "json"]
+    if tag:
+        argv[-2:-2] = ["--source-ref", f"refs/tags/{tag}"]
     try:
-        proc = runner(["gh", "attestation", "verify", str(path), "--repo", EVALS_REPO,
-                       "--signer-workflow", SETTLE_WORKFLOW, "--source-digest", evaluator,
-                       "--deny-self-hosted-runners", "--format", "json"],
-                      capture_output=True, timeout=300)
+        proc = runner(argv, capture_output=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired):
         return False
     if proc.returncode != 0:
@@ -2018,7 +2240,12 @@ def gh_attestation_verify(path: Path, *, run_id: Any, evaluator: str,
         results = json.loads(proc.stdout)
     except (ValueError, TypeError):
         return False
-    return attestation_matches(results, run_id=run_id, evaluator=evaluator) is None
+    anomalies: list[str] = []
+    ok = attestation_matches(results, run_id=run_id, evaluator=evaluator, log_attempt=_log_attempt(path), tag=tag,
+                             anomalies=anomalies) is None
+    if ok:
+        ATTESTATION_ANOMALIES.extend(f"settle run {run_id}: {a}" for a in anomalies)
+    return ok
 
 
 def default_settle_check(artifacts: Path | None = None, p: dict | None = None, github_runs=None):
@@ -2243,6 +2470,7 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
     if any(x["source"] != "nist" for x in prior_lines):
         raise Refused("already_executed", f"dev-notes origin/main holds an execution line of {registration} on the "
                                           "drand beacon")
+    purpose_not_spent(registration, mreg, reader=reader, store=store, origin=origin, thresholds=th, now=now, p=p)
 
     # --- arming: a refusal here means the run was not carried out, or that is UNKNOWN ---------------
     armed = arm_run(registration, reader, now=now, p=p, http_get=http_get or drand.default_http_get,
@@ -2298,32 +2526,57 @@ def run(*, registration: str, reader, tasks_rows: list[dict], clones: dict[str, 
         raise Refused("execution_lookup_unknown", f"the execution lines of {registration} could not be read: "
                                                   f"{exc}") from exc
     exec_line = R.execution_mirror_line(registration, execution, beacon_source)
+
+    def entry_of(line_commit: str | None) -> dict:
+        return {"registration": registration, "purpose": armed.reg["purpose"], "carried_out": True, "counted": True,
+                "state": "open", "void_reasons": [], "outputs_trusted": False, "scores": None, "calibration": None,
+                "closing_registration": None, "provisional": armed.provisional, "beacon": beacon_source,
+                "round": armed.round, "execution": execution, "execution_finding": opened["finding_id"],
+                "out": _relative(out, Path(ledger).parent), "started": utc(time.time()), "finished": None,
+                "error": None, "validity": None, "execution_line_commit": line_commit}
+
+    def pushed_failure(reason: str, detail: str, line_commit: str | None) -> Refused:
+        """The execution line's push returned 0, then something failed: the run was carried out. Its ledger
+        entry is opened and closed void with the failure (DEFINITIONS.md section 9, condition 4; exit 5)."""
+        failed = Refused(reason, detail, carried_out=True)
+        why = (f"the run stopped after its execution line was pushed ({reason}: {detail[:300]}); a run carried out "
+               "is closed, void (DEFINITIONS.md section 9, condition 4)")
+        try:
+            open_ledger_entry(ledger, entry_of(line_commit), programme)
+            close_ledger_entry(ledger, registration, execution, {
+                "state": "void", "void_reasons": [why], "validity": validity_of([why], []), "outputs_trusted": False,
+                "error": {"reason": reason, "detail": detail[:2000]}, "finished": utc(time.time()),
+                "lock_notes": list(LOCK_NOTES)}, programme, utc(time.time()))
+        except Exception as exc:
+            failed.detail += f"; its ledger entry could not be recorded void: {type(exc).__name__}: {exc}"
+        return failed
+
     try:
         exec_commit = origin.append_execution(exec_line)
-    except Exception as exc:  # not shown on origin/main: no agent job runs
+    except ExecutionAlreadyMirrored as exc:  # nothing was written
+        raise Refused("already_executed", f"dev-notes origin/main holds an execution line of {registration} on the "
+                                          f"{beacon_source} beacon: {exc}") from exc
+    except ExecutionPushed as exc:  # the push returned 0: the line may be on main, so the run counts
+        raise pushed_failure("execution_unshown", f"the execution line {exec_line!r}: {exc}", exc.commit) from exc
+    except Exception as exc:  # not pushed: no agent job runs
         raise Refused("execution_unmirrored", f"the execution line {exec_line!r} was not shown on dev-notes "
                                               f"origin/main: {exc}") from exc
     try:
         mine = [x for x in origin.executions(registration) if x["source"] == beacon_source]
     except Exception as exc:
-        raise Refused("execution_lookup_unknown", f"the execution lines of {registration} could not be read back: "
-                                                  f"{exc}", carried_out=True) from exc
+        raise pushed_failure("execution_lookup_unknown", f"the execution lines of {registration} could not be "
+                                                         f"read back: {exc}", exec_commit) from exc
     if not mine or mine[0]["execution"] != execution:
-        raise Refused("already_executed", f"dev-notes origin/main holds an earlier execution line of {registration} "
-                                          f"on the {beacon_source} beacon than {execution}", carried_out=True)
+        raise pushed_failure("already_executed", f"dev-notes origin/main holds an earlier execution line of "
+                                                 f"{registration} on the {beacon_source} beacon than {execution}",
+                             exec_commit)
     late_cost = cost is None  # the body was not readable before arming: checked below, as the run's error
     if late_cost:
         cost = Cost(model_id=model_id, effort=effort, account_weekly_hours=float(account_weekly_hours),
                     share=rp["max_account_weekly_share"], estimate_hours=estimate, estimate_source=source,
                     planned=planned_agent_jobs(armed.reg, ids, rp))
     try:
-        _open_entry(ledger, programme, {
-        "registration": registration, "purpose": armed.reg["purpose"], "carried_out": True, "counted": True,
-        "state": "open", "void_reasons": [], "outputs_trusted": False, "scores": None, "calibration": None,
-        "closing_registration": None, "provisional": armed.provisional, "beacon": beacon_source,
-        "round": armed.round, "execution": execution, "execution_finding": opened["finding_id"],
-        "out": _relative(out, Path(ledger).parent), "started": utc(time.time()), "finished": None,
-        "error": None, "validity": None, "execution_line_commit": exec_commit})
+        _open_entry(ledger, programme, entry_of(exec_commit))
     except Refused as exc:  # the execution line is mirrored: this run counts even though it never ran
         exc.carried_out = True
         raise
@@ -2543,7 +2796,7 @@ def _exit_for(exc: Refused) -> int:
     if getattr(exc, "carried_out", False):
         return EXIT_RUN_FAILED  # the execution line is mirrored: the run was carried out
     if exc.reason in ("round_not_published", "beacon_unverified", "registration_did_not_stand",
-                      "not_mirrored_before_round"):
+                      "not_mirrored_before_round", "purpose_spent"):
         return EXIT_NOT_CARRIED_OUT
     return EXIT_COST if exc.reason == "cost_cap" else EXIT_USAGE
 

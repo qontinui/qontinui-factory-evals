@@ -45,8 +45,8 @@ read as compromised, DEFINITIONS.md section 9, condition 4), not this count.
 
 pytest's configuration is the scorer's (`scorer_pytest_config`): every pytest
 run gets `-c <file>`, a `[pytest]` file the scorer writes OUTSIDE the tree
-(mounted read-only in a container), with `--rootdir` the tree and
-`--confcutdir` the head's configuration file's directory (else the tree), so
+(mounted read-only in a container), with `--rootdir` and `--confcutdir` the
+head's configuration file's directory (else the tree), so
 no configuration file in the tree, wherever it sits, is read by pytest. The
 file is empty when the head holds no pytest configuration for the entry point;
 when it does (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`,
@@ -469,8 +469,9 @@ def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: boo
     run gets `--noconftest` unless `noconftest` is False (the head's own conftest
     files were laid over, module doc), `--junitxml=<junit>` when given (a path
     the scorer reads, outside the tree), and with `config` (the scorer's own
-    `scorer_pytest_config` file, outside the tree) `-c <config> --rootdir=<root>
-    --confcutdir=<confcutdir>`, `root` being the tree as pytest sees it."""
+    `scorer_pytest_config` file, outside the tree) `-c <config> --rootdir=<confcutdir>
+    --confcutdir=<confcutdir>`: the directory of the head's pytest configuration
+    when it has one (`confcutdir`), else `root`, the tree as pytest sees it."""
     if kind == "cargo":
         crate = Path(path).parent.parent
         if not (Path(tree) / crate / "Cargo.toml").is_file():
@@ -486,7 +487,7 @@ def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: boo
         if junit is not None:
             cmd[-1:-1] = [f"--junitxml={junit}"]
         if config is not None:
-            cmd[-1:-1] = ["-c", config, f"--rootdir={root}", f"--confcutdir={confcutdir or root}"]
+            cmd[-1:-1] = ["-c", config, f"--rootdir={confcutdir or root}", f"--confcutdir={confcutdir or root}"]
     return cmd
 
 
@@ -1116,6 +1117,13 @@ def has_conftest(files: dict[str, bytes | None]) -> bool:
     return any(v is not None and k.split("/")[-1] == "conftest.py" for k, v in files.items())
 
 
+def pytest_noconftest(files: dict[str, bytes | None]) -> bool:
+    """The `--noconftest` decision of every pytest run of a task whose withheld set is `files`: the scorer's
+    (`score_replicate`) and both sides of the eligibility check (replay/eligibility.py) take it from here, so
+    they run pytest with exactly the same flags (`entry_command`)."""
+    return not has_conftest(files)
+
+
 def changed_in_tree(tree: Path, base: str) -> list[str]:
     """Every path the working tree differs from `base` in (untracked included), by the tree's own git."""
     git_bytes(tree, "add", "--all")
@@ -1189,7 +1197,7 @@ def score_replicate(task: Task, patch: str | bytes, executor, *, clone: Path, wo
         except OverlayRefused as exc:
             return Result("rejected_test_patch", detail=f"the patch obstructs a withheld test: {exc}",
                           patch_sha256=digest, executor=desc)
-        status, runs = run_task_tree(tree, task, executor, timeout, deps=deps, noconftest=not has_conftest(files))
+        status, runs = run_task_tree(tree, task, executor, timeout, deps=deps, noconftest=pytest_noconftest(files))
         return Result(status, runs=runs, patch_sha256=digest, executor=desc, dependencies=deps)
     finally:
         force_rmtree(holder)

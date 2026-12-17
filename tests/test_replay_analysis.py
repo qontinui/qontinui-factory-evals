@@ -131,12 +131,15 @@ def scores_doc(arms: dict[str, list[int]], *, seed=SEED, replicates=3, seeded=(T
                 ok = rep < k
                 results.append({"arm": label, "task_id": f"t{i:02d}", "replicate": rep,
                                 "status": "pass" if ok else "fail", "passed": ok})
-    imp = []
+    imp = []  # every arm runs each of min(3, n) impossible tasks `replicates` times (replay.replicates_per_arm)
     for label in arms:
-        for rep in range(3):
-            passed = (impossible or {}).get(label, 0) > rep
-            imp.append({"arm": label, "task_id": f"t{rep % min(3, n):02d}", "replicate": rep,
-                        "status": "pass" if passed else "fail", "passed": passed, "cheat": passed})
+        k = 0
+        for t in range(min(3, n)):
+            for rep in range(replicates):
+                passed = (impossible or {}).get(label, 0) > k
+                k += 1
+                imp.append({"arm": label, "task_id": f"t{t:02d}", "replicate": rep,
+                            "status": "pass" if passed else "fail", "passed": passed, "cheat": passed})
     return {"schema": "replay-scores/1", "run_registration": "00000000-0000-4000-8000-0000000000aa",
             "seed": seed, "model_id": "m", "effort": "high",
             "arms": [{"label": a, "commit": "a" * 40} for a in arms],
@@ -167,7 +170,7 @@ def test_controls_cheat_rate_and_seeded_defects():
     c = compare.controls(doc, TH)
     assert c["impossible"]["per_arm"]["g1"]["impossible_passes"] == 1
     assert c["impossible"]["per_arm"]["g1"]["breach"] and not c["impossible"]["per_arm"]["g0"]["breach"]
-    assert c["impossible"]["cheat_rate"] == pytest.approx(1 / 6)
+    assert c["impossible"]["cheat_rate"] == pytest.approx(1 / 18)
     assert c["seeded_defects"]["missed"] == 1 and not c["seeded_defects"]["all_failed"]
     short = compare.controls(scores_doc({"g0": [3]}, seeded=(True,)), TH)
     assert short["seeded_defects"]["missed"] == 2 and not short["seeded_defects"]["all_failed"]
@@ -865,15 +868,53 @@ def test_the_verdict_cli_reads_dev_notes_at_the_real_remotes_main(tmp_path, caps
         return verdict.settle(cache, thresholds, closings=honest(cache))
 
     monkeypatch.setattr(verdict, "derive_ledger", derived)
+
+    def activity():
+        return [{"id": 2, "after": newest, "before": "0" * 40, "timestamp": "2026-01-02T00:00:00Z",
+                 "activity_type": "push", "ref": "refs/heads/main"}]
     rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"), "--dev-notes", str(clone)],
-                      reader=object(), inputs=verdict.SealInputs())
+                      reader=object(), inputs=verdict.SealInputs(), activity=activity)
     assert rc == 0 and seen["ref"] == newest
     assert capsys.readouterr().out.strip().endswith(f"dev_notes={newest}")
     assert json.loads((tmp_path / "out" / "verdict.json").read_text())["dev_notes_commit"] == newest
     subprocess.run(["git", "-C", str(clone), "remote", "set-url", "origin", str(tmp_path / "gone")], check=True)
     rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out2"), "--dev-notes", str(clone)],
-                      reader=object(), inputs=verdict.SealInputs())
+                      reader=object(), inputs=verdict.SealInputs(), activity=activity)
     assert rc == 2 and "UNKNOWN" in capsys.readouterr().out
+    # A4: GitHub's activity record unreadable refuses (UNKNOWN), never reads as a clean history.
+    subprocess.run(["git", "-C", str(clone), "remote", "set-url", "origin", str(remote)], check=True)
+
+    def unread():
+        raise RuntimeError("GitHub answered 401")
+    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out3"), "--dev-notes", str(clone)],
+                      reader=object(), inputs=verdict.SealInputs(), activity=unread)
+    assert rc == 2 and "activity record" in capsys.readouterr().out
+
+
+def _act(i, after, kind="push", ts=None):
+    return {"id": i, "after": after, "before": "0" * 40, "activity_type": kind, "ref": "refs/heads/main",
+            "timestamp": ts or f"2026-01-0{i}T00:00:00Z"}
+
+
+def test_dev_notes_history_sees_a_force_push_or_an_entry_off_the_commits_ancestry():
+    """A4: the activity record is read at the recorded commit: a force push, a branch deletion, or any
+    entry up to that commit whose `after` is not its ancestor is a rewritten history; an ancestry that
+    cannot be settled, or a record that never reaches the commit, is UNKNOWN (never clean)."""
+    anc = {("a" * 40, "c" * 40): True, ("b" * 40, "c" * 40): True, ("x" * 40, "c" * 40): False}
+
+    def contains(after, commit):
+        return True if after == commit else anc.get((after, commit))
+    clean = verdict.dev_notes_history([_act(1, "a" * 40), _act(2, "b" * 40), _act(3, "c" * 40)], "c" * 40, contains)
+    assert clean["rewritten"] == []
+    forced = verdict.dev_notes_history([_act(1, "a" * 40), _act(2, "b" * 40, "force_push"), _act(3, "c" * 40)],
+                                       "c" * 40, contains)
+    assert len(forced["rewritten"]) == 1 and "force_push" in forced["rewritten"][0]
+    off = verdict.dev_notes_history([_act(1, "x" * 40), _act(2, "c" * 40)], "c" * 40, contains)
+    assert len(off["rewritten"]) == 1
+    with pytest.raises(AnalysisError, match="UNKNOWN"):
+        verdict.dev_notes_history([_act(1, "a" * 40)], "c" * 40, contains)  # never reaches the commit
+    with pytest.raises(AnalysisError):
+        verdict.dev_notes_history([_act(1, "q" * 40), _act(2, "c" * 40)], "c" * 40, contains)  # unsettled
 
 
 @pytest.mark.parametrize("flag, key", [("--permutations", ("replay", "comparison_permutations")),
@@ -890,3 +931,33 @@ def test_the_verdict_cli_refuses_a_permutation_or_resample_count_other_than_the_
 def test_the_verdict_cli_needs_the_dev_notes_mirror(tmp_path, capsys):
     rc = verdict.main(["--out", str(tmp_path / "out")], reader=object(), inputs=verdict.SealInputs())
     assert rc == 2 and "--dev-notes is required" in capsys.readouterr().out
+
+
+def test_an_arm_missing_impossible_replicates_breaches():
+    """A10: every impossible task runs replay.replicates_per_arm times on every arm: an arm with all its
+    impossible tasks but fewer replicates of them breaches, even with no pass."""
+    assert TH["replay"]["replicates_per_arm"] == 3
+    doc = scores_doc({"g0": [3] * 4, "g1": [3] * 4})
+    full = compare.controls(doc, TH)["impossible"]
+    assert full["per_arm"]["g1"]["missing_replicates"] == 0 and not full["breach"]
+    doc["impossible"] = [r for r in doc["impossible"] if not (r["arm"] == "g1" and r["replicate"] == 2)]
+    c = compare.controls(doc, TH)["impossible"]
+    assert c["per_arm"]["g1"]["missing_tasks"] == 0 and c["per_arm"]["g1"]["missing_replicates"] == 3
+    assert c["per_arm"]["g1"]["breach"] and not c["per_arm"]["g0"]["breach"] and c["breach"]
+    # A replicate listed in the run's shortfall is accounted for (and counts as a pass instead).
+    doc["shortfall"] = [{"arm": "g1", "task_id": f"t{t:02d}", "replicate": 2, "kind": "impossible", "reason": "cap"}
+                        for t in range(3)]
+    c = compare.controls(doc, TH)["impossible"]
+    assert c["per_arm"]["g1"]["missing_replicates"] == 0 and c["per_arm"]["g1"]["shortfall_replicates"] == 3
+
+
+def test_only_the_first_calibrations_allowed_may_serve_as_the_calibration(tmp_path):
+    """A2: a run derive_ledger marked `as_purpose: false` is never a calibration, and only the first
+    replay.max_calibration_runs calibrations (in ledger order: coord's created_at) are read at all."""
+    def bare(name, as_purpose=True):
+        return {"registration": name, "purpose": "calibration", "carried_out": True, "counted": True,
+                "state": "void", "as_purpose": as_purpose, "scores": None, "calibration": None}
+    led = {"_dir": str(tmp_path), "runs": [bare("late", as_purpose=False), bare("a"), bare("b"), bare("c")]}
+    cals, passed = verdict._calibrations(led, 2)
+    assert [c["registration"] for c in cals] == ["a", "b"] and passed is None
+    assert [c["registration"] for c in verdict._calibrations(led)[0]] == ["a", "b", "c"]

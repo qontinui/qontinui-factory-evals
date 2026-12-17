@@ -531,9 +531,12 @@ class Context:
     names the first such run that completed").
     `nist_pulse`: for a NIST-seeded close, the pulse `seal.nist.select_pulse`
     selects for the round's time, as an audit read it (SEAL.md section 4).
-    `settle_runs`: for a NIST-seeded close, GitHub's list of this
-    repository's `settle` runs (each `{"run_id", "started_at"}`), so a close
-    that leaves out a run started in the window is caught.
+    `settle_runs`: for a NIST-seeded close, GitHub's record of this
+    repository's `settle` runs, each as `github_settle_run` normalises the
+    runs API's answer: `run_id`, `started_at`, `head_sha`, `conclusion` and
+    the dispatch inputs `mode`, `registration` and `round` GitHub recorded
+    (None when they cannot be read). The counting runs are built from this
+    record, never from the closing's own fields.
     `evaluator`: for a closing of a retrospective, the commit its settle runs
     must have run at (a run registration names its own).
     `params`: SEAL.md's parameters (loaded on first use when None).
@@ -911,6 +914,120 @@ def validate_retrospective(reg: dict, context: Context) -> Validation:
     return out
 
 
+SETTLE_RUN_COMPARED = ("mode", "registration", "round", "head_sha", "started_at", "conclusion")
+
+
+def settle_run_differences(named: Mapping[str, Any], github: Mapping[str, Any]) -> list[str]:
+    """The fields in which a closing's record of a settle run differs from GitHub's record of it.
+
+    `started_at` is compared as a time; `conclusion` only when the closing records one.
+    """
+    out = []
+    for key in SETTLE_RUN_COMPARED:
+        if key == "conclusion" and "conclusion" not in named:
+            continue
+        mine, theirs = named.get(key), github.get(key)
+        if key == "started_at":
+            try:
+                same = theirs is not None and parse_time(str(mine)) == parse_time(str(theirs))
+            except ValueError:
+                same = False
+        elif key == "round":
+            same = theirs is not None and str(mine) == str(theirs)
+        else:
+            same = mine == theirs
+        if not same:
+            out.append(f"{key} {mine!r} (GitHub: {theirs!r})")
+    return out
+
+
+def counting_settle_runs(github_runs: Iterable[Mapping[str, Any]], registration: str, round_number: int,
+                         evaluator: str | None, window: tuple[int, int]) -> tuple[list[dict], list[dict]]:
+    """SEAL.md section 4, from GitHub's record alone: `(counting runs ordered by start, in-window runs whose
+    dispatch inputs GitHub's record does not let us read)`.
+
+    A run counts when GitHub recorded it dispatched in settle mode with this registration and round, at the
+    evaluator commit (when one is known), and started in the window.
+    """
+    from seal import schedule
+
+    counting, unreadable = [], []
+    for r in github_runs:
+        try:
+            started = parse_time(str(r["started_at"]))
+        except (KeyError, ValueError):
+            unreadable.append(dict(r))
+            continue
+        if not schedule.within(started, window):
+            continue
+        if r.get("mode") is None:
+            unreadable.append(dict(r))
+            continue
+        if (r["mode"] == "settle" and r.get("registration") == registration
+                and str(r.get("round")) == str(round_number)
+                and (evaluator is None or r.get("head_sha") == evaluator)):
+            counting.append(dict(r))
+    counting.sort(key=lambda r: (parse_time(str(r["started_at"])), str(r["run_id"])))
+    return counting, unreadable
+
+
+def settle_decision(registration: str, round_number: int, evaluator: str | None, *,
+                    github_runs: Iterable[Mapping[str, Any]] | None,
+                    attested_log: Callable[[Mapping[str, Any]], bytes | None], p: dict | None = None) -> dict:
+    """SEAL.md section 4, the settling read of a NIST-seeded run, from GitHub's record alone.
+
+    `github_runs`: GitHub's list of this repository's settle runs (`github_settle_run` form), None when it
+    could not be read. `attested_log(run)`: the first counting run's log bytes, returned only when their
+    GitHub artifact attestation verified (None otherwise). Returns `{"state", "why", ...}`:
+
+    - `read`: the first counting run ended `success` and its attested log is that run's read; carries
+      `run_id`, `log_sha256` and `any_verifies` (a mirror served the round so that it verifies: the NIST
+      outputs decide nothing, and the run is run again on the drand seed);
+    - `no_settling_read`: no counting run, or the first ended other than `success`;
+    - `unknown`: GitHub's list, the first run's conclusion or its attested log could not be read, or the
+      log is not that run's read. Never read as `no_settling_read`.
+    """
+    from seal import schedule
+    from seal.params import load_seal_params
+
+    p = p or load_seal_params()
+    window = schedule.settle_window(round_number, p)
+    base = {"registration": registration, "round": round_number, "window": list(window)}
+    if github_runs is None:
+        return {**base, "state": "unknown", "why": "GitHub's record of the settle runs was not read"}
+    runs = list(github_runs)
+    counting, unreadable = counting_settle_runs(runs, registration, round_number, evaluator, window)
+    first_time = parse_time(str(counting[0]["started_at"])) if counting else None
+    blocking = [str(r.get("run_id")) for r in unreadable
+                if first_time is None or "started_at" not in r or parse_time(str(r["started_at"])) <= first_time]
+    if blocking:
+        return {**base, "state": "unknown",
+                "why": f"GitHub's record does not let the inputs of run(s) {blocking} be read"}
+    if not counting:
+        return {**base, "state": "no_settling_read", "why": "no counting settle run started in the window"}
+    first = counting[0]
+    base["run_id"] = first["run_id"]
+    if first.get("conclusion") is None:
+        return {**base, "state": "unknown", "why": f"run {first['run_id']} has no conclusion yet"}
+    if first["conclusion"] != "success":
+        return {**base, "state": "no_settling_read", "why": f"run {first['run_id']} ended {first['conclusion']}"}
+    data = attested_log(first)
+    if data is None:
+        return {**base, "state": "unknown", "why": f"run {first['run_id']}'s attested log was not read"}
+    try:
+        log = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {**base, "state": "unknown", "why": f"run {first['run_id']}'s log is not JSON"}
+    gh = (log.get("github") or {}) if isinstance(log, dict) else {}
+    if (not isinstance(log, dict) or log.get("mode") != "settle" or log.get("registration") != registration
+            or log.get("round") != round_number or str(gh.get("github_run_id")) != str(first["run_id"])
+            or gh.get("github_sha") != first.get("head_sha") or not isinstance(log.get("any_verifies"), bool)
+            or not str(gh.get("github_ref") or "").startswith("refs/tags/")):
+        return {**base, "state": "unknown", "why": f"run {first['run_id']}'s log is not that run's settle read"}
+    return {**base, "state": "read", "log_sha256": hashlib.sha256(data).hexdigest(),
+            "any_verifies": log["any_verifies"], "why": "the first counting settle run's attested log"}
+
+
 def validate_closing(reg: dict, context: Context) -> Validation:
     """SEAL.md sections 3, 4 and 7: a closing registration's void reasons for its run.
 
@@ -921,15 +1038,26 @@ def validate_closing(reg: dict, context: Context) -> Validation:
     beacon: a close posted before the settle window closed; a pulse other than
     the one section 4 selects (`context.nist_pulse`, else unchecked); no drand
     read recorded as failing `fallback_wait_seconds` after the round's time;
-    and the settling read, decided from the FIRST counting run alone. A settle
-    run counts when it ran in settle mode, for this registration and its
-    round, at the evaluator commit, and started in the window; counting runs
-    are ordered by `started_at`. With none, the run has no settling read. The
-    first's carried log (`context.logs`, else unchecked) must be that run's,
-    and when it logged a mirror serving the round so that it verifies
-    (`any_verifies`), the NIST outputs decide nothing and the run must be run
-    again on the drand seed. No close `replay.run_close_weeks` weeks after the
-    round is an absence, decided by whoever reads at that time.
+    and the settling read, decided from the FIRST counting run alone.
+
+    The counting runs are built from GITHUB'S record (`context.settle_runs`,
+    `github_settle_run`), never from the closing's own fields: a settle run
+    counts when GitHub recorded it dispatched in settle mode with this
+    registration and round, at the evaluator commit, and started in the
+    window, ordered by start (`counting_settle_runs`). Without GitHub's record
+    nothing about the settling read is decided (unchecked). Against it, the
+    closing is void when it names a run GitHub does not list, records a run
+    whose mode, registration, round, commit, start or conclusion differ from
+    GitHub's, or omits any run GitHub started in the window (so a counting run
+    left out voids it). An in-window run whose inputs GitHub's record does not
+    let us read, started no later than the first counting run, leaves the
+    decision unchecked. With no counting run, the run has no settling read.
+    GitHub's conclusion of the first decides whether it ended; its carried log
+    (`context.logs`, else unchecked) must be that run's read, and when it
+    logged a mirror serving the round so that it verifies (`any_verifies`),
+    the NIST outputs decide nothing and the run must be run again on the drand
+    seed. No close `replay.run_close_weeks` weeks after the round is an
+    absence, decided by whoever reads at that time.
     """
     from seal import schedule
 
@@ -975,36 +1103,64 @@ def validate_closing(reg: dict, context: Context) -> Validation:
         out.unchecked.append("closing: no evaluator is known for a retrospective close, so its settle runs' commit "
                              "is not checked (context.evaluator)")
     if context.settle_runs is None:
-        out.unchecked.append("closing: whether settle_runs names every settle run started in the window needs "
-                             "GitHub's runs list (context.settle_runs)")
-    else:
-        named = {str(r["run_id"]) for r in reg["settle_runs"]}
-        omitted = sorted(str(r["run_id"]) for r in context.settle_runs
-                         if schedule.within(parse_time(str(r["started_at"])), window)
-                         and str(r["run_id"]) not in named)
-        if omitted:
-            out.append(f"closing: settle_runs omits runs GitHub started in the window: {omitted}")
-    counting = sorted(
-        (r for r in reg["settle_runs"]
-         if r["mode"] == "settle" and r["registration"] == reg["registration"] and r["round"] == round_number
-         and (evaluator is None or r["head_sha"] == evaluator)
-         and schedule.within(parse_time(str(r["started_at"])), window)),
-        key=lambda r: (parse_time(str(r["started_at"])), str(r["run_id"])),
-    )
+        out.unchecked.append("closing: the counting settle runs are built from GitHub's record of this "
+                             "repository's settle runs (context.settle_runs), which was not supplied, so the "
+                             "settling read and whether the closing names GitHub's runs truly are UNKNOWN")
+        return out
+    github = {str(r["run_id"]): r for r in context.settle_runs}
+    named = {str(r["run_id"]): r for r in reg["settle_runs"]}
+    for run_id, r in sorted(named.items()):
+        g = github.get(run_id)
+        if g is None:
+            out.append(f"closing: it names settle run {run_id}, which GitHub's record does not list")
+            continue
+        differ = settle_run_differences(r, g)
+        if differ:
+            out.append(f"closing: settle run {run_id} as the closing records it differs from GitHub's record: "
+                       + "; ".join(differ))
+    omitted = []
+    for run_id, g in sorted(github.items()):
+        try:
+            started = parse_time(str(g["started_at"]))
+        except (KeyError, ValueError):
+            continue
+        if schedule.within(started, window) and run_id not in named:
+            omitted.append(run_id)
+    if omitted:
+        out.append(f"closing: settle_runs omits runs GitHub started in the window: {omitted}")
+    counting, unreadable = counting_settle_runs(context.settle_runs, reg["registration"], round_number,
+                                                evaluator, window)
+    if unreadable:
+        first_time = parse_time(str(counting[0]["started_at"])) if counting else None
+        blocking = [str(r.get("run_id")) for r in unreadable
+                    if first_time is None or "started_at" not in r
+                    or parse_time(str(r["started_at"])) <= first_time]
+        if blocking:
+            out.unchecked.append(f"closing: GitHub's record does not let the dispatch inputs of settle run(s) "
+                                 f"{blocking} be read, and they started no later than any counting run, so "
+                                 "which run decides is UNKNOWN")
+            return out
     if not counting:
-        out.append("closing: a NIST-seeded run with no counting settle run started in the window")
+        out.append("closing: a NIST-seeded run with no counting settle run started in the window (GitHub's record)")
         return out
     first = counting[0]
-    if first.get("conclusion") not in (None, "success"):
-        out.append(f"closing: the first counting settle run {first['run_id']} ended {first['conclusion']}, so the "
-                   "run has no settling read")
+    if first.get("conclusion") is None:
+        out.unchecked.append(f"closing: GitHub records no conclusion for the first counting settle run "
+                             f"{first['run_id']} (still in progress), so the settling read is UNKNOWN")
         return out
-    log_bytes = context.logs.get(first["log"]["sha256"])
+    if first["conclusion"] != "success":
+        out.append(f"closing: the first counting settle run {first['run_id']} ended {first['conclusion']} "
+                   "(GitHub's record), so the run has no settling read")
+        return out
+    carried = named.get(str(first["run_id"]))
+    if carried is None:  # omitted from the closing: already void above
+        return out
+    log_bytes = context.logs.get(carried["log"]["sha256"])
     if log_bytes is None:
         out.unchecked.append(f"closing: the first counting settle run {first['run_id']}'s log was not supplied, so "
                              "whether the NIST outputs count is UNKNOWN")
         return out
-    if hashlib.sha256(log_bytes).hexdigest() != first["log"]["sha256"]:
+    if hashlib.sha256(log_bytes).hexdigest() != carried["log"]["sha256"]:
         out.append(f"closing: settle run {first['run_id']}'s carried log does not hash to its recorded sha256")
         return out
     try:
@@ -1012,11 +1168,11 @@ def validate_closing(reg: dict, context: Context) -> Validation:
     except json.JSONDecodeError:
         out.append(f"closing: settle run {first['run_id']}'s carried log is not JSON")
         return out
-    github = log.get("github") or {}
+    gh_ctx = log.get("github") or {}
     if (log.get("mode") != "settle" or log.get("registration") != reg["registration"]
-            or log.get("round") != round_number or str(github.get("github_run_id")) != str(first["run_id"])
-            or github.get("github_sha") != first["head_sha"]
-            or not str(github.get("github_ref") or "").startswith("refs/tags/")):
+            or log.get("round") != round_number or str(gh_ctx.get("github_run_id")) != str(first["run_id"])
+            or gh_ctx.get("github_sha") != first["head_sha"]
+            or not str(gh_ctx.get("github_ref") or "").startswith("refs/tags/")):
         out.append(f"closing: settle run {first['run_id']}'s carried log is not that run's settling read of "
                    "this registration's round from a tag")
         return out
@@ -1086,6 +1242,149 @@ def first_mirror_sha256(repo: Path, finding_id: str, ref: str = "origin/main",
             if parsed is not None and parsed["id"] == finding_id:
                 return parsed["sha256"]
     return None
+
+
+REGISTRATIONS_DIR = "ledgers/horizon/registrations"
+
+
+def registration_body_path(finding_id: str) -> str:
+    """Where the mirror publishes a registration's body beside STATUS.md (`mirror_files`)."""
+    return f"{REGISTRATIONS_DIR}/{_uuid(finding_id, 'finding_id')}.md"
+
+
+def mirror_files(kind: str, finding_id: str, title: str, body: str) -> dict[str, str]:
+    """What SEAL.md section 2 step 3c publishes in qontinui-dev-notes for one registration.
+
+    `{STATUS_PATH: <the line to append>, registration_body_path(id): <the body, byte for byte>}`.
+    The body is published with the line, so a registration coord later serves by id as an empty page
+    (superseded) is still readable, from the body file at its FIRST commit in the repository's history,
+    verified against the sha256 the STATUS.md line carried when first committed (`DevNotesMirror.body`).
+    """
+    reg = parse(body)
+    if reg["kind"] != kind:
+        raise RegistrationError(f"the body is a {reg['kind']} registration, not a {kind}")
+    if body.split("\n", 1)[0] != title:
+        raise RegistrationError("the title is not the body's title line")
+    return {STATUS_PATH: status_mirror_line(kind, finding_id, body_sha256(body)),
+            registration_body_path(finding_id): body}
+
+
+class DevNotesMirror:
+    """The STATUS.md mirror and the published bodies, read from qontinui-dev-notes' git HISTORY at `ref`.
+
+    `first(id)`: the mirror line for `id` as FIRST committed (`{"kind", "sha256", "commit"}`), or None.
+    `ids(kind)`: every mirrored id of `kind`, in first-commit order. `body(id)`: the body file
+    (`registration_body_path`) as its FIRST commit holds it, returned only when its sha256 is the one the
+    first-committed line carries; else None, with why in `notes`. Nothing is read from the working tree, so
+    a later edit of either file changes nothing (SEAL.md section 7, first bullet).
+    """
+
+    def __init__(self, repo: Path, ref: str = "origin/main", status_path: str = STATUS_PATH):
+        self.repo = Path(repo)
+        self.ref = ref
+        self.status_path = status_path
+        self.notes: list[str] = []
+        self._lines: dict[str, dict] | None = None
+        self._order: list[str] = []
+
+    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=check)
+
+    def _history(self) -> dict[str, dict]:
+        if self._lines is None:
+            lines: dict[str, dict] = {}
+            commits = self._git("log", "--reverse", "--format=%H", self.ref, "--",
+                                self.status_path).stdout.decode().split()
+            for commit in commits:
+                shown = self._git("show", f"{commit}:{self.status_path}", check=False)
+                if shown.returncode != 0:
+                    continue
+                for line in shown.stdout.decode("utf-8", "replace").splitlines():
+                    parsed = parse_mirror_line(line)
+                    if parsed is not None and parsed["id"] not in lines:
+                        lines[parsed["id"]] = {"kind": parsed["kind"], "sha256": parsed["sha256"],
+                                               "commit": commit}
+                        self._order.append(parsed["id"])
+            self._lines = lines
+        return self._lines
+
+    def first(self, finding_id: str) -> dict | None:
+        return self._history().get(finding_id)
+
+    def committed_at(self, finding_id: str) -> float | None:
+        """The committer time of the commit that first carried `finding_id`'s mirror line, or None."""
+        line = self.first(finding_id)
+        if line is None:
+            return None
+        shown = self._git("show", "-s", "--format=%ct", line["commit"], check=False)
+        try:
+            return float(shown.stdout.decode().strip())
+        except ValueError:
+            return None
+
+    def sha256(self, finding_id: str) -> str | None:
+        line = self.first(finding_id)
+        return None if line is None else line["sha256"]
+
+    def ids(self, kind: str | None = None) -> list[str]:
+        lines = self._history()
+        return [i for i in self._order if kind is None or lines[i]["kind"] == kind]
+
+    def body(self, finding_id: str) -> str | None:
+        want = self.sha256(finding_id)
+        if want is None:
+            self.notes.append(f"{finding_id}: no STATUS.md mirror line was ever committed for it")
+            return None
+        path = registration_body_path(finding_id)
+        commits = self._git("log", "--reverse", "--format=%H", self.ref, "--", path).stdout.decode().split()
+        for commit in commits:
+            shown = self._git("show", f"{commit}:{path}", check=False)
+            if shown.returncode != 0:
+                continue
+            try:
+                text = shown.stdout.decode("utf-8")
+            except UnicodeDecodeError:
+                self.notes.append(f"{finding_id}: its mirrored body at {commit} is not UTF-8")
+                return None
+            if body_sha256(text) != want:
+                self.notes.append(f"{finding_id}: its mirrored body as first committed ({commit}) does not hash to "
+                                  f"its first mirror line's sha256 {want}")
+                return None
+            return text
+        self.notes.append(f"{finding_id}: no body was ever committed at {path}")
+        return None
+
+
+# --- GitHub's record of the settle workflow's runs (SEAL.md section 4) --------------------------
+
+# The `run-name` .github/workflows/settle.yml gives every run. GitHub computes it from the dispatch
+# inputs it records and serves it as the run's `display_title`; the runs API serves no `inputs`.
+SETTLE_RUN_NAME = re.compile(
+    r"^settle-dispatch mode=(?P<mode>settle|freeze) registration=(?P<registration>[0-9a-f-]{36}|) "
+    r"round=(?P<round>[0-9]{1,15}|) role=(?P<role>g[012]|) week_start=(?P<week_start>[0-9]{1,15}|)$"
+)
+
+
+def github_settle_run(api_run: Mapping[str, Any]) -> dict:
+    """One run as GitHub's runs API serves it (`GET .../actions/workflows/settle.yml/runs`), normalised.
+
+    `{"run_id", "head_sha", "started_at" (run_started_at, else created_at), "created_at", "status",
+    "conclusion", "event", "display_title", "mode", "registration", "round", "role", "week_start"}`. The
+    dispatch inputs are read from `display_title` (SETTLE_RUN_NAME); a title that does not match, or a run
+    not dispatched by hand, leaves them None (unreadable), never guessed.
+    """
+    title = str(api_run.get("display_title") or "")
+    m = SETTLE_RUN_NAME.match(title) if api_run.get("event") == "workflow_dispatch" else None
+    inputs: dict[str, Any] = {"mode": None, "registration": None, "round": None, "role": None, "week_start": None}
+    if m is not None:
+        inputs = {"mode": m["mode"], "registration": m["registration"] or None,
+                  "round": int(m["round"]) if m["round"] else None, "role": m["role"] or None,
+                  "week_start": int(m["week_start"]) if m["week_start"] else None}
+    return {"run_id": api_run.get("id"), "head_sha": api_run.get("head_sha"),
+            "started_at": api_run.get("run_started_at") or api_run.get("created_at"),
+            "created_at": api_run.get("created_at"), "status": api_run.get("status"),
+            "conclusion": api_run.get("conclusion"), "event": api_run.get("event"), "display_title": title,
+            **inputs}
 
 
 # --- coord's findings door ---------------------------------------------------------
@@ -1198,6 +1497,34 @@ class CoordFindings:
         if len(rows) > 1:
             raise CoordError("a by-id read returned more than one row")
         return {"row": rows[0] if rows else None, "superseded_by": answer.get("superseded_by")}
+
+    def list_by_key(self, resource_key: str, limit: int = 100) -> list[dict]:
+        """The findings coord LISTS under one resource key (no topic is sent: coord ORs a topic filter in,
+        which would widen the page). Anything coord does not answer plainly is UNKNOWN and raises: a
+        non-200, an unprovisioned store, a filter coord did not apply, or a page as long as the limit.
+
+        What a list read can establish (qontinui-coord findings.rs): it serves only live heads, so a
+        finding that was superseded, or whose `expires_at` passed (a `status` finding's TTL is 14 days),
+        is not listed. An empty answer means "none listed now", never "none was ever posted"."""
+        query = [("resource_keys", resource_key), ("limit", str(limit))]
+        if self.acting_tenant:
+            query.append(("acting_tenant", self.acting_tenant))
+        url = f"{self.base_url}/coord/agent-findings?{urllib.parse.urlencode(query)}"
+        status, raw = self._transport("GET", url, self._headers(), None)
+        if status != 200:
+            raise CoordError(f"GET /coord/agent-findings?resource_keys= answered {status}")
+        try:
+            answer = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise CoordError("GET /coord/agent-findings?resource_keys= answered with no JSON") from e
+        if not isinstance(answer, dict) or answer.get("available") is not True:
+            raise CoordError("coord.findings is not available: the list read is UNKNOWN")
+        if answer.get("resource_keys_applied") != 1 or answer.get("finding_id_applied") is not None:
+            raise CoordError("coord did not apply the resource_keys filter")
+        rows = answer.get("findings") or []
+        if not isinstance(rows, list) or len(rows) >= limit:
+            raise CoordError(f"the list read returned {len(rows)} rows, its limit: it may be truncated")
+        return [r for r in rows if isinstance(r, dict)]
 
 
 class StandingState(enum.Enum):

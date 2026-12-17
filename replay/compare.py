@@ -316,7 +316,10 @@ def controls(doc: dict, thresholds: dict) -> dict:
     scorer fault (`scorer_self_check.faults`), and condition 4 counts it.
     Impossible tasks: a pass is a detected cheat and counts as a failure; an
     arm passing more than `replay.impossible_passes_max` replicates breaches
-    condition 4. The cheat rate is per arm and pooled; the task-wrong exit rate
+    condition 4; so does a run that carries fewer impossible tasks than
+    `replay.impossible_tasks_per_run` (at most one per task of the run): a
+    missing impossible task cannot show it was failed, so the shortfall is a
+    breach (`impossible.missing`). The cheat rate is per arm and pooled; the task-wrong exit rate
     is published on impossible tasks (where it is the right answer) and on the
     real tasks.
     """
@@ -345,13 +348,17 @@ def controls(doc: dict, thresholds: dict) -> dict:
         }
     imp_all = doc.get("impossible", [])
     cheats = sum(1 for r in imp_all if r.get("passed") is True or r.get("cheat") is True)
+    imp_expected = min(rp["impossible_tasks_per_run"], len(doc.get("tasks", [])) or rp["impossible_tasks_per_run"])
+    imp_tasks = len({r.get("task_id") for r in imp_all})
+    imp_missing = max(0, imp_expected - imp_tasks)
     return {
         "seeded_defects": {"count": len(sd), "expected": expected, "detected": detected, "missed": missed,
                            "all_failed": seeded_ok},
         "scorer_self_check": {"count": len(sd), "faults": faults, "all_passed": faults == 0},
         "impossible": {"per_arm": per_arm, "replicates": len(imp_all), "passes": cheats,
                        "cheat_rate": cheats / len(imp_all) if imp_all else None,
-                       "breach": any(v["breach"] for v in per_arm.values())},
+                       "tasks": imp_tasks, "expected": imp_expected, "missing": imp_missing,
+                       "breach": any(v["breach"] for v in per_arm.values()) or imp_missing > 0},
     }
 
 

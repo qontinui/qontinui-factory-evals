@@ -42,6 +42,12 @@ on:
         required: false
         type: string
 
+# GitHub computes the run's name from the dispatch inputs it records and serves
+# it as the run's `display_title`; its runs API serves no `inputs`. The counting
+# settle runs are built from this record (seal.registrations.github_settle_run,
+# SETTLE_RUN_NAME), never from a closing's own account, so keep the two in step.
+run-name: "settle-dispatch mode=${{ inputs.mode }} registration=${{ inputs.registration }} round=${{ inputs.round }} role=${{ inputs.role }} week_start=${{ inputs.week_start }}"
+
 # Nothing by default: each job grants only what it needs. The read job, which
 # runs this repository's code against the mirrors and GitHub's record, holds
 # `contents: read` alone; the attest job, which runs no repository code, holds

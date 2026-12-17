@@ -244,10 +244,14 @@ instant_example_offset_g0 = 450981
        time, as GitHub's repository activity record for that `main` shows,
        is not carried out: the run is refused before its beacon is read, and
        its run may be registered again. A run that was executed all the same
-       (an execution line or closing of it is mirrored, or coord serves one)
-       is carried out, counted and void, and it spends its purpose: it takes
-       its purpose's place as though its mirror had reached `main` by its
-       round.
+       (an execution line or closing of it is mirrored), and whose
+       registration's `STATUS.md` line reached `main` only at or after its
+       round, is carried out, counted and void, and it spends its purpose: it
+       takes its purpose's place as though its mirror had reached `main` by
+       its round. A registration whose `STATUS.md` line never reached `main`
+       spends nothing even when coord serves an execution of it: the harness
+       refuses such a registration before its beacon is read, so that
+       execution was made outside it.
 
      Only the session that posted a registration may supersede it. Coord does
      not enforce that: any session of the tenant can supersede a finding. A

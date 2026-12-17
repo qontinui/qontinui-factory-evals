@@ -1211,3 +1211,22 @@ def test_a_run_whose_attempt_github_does_not_serve_is_unknown_not_void():
     later = dict(counting, run_id=9, started_at=iso(open_ + 600), run_attempt=None)
     assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[later, counting], attested_log=lambda r: good,
                              p=P)["state"] == "read"
+
+
+@pytest.mark.parametrize("base", ["http://coord.example", "https://coord.example/path", "ftp://coord.example",
+                                  "https://user@coord.example", "coord.example"])
+def test_coord_findings_refuses_a_base_that_is_not_https_host(base, monkeypatch):
+    """The device JWT rides every request, so a cleartext or pathful coord base is refused before
+    any token is read (a token callable that would fail proves it is never called)."""
+    def token():
+        raise AssertionError("token read for a refused base")
+    with pytest.raises(R.CoordError, match="not https://host"):
+        R.CoordFindings(base_url=base, token=token, transport=lambda *a, **k: None)
+    monkeypatch.setenv("COORD_HTTP_URL", base)
+    with pytest.raises(R.CoordError, match="not https://host"):
+        R.CoordFindings(token=token, transport=lambda *a, **k: None)
+
+
+def test_coord_findings_accepts_https_host_and_port():
+    assert R.CoordFindings(base_url="https://coord.example:8443/", token=lambda: "t",
+                           transport=lambda *a, **k: None).base_url == "https://coord.example:8443"

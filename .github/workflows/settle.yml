@@ -1,0 +1,140 @@
+name: settle
+
+# The seal's two reads that no session may make on its own account (SEAL.md
+# section 4): the settling read of a drand round (settle mode) and the read of
+# qontinui-claude-config main's activity record for a role's week (freeze
+# mode). A session dispatches it from a tag at the evaluator commit; it never
+# runs on a schedule. GitHub records each run's start time, commit and inputs,
+# and the run attests its log with GitHub's artifact attestation, so an audit
+# can verify it offline:
+#
+#   gh attestation verify <log> --repo qontinui/qontinui-factory-evals \
+#     --bundle <bundle> --custom-trusted-root <root> \
+#     --signer-workflow qontinui/qontinui-factory-evals/.github/workflows/settle.yml \
+#     --source-digest <evaluator commit> --deny-self-hosted-runners
+#
+# The repository and API host freeze mode reads are fixed in seal/settle.py at
+# the evaluator commit, never inputs here.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "settle (a drand round's settling read) or freeze (a role's activity record)"
+        required: true
+        type: choice
+        options:
+          - settle
+          - freeze
+      registration:
+        description: "settle mode: the run registration's finding id"
+        required: false
+        type: string
+      round:
+        description: "settle mode: the drand round the registration names"
+        required: false
+        type: string
+      role:
+        description: "freeze mode: g0, g1 or g2"
+        required: false
+        type: string
+      week_start:
+        description: "freeze mode: the role's week start, Unix seconds"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+# Never cancel a run: cancelling the first counting run voids a settling read,
+# and SEAL.md section 4 records every run, so each dispatch gets its own group.
+concurrency:
+  group: settle-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: ${{ inputs.mode }}
+    # GitHub-hosted only: an attestation from a runner a session controls does
+    # not verify under --deny-self-hosted-runners.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Refuse unless dispatched from a tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$REF" in
+            refs/tags/*) echo "dispatched from $REF" ;;
+            *) echo "::error::the settle workflow runs only from a tag at the evaluator commit, not $REF"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        # As ci.yml: pinned, hash-checked, wheels only, in a virtualenv apart
+        # from the project's.
+        run: |
+          python -m venv "$RUNNER_TEMP/poetry"
+          "$RUNNER_TEMP/poetry/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r ci/poetry-requirements.txt
+
+      - name: Install the locked dependencies
+        run: |
+          "$RUNNER_TEMP/poetry/bin/poetry" check --lock
+          "$RUNNER_TEMP/poetry/bin/poetry" install --no-interaction --only main
+
+      - name: Settling read
+        if: inputs.mode == 'settle'
+        # Inputs reach the script through the environment, never interpolated
+        # into the shell text.
+        env:
+          REGISTRATION: ${{ inputs.registration }}
+          ROUND: ${{ inputs.round }}
+        run: |
+          "$RUNNER_TEMP/poetry/bin/poetry" run python -m seal.settle settle \
+            --registration "$REGISTRATION" --round "$ROUND" --out settle-log.json
+          echo "LOG=settle-log.json" >> "$GITHUB_ENV"
+
+      - name: Freeze read
+        if: inputs.mode == 'freeze'
+        # The read-only credential for the private repository, in freeze mode
+        # only. The log is written even on a break, then this step fails, so
+        # the log is uploaded for the freeze's record of failed runs and never
+        # attested.
+        env:
+          CCFG_READ_TOKEN: ${{ secrets.CCFG_READ_TOKEN }}
+          ROLE: ${{ inputs.role }}
+          WEEK_START: ${{ inputs.week_start }}
+        run: |
+          echo "LOG=freeze-log.json" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/poetry/bin/poetry" run python -m seal.settle freeze \
+            --role "$ROLE" --week-start "$WEEK_START" --out freeze-log.json
+
+      - name: Log sha256
+        if: always() && env.LOG != ''
+        run: sha256sum "$LOG"
+
+      - name: Upload the log
+        if: always() && env.LOG != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.mode }}-log
+          path: ${{ env.LOG }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Attest the log
+        # Only a run whose read completed: a freeze read with a break fails the
+        # step above and is never attested (SEAL.md section 4).
+        if: success()
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.LOG }}

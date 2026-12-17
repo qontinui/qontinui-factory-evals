@@ -847,6 +847,23 @@ def tvd(p: dict, q: dict) -> float | None:
     return 0.5 * sum(abs(p.get(k, 0) / np_ - q.get(k, 0) / nq) for k in BUCKETS)
 
 
+def comparison_unit(u: dict) -> dict | None:
+    """A judged unit as section 6.4's comparison reading reads it, or None when
+    it has no comparison reading (no snapshot at or after authored_at + 42 days
+    recorded it). Used here and by evidence condition 3 (replay/verdict.py)."""
+    if u["cmp"] is None:
+        return None
+    v = dict(u)
+    v.update(b=u["cmp"]["b"], c=u["cmp"]["c"], sampled=u["cmp"]["sampled"],
+             d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"],
+             q_requested=u["cmp"]["q_requested"])
+    if u["q_completion"] != "absent":
+        # The reading snapshot's queue is read at the reading time, not
+        # at authored_at + 42 days: it says nothing of the comparison.
+        v["q_completion"] = "UNKNOWN (a comparison reading has no queue read at authored_at + 42 days)"
+    return v
+
+
 def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
     """Section 6.4's comparison reading, for every cohort mature for comparison.
 
@@ -865,17 +882,10 @@ def comparison_readings(by_cohort, T, c_applied, thresholds) -> dict:
     for cohort in mature:
         units, unknown = [], 0
         for u in by_cohort[cohort]:
-            if u["cmp"] is None:
+            v = comparison_unit(u)
+            if v is None:
                 unknown += 1
                 continue
-            v = dict(u)
-            v.update(b=u["cmp"]["b"], c=u["cmp"]["c"], sampled=u["cmp"]["sampled"],
-                     d_fail=u["cmp"]["d_fail"], pi=u["cmp"]["pi"], pi_surge=u["cmp"]["pi_surge"],
-                     q_requested=u["cmp"]["q_requested"])
-            if u["q_completion"] != "absent":
-                # The reading snapshot's queue is read at the reading time, not
-                # at authored_at + 42 days: it says nothing of the comparison.
-                v["q_completion"] = "UNKNOWN (a comparison reading has no queue read at authored_at + 42 days)"
             units.append(v)
         c_ok, _ = conditions_for(units, c_applied)
         ds = d_state(units, floor_share, floor_n)

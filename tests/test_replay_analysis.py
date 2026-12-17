@@ -189,6 +189,23 @@ def test_a_run_missing_impossible_tasks_breaches():
     assert (two["expected"], two["missing"], two["breach"]) == (2, 0, False)
 
 
+def test_an_impossible_task_shortfall_is_counted_per_arm():
+    """A13: every arm runs every impossible task. One arm missing a task the run carries breaches although
+    the run as a whole has all three, and each impossible replicate an arm did not run counts as a pass."""
+    doc = scores_doc({"g0": [3] * 4, "g1": [3] * 4})
+    doc["impossible"] = [r for r in doc["impossible"] if not (r["arm"] == "g1" and r["task_id"] == "t01")]
+    c = compare.controls(doc, TH)["impossible"]
+    assert c["missing"] == 0  # pooled across arms nothing is missing
+    assert c["per_arm"]["g1"]["missing_tasks"] == 1 and c["per_arm"]["g1"]["breach"]
+    assert c["per_arm"]["g0"]["missing_tasks"] == 0 and not c["per_arm"]["g0"]["breach"] and c["breach"]
+    doc = scores_doc({"g0": [3] * 4, "g1": [3] * 4})
+    doc["shortfall"] = [{"arm": "g0", "task_id": "t00", "replicate": 3, "kind": "impossible", "reason": "cap"},
+                        {"arm": "g1", "task_id": "t01", "replicate": 3, "kind": "task", "reason": "cap"}]
+    c = compare.controls(doc, TH)["impossible"]
+    assert c["per_arm"]["g0"]["shortfall_replicates"] == 1 and c["per_arm"]["g0"]["breach"]
+    assert c["per_arm"]["g1"]["shortfall_replicates"] == 0 and not c["per_arm"]["g1"]["breach"]
+
+
 # --- calibration ----------------------------------------------------------------------
 
 def small(th=TH, **replay):
@@ -506,14 +523,16 @@ def test_an_unknown_validity_run_feeding_the_verdict_is_unknown_void(tmp_path, w
 def test_end_to_end_plateau_and_status_line(tmp_path):
     r = end_to_end(tmp_path, scores_doc({a: [3, 0] * 5 for a in ("g0", "g0-noise", "g1", "g2")}))
     assert (r["verdict"], r["reason"]) == ("plateau", None)
-    assert verdict.status_line(r) == "rsi_verdict: plateau arms=g0,g1,g2 run=close-ver"
+    assert verdict.status_line(r) == "rsi_verdict: plateau arms=g0,g1,g2 run=close-ver dev_notes=UNKNOWN"
+    assert verdict.status_line(dict(r, dev_notes_commit="d" * 40)) == \
+        f"rsi_verdict: plateau arms=g0,g1,g2 run=close-ver dev_notes={'d' * 40}"
 
 
 def test_end_to_end_field_not_read_is_field_unknown(tmp_path):
     doc = scores_doc({"g0": [0] * 20, "g0-noise": [0] * 20, "g1": [3] * 20, "g2": [3] * 20})
     r = end_to_end(tmp_path, doc)
     assert (r["verdict"], r["reason"]) == ("unknown", "field_unknown")
-    assert verdict.status_line(r).endswith("run=close-ver reason=field_unknown")
+    assert verdict.status_line(r).endswith("run=close-ver dev_notes=UNKNOWN reason=field_unknown")
 
 
 def test_calibration_json_must_match_its_scores(tmp_path):
@@ -786,20 +805,75 @@ def test_verdict_cli_writes_the_status_line(tmp_path, capsys, monkeypatch):
     write(tmp_path / "runs.json", {"schema": "replay-runs/1", "programme": 1, "stop_rules": {}, "runs": runs})
     seen = {}
 
-    def derived(*, mirror, reader, thresholds, cache=None, now=None, params=None, settle_check=None):
-        seen.update(mirror=mirror, reader=reader, cache=cache)
+    def derived(*, mirror, reader, thresholds, cache=None, now=None, params=None, inputs=None):
+        seen.update(mirror=mirror, reader=reader, cache=cache, inputs=inputs)
         return verdict.settle(cache, thresholds, closings=honest(cache))
 
     monkeypatch.setattr(verdict, "derive_ledger", derived)
-    mirror, reader = object(), object()
+    mirror, reader, inputs = object(), object(), verdict.SealInputs()
     rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"),
                        "--permutations", str(TH["replay"]["comparison_permutations"])],
-                      reader=reader, mirror=mirror, settle_check=lambda *a: None)
+                      reader=reader, mirror=mirror, inputs=inputs, dev_notes_commit="d" * 40)
     assert seen["mirror"] is mirror and seen["reader"] is reader and seen["cache"]["runs"] == runs
+    assert seen["inputs"] is inputs
     out = capsys.readouterr().out.strip()
     # The CLI reads the registered seeded_defect_tasks_per_run (3): the docs carry 3.
-    assert rc == 0 and out == "rsi_verdict: plateau arms=g0,g1,g2 run=close-ver"
-    assert json.loads((tmp_path / "out" / "verdict.json").read_text())["verdict"] == "plateau"
+    assert rc == 0 and out == f"rsi_verdict: plateau arms=g0,g1,g2 run=close-ver dev_notes={'d' * 40}"
+    doc = json.loads((tmp_path / "out" / "verdict.json").read_text())
+    assert doc["verdict"] == "plateau" and doc["dev_notes_commit"] == "d" * 40 and doc["anomalies"] == []
+
+
+@pytest.mark.parametrize("flag", ["--now", "--dev-notes-ref"])
+def test_the_verdict_cli_takes_no_clock_and_no_local_ref(tmp_path, flag):
+    with pytest.raises(SystemExit) as exc:
+        verdict.main(["--out", str(tmp_path / "out"), flag, "1"], reader=object(), mirror=object())
+    assert exc.value.code == 2
+
+
+def test_the_verdict_cli_reads_dev_notes_at_the_real_remotes_main(tmp_path, capsys, monkeypatch):
+    """A11: --dev-notes is read at the commit `git ls-remote origin` names (fetched), never a local ref,
+    and that commit is recorded in verdict.json and the status line."""
+    import subprocess
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(remote), str(work)], check=True, capture_output=True)
+    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+
+    def push(text):
+        (work / "STATUS.md").write_text(text)
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), *ident, "commit", "-qm", text], check=True)
+        subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "HEAD:refs/heads/main"], check=True,
+                       capture_output=True)
+        return subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True,
+                              text=True).stdout.strip()
+    push("one")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+    newest = push("two")  # the clone's origin/main is now stale
+    th_doc = quiet_doc(("g0", "g0-noise", "g0-regress"))
+    vdoc = scores_doc({a: [3, 0] * 5 for a in ("g0", "g0-noise", "g1", "g2")})
+    cal = {"passed": True, "failures": [], "design_power": {"power": 0.9}}
+    runs = [run_entry(tmp_path, "cal", "calibration", th_doc, cal=cal),
+            run_entry(tmp_path, "ver", "verdict", vdoc)]
+    write(tmp_path / "runs.json", {"schema": "replay-runs/1", "programme": 1, "stop_rules": {}, "runs": runs})
+    seen = {}
+
+    def derived(*, mirror, reader, thresholds, cache=None, now=None, params=None, inputs=None):
+        seen["ref"] = mirror.ref
+        return verdict.settle(cache, thresholds, closings=honest(cache))
+
+    monkeypatch.setattr(verdict, "derive_ledger", derived)
+    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"), "--dev-notes", str(clone)],
+                      reader=object(), inputs=verdict.SealInputs())
+    assert rc == 0 and seen["ref"] == newest
+    assert capsys.readouterr().out.strip().endswith(f"dev_notes={newest}")
+    assert json.loads((tmp_path / "out" / "verdict.json").read_text())["dev_notes_commit"] == newest
+    subprocess.run(["git", "-C", str(clone), "remote", "set-url", "origin", str(tmp_path / "gone")], check=True)
+    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out2"), "--dev-notes", str(clone)],
+                      reader=object(), inputs=verdict.SealInputs())
+    assert rc == 2 and "UNKNOWN" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("flag, key", [("--permutations", ("replay", "comparison_permutations")),
@@ -809,10 +883,10 @@ def test_the_verdict_cli_refuses_a_permutation_or_resample_count_other_than_the_
     monkeypatch.setattr(verdict, "derive_ledger", lambda **kw: pytest.fail("derived before refusing"))
     registered = TH[key[0]][key[1]]
     rc = verdict.main(["--out", str(tmp_path / "out"), flag, str(registered + 1)], reader=object(),
-                      mirror=object(), settle_check=lambda *a: None)
+                      mirror=object(), inputs=verdict.SealInputs())
     assert rc == 2 and "refused" in capsys.readouterr().out and not (tmp_path / "out").exists()
 
 
 def test_the_verdict_cli_needs_the_dev_notes_mirror(tmp_path, capsys):
-    rc = verdict.main(["--out", str(tmp_path / "out")], reader=object(), settle_check=lambda *a: None)
+    rc = verdict.main(["--out", str(tmp_path / "out")], reader=object(), inputs=verdict.SealInputs())
     assert rc == 2 and "--dev-notes is required" in capsys.readouterr().out

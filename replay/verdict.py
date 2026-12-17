@@ -1,46 +1,72 @@
 """The RSI verdict: evidence conditions 1 to 4 and the order of decision (DEFINITIONS.md section 9).
 
     python -m replay.verdict [<runs.json>] --dev-notes <qontinui-dev-notes clone> --out <dir>
-        [--dev-notes-ref origin/main] [--settle-artifacts <dir>]
+        [--settle-artifacts <dir>]
         [--snapshots <ledgers/horizon/snapshots> --g0-instant <unix> --g2-instant <unix> --pins <pins.json>]
         [--closing-registration <id>] [--permutations N] [--resamples N] [--script-commit <40-hex>]
-        [--now <unix>]
 
 Writes `verdict.json` and `verdict.md` into `--out` and prints the STATUS line
 
-    rsi_verdict: <verdict> arms=g0,g1,g2 run=<closing registration id>[ reason=<reason>]
+    rsi_verdict: <verdict> arms=g0,g1,g2 run=<closing registration id> dev_notes=<commit>[ reason=<reason>]
 
-(the reason is appended only for an `unknown` verdict, so the line names why).
+(`dev_notes` is the qontinui-dev-notes commit the real remote's main named when
+the mirror was read, `git ls-remote origin refs/heads/main` then a fetch of it,
+also in verdict.json `dev_notes_commit`; the reason is appended only for an
+`unknown` verdict, so the line names why). The command line takes no clock
+override: open runs are aged at the time it runs.
 `--permutations` and `--resamples` other than THRESHOLDS.toml's
 (`replay.comparison_permutations`, `intervals.bootstrap_resamples`) are refused
 (exit 2): a verdict is computed with the registered settings or not at all.
 
 ## The runs (`derive_ledger`; DEFINITIONS.md section 9, condition 4)
 
-The set of runs is taken from the REGISTRATIONS, not from any local file. Every
-run registration whose `registration: run <id> sha256=<hex>` line was ever
-committed to qontinui-dev-notes `ledgers/horizon/STATUS.md` (its git history at
-`--dev-notes-ref`, each line as FIRST committed; seal.registrations
-`DevNotesMirror`) is a candidate, and is cross-checked by a coord by-id read.
-A registration coord serves by id as an empty page (superseded) is read from
-its mirrored body, `ledgers/horizon/registrations/<id>.md` at its first commit,
-verified against that first line's sha256; with none it is UNKNOWN and the
-script refuses. For each run:
+The set of runs is taken from the REGISTRATIONS, not from any local file.
+qontinui-dev-notes is read at the commit its REAL remote's main names (`git
+ls-remote origin refs/heads/main`, then a fetch of that commit; never a local
+ref), and `ledgers/horizon/STATUS.md`'s history there (each line as FIRST
+committed; seal.registrations `DevNotesMirror`) is enumerated: EVERY mirrored
+id's body is read and parsed, and every id whose BODY is a run registration is
+a candidate (`_enumerate`). The kind a line names is a label: a label that is
+not its body's kind is an anomaly, published in verdict.json `anomalies`, and
+the id is enumerated by its body. An id coord reads back absent is an anomaly
+and nothing more (no registration of this tenant stands behind it). A
+registration coord serves by id as an empty page (superseded) is read from its
+mirrored body, `ledgers/horizon/registrations/<id>.md` at the EARLIEST commit
+whose content verifies against its first mirror line's sha256. A superseded run
+whose mirrored body does not verify cannot have its carrying out ruled out: it
+is void and counted, never a refusal of the whole verdict. For each run:
 
 - **Carried out**: its round is published (the drand round time is past) and
   its registration and every registration it names stood then
-  (`seal.registrations.stood_at`): SUPERSEDED_BEFORE is not carried out;
-  UNKNOWN refuses; CORRECTED_UNPROVEN_BEFORE is carried out and void.
-- **Its closing**: every closing registration mirrored in STATUS.md (plus any
-  the local ledger names, read by id) that closes it; the EARLIEST by coord's
-  `created_at` decides. A NIST-seeded closing whose settling read (GitHub's
-  record and the first counting run's attested log, `--settle-artifacts`)
-  shows a verifying mirror decides nothing (its execution is `counted: false`
-  in that sense, from that read alone), and the next closing does; with the
-  read UNKNOWN the run's validity is `unknown`. A closing that was superseded,
-  or posted after round time plus `replay.run_close_weeks`, voids the run. A
-  run carried out with no closing by then is **void** and counted; before then
-  it is open, and condition 4 refuses.
+  (`seal.registrations.stood_at`): SUPERSEDED_BEFORE is not carried out; a
+  failed coord read refuses (UNKNOWN); a named registration read back absent,
+  or superseded with no verifying mirrored body, voids the run;
+  CORRECTED_UNPROVEN_BEFORE is carried out and void. A run with no execution
+  line whose mirror GitHub's activity record shows reached dev-notes main at
+  or after its round's time is not carried out (replay/run.py refuses such a
+  run before anything outcome-revealing).
+- **Its executions**: replay/run.py mirrors an `execution <registration>
+  <execution id> source=<drand|nist>` line to STATUS.md on origin/main before
+  its first agent job. More than one line per source voids the run; a drand
+  execution beside a NIST one is legitimate only when the settling read
+  (GitHub's record) shows a verifying mirror, else void.
+- **Its closing**: every closing registration mirrored in STATUS.md (by body
+  kind, plus any the local ledger names, read by id) that closes it. Any
+  superseded closing of the run voids it (a close is never replaced). Only the
+  closings coord serves are ordered, by coord's `created_at` (never by a
+  committer time); the EARLIEST decides. A NIST-seeded closing whose settling
+  read (GitHub's record and the first counting run's attested log,
+  `--settle-artifacts`) shows a verifying mirror decides nothing, and the next
+  closing does; with no settling read (`no_settling_read`, or `void`) the run
+  is void; with the read UNKNOWN the run's validity is `unknown`. The deciding
+  closing must name the first execution line's id for its beacon source, and is
+  validated (`seal.registrations.validate`) in a Context built from GitHub's
+  settle runs, the attested carried logs, the drand round, and the NIST pulse
+  section 4 selects (`SealInputs`): its void reasons and unchecked items join
+  the run's validity. A closing posted after round time plus
+  `replay.run_close_weeks` voids the run. A run carried out with no closing by
+  then is **void** and counted; before then it is open (void already when a
+  reason voids it), and condition 4 refuses.
 - **Outputs**: located through the local runs ledger (`runs.json`), which is
   only a cache of output file locations, never a source of k or of trust. Every
   output the closing lists must hash on disk; one that does not voids the run.
@@ -141,6 +167,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import hashlib
 import json
 import math
@@ -286,16 +313,19 @@ def _beacon_bytes(beacon: dict) -> bytes | None:
 
 class _Bodies:
     """Registration bodies for the derivation: coord's row by id, else (superseded) the mirrored body at
-    its first commit (seal.registrations.DevNotesMirror.body). Reads are cached; a coord read that fails,
-    or a body neither gives, is UNKNOWN (AnalysisError)."""
+    the earliest commit that verifies against its first mirror line (seal.registrations
+    DevNotesMirror.body). Reads are cached. A coord read that FAILS is UNKNOWN (AnalysisError); an id
+    coord reads as absent, or a superseded one with no verifying mirrored body, is answered (`lookup`), never
+    raised: the derivation decides what that means for the run."""
 
     def __init__(self, reader, mirror):
         self.reader = reader
         self.mirror = mirror
         self._cache: dict[str, dict] = {}
 
-    def get(self, fid: str) -> dict:
-        """`{"body", "created_at" (unix), "superseded_by", "from": "coord" | "mirror"}`."""
+    def lookup(self, fid: str) -> dict:
+        """`{"body", "created_at" (unix), "superseded_by", "from": "coord" | "mirror"}`, or, with no body,
+        `{"body": None, "missing": "absent" | "unverified", "why", "superseded_by"}`."""
         from seal import registrations as R
 
         if fid in self._cache:
@@ -311,23 +341,85 @@ class _Bodies:
             body = self.mirror.body(fid)
             created = self.mirror.committed_at(fid)
             if body is None or created is None:
-                raise AnalysisError(f"registration {fid} reads back superseded by {answer['superseded_by']} and "
-                                    f"no mirrored body verifies against its first mirror line: UNKNOWN "
-                                    f"({'; '.join(getattr(self.mirror, 'notes', [])[-3:])})")
-            got = {"body": body, "created_at": created, "superseded_by": answer["superseded_by"], "from": "mirror"}
+                got = {"body": None, "missing": "unverified", "superseded_by": answer["superseded_by"],
+                       "why": f"it reads back superseded by {answer['superseded_by']} and no mirrored body verifies "
+                              f"against its first mirror line ({'; '.join(getattr(self.mirror, 'notes', [])[-3:])})"}
+            else:
+                got = {"body": body, "created_at": created, "superseded_by": answer["superseded_by"],
+                       "from": "mirror"}
         else:
-            raise AnalysisError(f"registration {fid} reads back absent: UNKNOWN")
+            got = {"body": None, "missing": "absent", "superseded_by": None, "why": "coord reads it back absent"}
         self._cache[fid] = got
         return got
 
     def read(self, fid: str) -> dict:
         """A `CoordFindings.read`-shaped answer that serves a superseded registration's mirrored body
-        (for `names_closure`)."""
+        (for `names_closure`); a registration with no body reads as a row-less answer."""
         from seal import registrations as R
 
-        got = self.get(fid)
+        got = self.lookup(fid)
+        if got["body"] is None:
+            return {"row": None, "superseded_by": got["superseded_by"]}
         return {"row": {"finding_id": fid, "body": got["body"], "created_at": R.utc(got["created_at"])},
                 "superseded_by": got["superseded_by"]}
+
+
+@dataclasses.dataclass
+class SealInputs:
+    """What the derivation reads besides coord and the mirror, for the SEAL.md section 7 checks of each
+    run's closing (`R.validate`) and the settling read of a NIST-seeded run (`R.settle_decision`).
+
+    `github_runs`: GitHub's record of the settle runs (seal.settle.github_settle_runs; None when it could
+    not be read: every check that needs it is unchecked). `attested_log(run, evaluator)`: a settle run's log
+    bytes, only when GitHub's artifact attestation verified for that run's attempt 1 at the evaluator
+    (replay.run.attested_log_reader). `rounds(number)`: the drand round as a pinned mirror serves it, or
+    None. `nist_pulse(round)`: the pulse SEAL.md section 4 selects for that round's time, or None.
+    `mirrored_at(registration)`: when GitHub's activity record shows the run registration's mirror (line
+    and body) reached qontinui-dev-notes main, or None when not read (replay.run.DevNotesOrigin.mirrored).
+    """
+
+    github_runs: list | None = None
+    attested_log: object = None
+    rounds: object = None
+    nist_pulse: object = None
+    mirrored_at: object = None
+
+    def settle(self, registration: str, round_number: int, evaluator: str | None, p: dict) -> dict:
+        from seal import registrations as R
+
+        def attested(run):
+            return None if self.attested_log is None or evaluator is None else self.attested_log(run, evaluator)
+        return R.settle_decision(registration, round_number, evaluator, github_runs=self.github_runs,
+                                 attested_log=attested, p=p)
+
+    def context(self, closing: dict, created_at: float, run_reg: dict, run_created: float, rid: str,
+                p: dict):
+        """The `R.Context` a closing of run `rid` is validated in."""
+        from seal import registrations as R
+
+        evaluator = run_reg.get("evaluator")
+        logs: dict[str, bytes] = {}
+        github = {str(r.get("run_id")): r for r in (self.github_runs or [])}
+        for r in closing.get("settle_runs") or []:
+            carried = r.get("log")
+            g = github.get(str(r.get("run_id")))
+            if carried is None or g is None or self.attested_log is None or evaluator is None:
+                continue
+            data = self.attested_log(g, evaluator)
+            if data is not None:  # the attested bytes are the run's log: a carried log that differs is void
+                logs[carried["sha256"]] = data
+        rounds = {}
+        beacon = closing.get("beacon") or {}
+        if beacon.get("source") == "drand" and self.rounds is not None:
+            got = self.rounds(int(beacon["round"]))
+            if got is not None:
+                rounds[int(beacon["round"])] = got
+        pulse = None
+        if beacon.get("source") == "nist" and self.nist_pulse is not None:
+            pulse = self.nist_pulse(int(run_reg["round"]))
+        return R.Context(created_at=created_at, known={rid: R.Known(run_reg, run_created)}, logs=logs,
+                         rounds=rounds, nist_pulse=pulse, settle_runs=self.github_runs, evaluator=evaluator,
+                         params=p)
 
 
 def _cache_entries(cache: dict | None, registration: str) -> list[dict]:
@@ -342,17 +434,56 @@ def _outputs_dir(cache: dict, entry: dict) -> Path | None:
     return None
 
 
-def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None, now: float | None = None,
-                  params: dict | None = None, settle_check=None) -> dict:
-    """The runs condition 4 reads, derived from the registrations (module doc, "The runs"), in the shape
-    `condition_4` and `verdict` read, already settled (`_settled`, `_derived`).
+def _enumerate(mirror, bodies: _Bodies) -> tuple[dict, dict, list[dict]]:
+    """Every mirrored id, its body parsed: `(runs, closings, anomalies)`, by BODY kind.
 
-    `mirror`: qontinui-dev-notes' STATUS.md history and mirrored bodies (seal.registrations.DevNotesMirror):
-    every run registration whose mirror line was ever committed is a candidate. `reader`: coord's by-id
-    reads. `cache`: the local runs ledger (load_ledger), used ONLY to locate output files and to name
-    closing ids worth a by-id read; no flag of it is read. `settle_check(registration, round, evaluator)`:
-    the settling read of a NIST-seeded run from GitHub (replay.run.default_settle_check); None leaves a
-    NIST closing's settle UNKNOWN (unchecked).
+    The kind a STATUS.md line names is a label: a line labelled otherwise than its body's kind is an
+    anomaly (published), and the id is enumerated by its body. An id coord reads as absent is an anomaly
+    and nothing else (no registration of this tenant stands behind it). A superseded id whose mirrored
+    body does not verify, labelled `run`, is enumerated as a run with no body (void and counted when
+    carried out cannot be ruled out)."""
+    from seal import registrations as R
+
+    runs: dict[str, dict] = {}
+    closings: dict[str, dict] = {}
+    anomalies: list[dict] = []
+    for fid in mirror.ids():
+        label = mirror.first(fid)["kind"]
+        got = bodies.lookup(fid)
+        if got["body"] is None:
+            anomalies.append({"id": fid, "label": label, "anomaly": got["missing"], "why": got["why"]})
+            if got["missing"] == "unverified" and label == "run":
+                runs[fid] = {"reg": None, **got}
+            continue
+        try:
+            reg = R.parse(got["body"])
+        except R.RegistrationError as exc:
+            anomalies.append({"id": fid, "label": label, "anomaly": "unparsed", "why": str(exc)})
+            if label == "run":
+                runs[fid] = {"reg": None, **got, "missing": "unparsed", "why": str(exc)}
+            continue
+        if reg["kind"] != label:
+            anomalies.append({"id": fid, "label": label, "anomaly": "label_mismatch",
+                              "why": f"its STATUS.md line labels it {label}, its body is a {reg['kind']}"})
+        if reg["kind"] == "run":
+            runs[fid] = {"reg": reg, **got}
+        elif reg["kind"] == "closing":
+            closings[fid] = {"reg": reg, **got}
+    return runs, closings, anomalies
+
+
+def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None, now: float | None = None,
+                  params: dict | None = None, inputs: SealInputs | None = None) -> dict:
+    """The runs condition 4 reads, derived from the registrations (module doc, "The runs"), in the shape
+    `condition_4` and `verdict` read, already settled (`_settled`, `_derived`), with `anomalies`.
+
+    `mirror`: qontinui-dev-notes' STATUS.md history and mirrored bodies (seal.registrations.DevNotesMirror)
+    at the commit the real remote's main names: every mirrored id is parsed, and every one whose BODY is a
+    run is a candidate (`_enumerate`). `reader`: coord's by-id reads. `cache`: the local runs ledger
+    (load_ledger), used ONLY to locate output files and to name closing ids worth a by-id read; no flag of
+    it is read. `inputs`: GitHub's settle runs, attested logs, drand rounds, NIST pulses and push times
+    (`SealInputs`); each closing that decides is validated (`R.validate`) in a Context built from them, its
+    void reasons and unchecked items merged into the run's validity.
     """
     from seal import drand
     from seal import registrations as R
@@ -362,31 +493,37 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
     p = params or load_seal_params()
     rp = thresholds["replay"]
     now = time.time() if now is None else now
+    inputs = inputs or SealInputs()
     bodies = _Bodies(reader, mirror)
     S = R.StandingState
-    closings: dict[str, dict] = {}
-    for cid in mirror.ids("closing"):
-        got = bodies.get(cid)
-        try:
-            closings[cid] = {"reg": R.parse(got["body"]), **got}
-        except R.RegistrationError as exc:
-            raise AnalysisError(f"closing {cid} does not parse: {exc}") from exc
+    run_bodies, closings, anomalies = _enumerate(mirror, bodies)
     runs = []
-    for rid in mirror.ids("run"):
-        got = bodies.get(rid)
-        reg = R.parse(got["body"])
-        if reg["kind"] != "run":
-            raise AnalysisError(f"{rid} is mirrored as a run but its body is a {reg['kind']} registration")
-        entry: dict = {"registration": rid, "purpose": reg["purpose"], "round": reg["round"], "counted": True,
+    for rid, rb in run_bodies.items():
+        reg = rb["reg"]
+        entry: dict = {"registration": rid, "purpose": None if reg is None else reg["purpose"],
+                       "round": None if reg is None else reg["round"], "counted": True,
                        "void_reasons": [], "outputs_trusted": False, "scores": None, "calibration": None,
                        "closing_registration": None, "validity": None, "settled": None, "derived": {}}
         runs.append(entry)
-        if got["from"] == "coord" and R.body_sha256(got["body"]) != mirror.sha256(rid):
+        if reg is None:
+            reason = (f"its registration body cannot be verified ({rb['why']}), so its round and arms are unknown; "
+                      "a run whose carrying out cannot be ruled out is void and counted (SEAL.md section 7)")
+            entry.update(carried_out=True, state="void", settled="void_body_unverified", void_reasons=[reason],
+                         validity={"void": [reason], "unchecked": [], "verdict": "void"})
+            continue
+        if rb["from"] == "coord" and R.body_sha256(rb["body"]) != mirror.sha256(rid):
             entry["void_reasons"].append("its body's sha256 differs from its STATUS.md mirror line as first "
                                          "committed (SEAL.md section 7)")
         rt = drand.round_time(reg["round"], p)
         if now < rt:
             entry.update(carried_out=False, state="open", settled="round_not_published")
+            continue
+        lines = mirror.executions(rid)
+        entry["derived"]["executions"] = lines
+        pushed = inputs.mirrored_at(rid) if (inputs.mirrored_at is not None and not lines) else None
+        if pushed is not None and pushed >= rt:
+            # replay/run.py refuses such a run before anything outcome-revealing; no execution line shows it ran.
+            entry.update(carried_out=False, state="void", settled="not_mirrored_before_round")
             continue
         closure = R.names_closure(reg, bodies)
         standings = {rid: R.stood_at(rid, rt, reader)}
@@ -395,46 +532,85 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
         if any(st.state is S.SUPERSEDED_BEFORE for st in standings.values()):
             entry.update(carried_out=False, state="void", settled="not_carried_out")
             continue
-        unknown = [fid for fid, st in standings.items() if st.state is S.UNKNOWN]
+        unknown = [fid for fid, st in standings.items()
+                   if st.state is S.UNKNOWN and not str(st.reason or "").startswith("absent")]
         if unknown:
-            raise AnalysisError(f"whether run {rid}'s registrations {unknown} stood at its round is UNKNOWN")
+            raise AnalysisError(f"whether run {rid}'s registrations {unknown} stood at its round is UNKNOWN "
+                                "(a coord read failed)")
         entry["carried_out"] = True
         for fid, st in standings.items():
             if st.state is S.CORRECTED_UNPROVEN_BEFORE:
                 entry["void_reasons"].append(f"a registration it names ({fid}) was superseded after its round (an "
                                              "earlier correction cannot be ruled out; SEAL.md section 7)")
+            elif st.state is S.UNKNOWN:
+                entry["void_reasons"].append(f"a registration it names ({fid}) reads back absent, so whether it "
+                                             "stood cannot be shown (SEAL.md section 7)")
         for fid, e in closure.items():
             if e["error"]:
                 entry["void_reasons"].append(f"{e['kind']} registration {fid}: {e['error']}")
+            elif e["row"] is None and e["superseded_by"]:
+                entry["void_reasons"].append(f"{e['kind']} registration {fid} it names was superseded and no mirrored "
+                                             "body verifies against its first mirror line, so it cannot be "
+                                             "checked (SEAL.md section 7)")
+        # The execution lines (replay/run.py, before its first agent job): one per beacon source.
+        first_line: dict[str, str] = {}
+        for src in R.BEACON_SOURCES:
+            mine_src = [x for x in lines if x["source"] == src]
+            if mine_src:
+                first_line[src] = mine_src[0]["execution"]
+            if len(mine_src) > 1:
+                entry["void_reasons"].append(f"{len(mine_src)} execution lines of it on the {src} beacon are "
+                                             "mirrored: a run executes once per source (SEAL.md section 2, 3c)")
         due = rt + rp["run_close_weeks"] * WEEK
         hinted = {e.get("closing_registration") for e in _cache_entries(cache, rid) if e.get("closing_registration")}
         for cid in sorted(hinted - set(closings)):
-            got_c = bodies.get(cid)
+            got_c = bodies.lookup(cid)
+            if got_c["body"] is None:
+                anomalies.append({"id": cid, "label": None, "anomaly": got_c["missing"], "why": got_c["why"]})
+                continue
             try:
                 closings[cid] = {"reg": R.parse(got_c["body"]), **got_c}
             except R.RegistrationError as exc:
-                raise AnalysisError(f"closing {cid} does not parse: {exc}") from exc
-        mine = sorted(((c["created_at"], cid, c) for cid, c in closings.items()
-                       if c["reg"].get("kind") == "closing" and c["reg"].get("registration") == rid),
-                      key=lambda t: (t[0], t[1]))
+                anomalies.append({"id": cid, "label": None, "anomaly": "unparsed", "why": str(exc)})
+        mine = [(cid, c) for cid, c in closings.items() if c["reg"].get("registration") == rid]
+        superseded = sorted(cid for cid, c in mine if c["superseded_by"])
+        if superseded:
+            entry["void_reasons"].append(f"closing(s) {superseded} of it were superseded: a run's close is not "
+                                         "replaced (SEAL.md section 7)")
+        # Only coord-served closings are ordered, by coord's created_at; a committer time never orders.
+        served = sorted(((c["created_at"], cid, c) for cid, c in mine if c["from"] == "coord"),
+                        key=lambda t: (t[0], t[1]))
         unchecked: list[str] = []
         kept = []
-        for created, cid, c in mine:
+        nist_decision = None
+        if any(c["reg"]["beacon"]["source"] == "nist" for _, c in mine) or "nist" in first_line:
+            nist_decision = inputs.settle(rid, reg["round"], reg["evaluator"], p)
+            entry["derived"]["settle_read"] = nist_decision
+        reexecuted = "drand" in first_line and "nist" in first_line
+        verifies = bool(nist_decision and nist_decision.get("state") == "read" and nist_decision.get("any_verifies"))
+        if reexecuted and not verifies:
+            entry["void_reasons"].append("it was executed on the drand seed after a NIST execution whose settling read "
+                                         "(GitHub's record) does not show a verifying mirror (SEAL.md section 4)")
+        for created, cid, c in served:
             if c["reg"]["beacon"]["source"] == "nist":
-                decision = settle_check(rid, reg["round"], reg["evaluator"]) if settle_check else None
-                entry["derived"].setdefault("settle_read", decision)
-                if decision is None or decision.get("state") == "unknown":
+                state = (nist_decision or {}).get("state")
+                if state in ("no_settling_read", "void"):
+                    entry["void_reasons"].append(f"closing {cid} is NIST-seeded and has no settling read ({state}: "
+                                                 f"{nist_decision.get('why')}), so the run is void (SEAL.md "
+                                                 "sections 4 and 7)")
+                elif state != "read":
                     unchecked.append(f"closing {cid} is NIST-seeded and its settling read is UNKNOWN "
-                                     f"({(decision or {}).get('why', 'not read')})")
-                elif decision.get("state") == "read" and decision.get("any_verifies"):
+                                     f"({(nist_decision or {}).get('why', 'not read')})")
+                elif nist_decision.get("any_verifies"):
                     entry["derived"].setdefault("not_counted", []).append(cid)
                     continue  # its outputs decide nothing (SEAL.md section 4): the drand re-execution's do
             kept.append((created, cid, c))
         if not kept:
-            if now >= due:
-                entry["void_reasons"].append(f"no closing registration {rp['run_close_weeks']} weeks after its round "
-                                             f"(due {datetime.fromtimestamp(due, tz=timezone.utc).isoformat()}; "
-                                             "SEAL.md section 7)")
+            if now >= due or entry["void_reasons"]:
+                if now >= due:
+                    entry["void_reasons"].append(f"no closing registration {rp['run_close_weeks']} weeks after its "
+                                                 f"round (due {datetime.fromtimestamp(due, tz=timezone.utc).isoformat()}"
+                                                 "; SEAL.md section 7)")
                 entry.update(state="void", settled="void_no_closing_in_time",
                              validity={"void": list(entry["void_reasons"]), "unchecked": unchecked,
                                        "verdict": "void"})
@@ -444,11 +620,18 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
         created, cid, c = kept[0]
         closing = c["reg"]
         entry["closing_registration"] = cid
-        if c["superseded_by"]:
-            entry["void_reasons"].append(f"its first closing {cid} was superseded by {c['superseded_by']}")
+        src = closing["beacon"]["source"]
+        if closing.get("execution") is None or closing.get("execution") != first_line.get(src):
+            entry["void_reasons"].append(f"its closing {cid} names execution {closing.get('execution')}, not the first "
+                                         f"execution line mirrored on the {src} beacon ({first_line.get(src)}) "
+                                         "(SEAL.md section 2, 3c)")
         if created > due:
             entry["void_reasons"].append(f"its first closing {cid} was posted after round time plus "
                                          f"replay.run_close_weeks (SEAL.md section 7)")
+        checked = R.validate(closing, inputs.context(closing, created, reg, rb["created_at"], rid, p))
+        entry["derived"]["closing_validation"] = {"void": list(checked), "unchecked": list(checked.unchecked)}
+        entry["void_reasons"].extend(checked)
+        unchecked.extend(checked.unchecked)
         located = None
         for e in _cache_entries(cache, rid):
             d = _outputs_dir(cache, e)
@@ -492,15 +675,15 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
         elif validity["unchecked"] and validity["verdict"] == "clean":
             validity["verdict"] = "unknown"
         entry["validity"] = validity
-        trusted = outputs_ok and created <= due and not c["superseded_by"]
+        trusted = outputs_ok and created <= due and not c["superseded_by"] and not superseded
         if trusted and entry["scores"]:
             doc = json.loads((d / "scores.json").read_text(encoding="utf-8"))
             beacon = _beacon_bytes(closing["beacon"])
             try:
-                arm_commits = [bodies.get(a["freeze_registration"]) for a in reg["arms"]]
+                arm_commits = [bodies.lookup(a["freeze_registration"]) for a in reg["arms"]]
                 commits = [R.parse(b["body"])["commit"] for b in arm_commits]
                 seed = derive_seed(beacon, commits, rid) if beacon is not None else None
-            except (AnalysisError, R.RegistrationError, KeyError):
+            except (AnalysisError, R.RegistrationError, KeyError, TypeError):
                 seed = None
             if doc.get("executed_commit") != reg["evaluator"]:
                 trusted = False
@@ -517,8 +700,7 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
         entry["settled"] = "void_outputs_mismatch" if problems else ("outputs_verified" if outputs_ok else None)
     return {"schema": RUNS_SCHEMA, "programme": (cache or {}).get("programme"),
             "stop_rules": dict((cache or {}).get("stop_rules") or {}), "_dir": (cache or {}).get("_dir", "."),
-            "_settled": True, "_derived": True, "runs": runs}
-
+            "_settled": True, "_derived": True, "runs": runs, "anomalies": anomalies}
 
 
 # --- condition 4 --------------------------------------------------------------------
@@ -953,6 +1135,8 @@ def verdict(ledger: dict, thresholds: dict, *, snapshots: Path | None = None, g0
         "canonical_comparisons": (permutations in (None, thresholds["replay"]["comparison_permutations"])
                                   and resamples in (None, thresholds["intervals"]["bootstrap_resamples"])),
         "settled": {r["registration"]: r.get("settled") for r in ledger["runs"] if r.get("carried_out")},
+        "anomalies": list(ledger.get("anomalies") or []),
+        "dev_notes_commit": ledger.get("dev_notes_commit"),
         "thresholds_sha256": hashlib.sha256((compare.ROOT / "THRESHOLDS.toml").read_bytes()).hexdigest(),
         "definitions_sha256": hashlib.sha256((compare.ROOT / "DEFINITIONS.md").read_bytes()).hexdigest(),
     }
@@ -961,7 +1145,8 @@ def verdict(ledger: dict, thresholds: dict, *, snapshots: Path | None = None, g0
 
 def status_line(result: dict, closing: str | None = None) -> str:
     run = closing or result.get("closing_registration") or "UNKNOWN"
-    line = f"rsi_verdict: {result['verdict']} arms=g0,g1,g2 run={run}"
+    line = (f"rsi_verdict: {result['verdict']} arms=g0,g1,g2 run={run} "
+            f"dev_notes={result.get('dev_notes_commit') or 'UNKNOWN'}")
     return line if result["reason"] is None else f"{line} reason={result['reason']}"
 
 
@@ -983,6 +1168,8 @@ def render_md(r: dict) -> str:
                       f"interval [{c3['interval'][0]:.4f}, {c3['interval'][1]:.4f}]"]
     elif c3:
         lines += ["", f"Field condition: {c3.get('state')} ({c3.get('why')})"]
+    for a in r.get("anomalies") or []:
+        lines += ["", f"Anomaly: {a.get('id')} ({a.get('anomaly')}): {a.get('why')}"]
     for reg, items in (r.get("unchecked") or {}).items():
         lines += ["", f"Run {reg} reads as void: its validity is unknown, because these checks did not run:"]
         lines += [f"- {item}" for item in items]
@@ -990,13 +1177,63 @@ def render_md(r: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv=None, *, reader=None, mirror=None, settle_check=None) -> int:
+def default_inputs(*, artifacts: Path | None, dev_notes_origin=None, p: dict | None = None) -> SealInputs:
+    """The `SealInputs` the CLI reads: GitHub's settle runs (seal.settle.github_settle_runs, None when
+    unread), the attested logs under `--settle-artifacts` (replay.run.attested_log_reader), the drand round
+    from the pinned mirrors, the NIST pulse SEAL.md section 4 selects, and GitHub's push record of each run
+    registration's mirror (replay.run.DevNotesOrigin). A read that fails gives None: unchecked, never a pass."""
+    from seal import drand, nist, schedule
+    from seal import settle as st
+    from seal.params import load_seal_params
+    from replay import run as rr
+
+    p = p or load_seal_params()
+    try:
+        runs = st.github_settle_runs(token=os.environ.get("GITHUB_TOKEN") or None)
+    except Exception:  # unread: every check that needs it is unchecked
+        runs = None
+
+    def attested(run, evaluator):
+        return rr.attested_log_reader(artifacts, evaluator=evaluator)(run)
+
+    def rounds(number):
+        try:
+            got = drand.fetch_round(number, p)
+        except Exception:
+            return None
+        return got.round_json if got.verified else None
+
+    def pulse(round_number):
+        try:
+            fetch_pulse, fetch_by_time, _ = rr.nist_fetchers(p, drand.default_http_get)
+            return nist.select_pulse(schedule.fallback_pulse_time(round_number, p), fetch_pulse, fetch_by_time, p)
+        except Exception:
+            return None
+
+    def mirrored_at(registration):
+        if dev_notes_origin is None:
+            return None
+        try:
+            m = dev_notes_origin.mirrored(registration)
+        except Exception:
+            return None
+        return m.get("pushed_at") if m.get("state") == "mirrored" else None
+
+    return SealInputs(github_runs=runs, attested_log=attested, rounds=rounds, nist_pulse=pulse,
+                      mirrored_at=mirrored_at)
+
+
+def main(argv=None, *, reader=None, mirror=None, inputs: SealInputs | None = None, now: float | None = None,
+         dev_notes_commit: str | None = None) -> int:
+    """The CLI. `reader`, `mirror`, `inputs`, `now` and `dev_notes_commit` are for tests only: the command
+    line takes no clock, and resolves qontinui-dev-notes against its real remote."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("runs", type=Path, nargs="?",
                     help="the local runs ledger (replay-runs/1): a cache of where outputs are, never a source of "
                          "k or of trust")
-    ap.add_argument("--dev-notes", type=Path, help="qontinui-dev-notes clone: STATUS.md history and mirrored bodies")
-    ap.add_argument("--dev-notes-ref", default="origin/main")
+    ap.add_argument("--dev-notes", type=Path,
+                    help="qontinui-dev-notes clone whose `origin` is the real remote: STATUS.md history and mirrored "
+                         "bodies are read at the commit `git ls-remote origin refs/heads/main` names (fetched)")
     ap.add_argument("--settle-artifacts", type=Path,
                     help="downloaded settle artifacts, for the settling read of a NIST-seeded run")
     ap.add_argument("--out", type=Path, required=True)
@@ -1008,7 +1245,6 @@ def main(argv=None, *, reader=None, mirror=None, settle_check=None) -> int:
     ap.add_argument("--permutations", type=int, help="refused unless it is replay.comparison_permutations")
     ap.add_argument("--resamples", type=int, help="refused unless it is intervals.bootstrap_resamples")
     ap.add_argument("--script-commit")
-    ap.add_argument("--now", type=float, help="the time open runs are aged at (default: the clock)")
     args = ap.parse_args(argv)
     th = compare.load_thresholds()
     if args.permutations is not None and args.permutations != th["replay"]["comparison_permutations"]:
@@ -1021,24 +1257,29 @@ def main(argv=None, *, reader=None, mirror=None, settle_check=None) -> int:
         return 2
     try:
         from seal import registrations as R
+        origin = None
         if mirror is None:
             if args.dev_notes is None:
                 raise AnalysisError("--dev-notes is required: the runs are enumerated from STATUS.md's history")
-            mirror = R.DevNotesMirror(args.dev_notes, ref=args.dev_notes_ref)
+            from replay.run import DevNotesOrigin
+            origin = DevNotesOrigin(args.dev_notes)
+            try:
+                dev_notes_commit, mirror = origin.head()
+            except R.MirrorError as exc:
+                raise AnalysisError(f"qontinui-dev-notes' real remote could not be read: UNKNOWN: {exc}") from exc
         reader = reader or R.CoordFindings()
-        if settle_check is None:
-            from replay.run import default_settle_check
-            settle_check = default_settle_check(args.settle_artifacts)
+        if inputs is None:
+            inputs = default_inputs(artifacts=args.settle_artifacts, dev_notes_origin=origin)
         cache = load_ledger(args.runs) if args.runs else None
-        ledger = derive_ledger(mirror=mirror, reader=reader, thresholds=th, cache=cache, now=args.now,
-                               settle_check=settle_check)
+        ledger = derive_ledger(mirror=mirror, reader=reader, thresholds=th, cache=cache, now=now, inputs=inputs)
         pins = json.loads(args.pins.read_text(encoding="utf-8")) if args.pins else None
         result = verdict(ledger, th, snapshots=args.snapshots, g0_instant=args.g0_instant,
-                         g2_instant=args.g2_instant, pins=pins, now=args.now)
+                         g2_instant=args.g2_instant, pins=pins, now=now)
     except AnalysisError as exc:
         print(f"replay.verdict: {exc}")
         return 2
     result["script_commit"] = args.script_commit
+    result["dev_notes_commit"] = dev_notes_commit
     result["status_line"] = status_line(result, args.closing_registration)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "verdict.json").write_text(json.dumps(result, sort_keys=True, indent=2, default=str) + "\n",
@@ -1046,7 +1287,6 @@ def main(argv=None, *, reader=None, mirror=None, settle_check=None) -> int:
     (args.out / "verdict.md").write_text(render_md(result), encoding="utf-8")
     print(result["status_line"])
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

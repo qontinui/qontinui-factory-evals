@@ -265,6 +265,8 @@ def test_touches_tests_reads_quoted_and_renamed_paths():
     ("evil.pth", b"import os\n"),
     (".cargo/config.toml", b"[alias]\ntest = 'check'\n"),
     (".pytest.ini", b"[pytest]\naddopts = --co\n"),
+    ("pytest.toml", b"[pytest]\naddopts = ['--co']\n"),
+    ("sub/.pytest.toml", b"[pytest]\naddopts = ['--co']\n"),
     ("build.rs", b"fn main() {}\n"),
     ("crates/x/build.rs", b"fn main() {}\n"),
     ("pytest.py", b"def main(): pass\n"),
@@ -500,6 +502,73 @@ def test_a_pytest_entry_point_passes_only_with_a_passed_test_in_the_scorers_juni
                               b"</testsuites>") == 1
     assert score.junit_passed(b"<testsuite/>") == 0 and score.junit_passed(None) is None
     assert score.junit_passed(b"not xml") is None
+
+
+def test_pytest_reads_only_the_scorers_config_file_with_the_heads_options_merged(tmp_path):
+    """A10: every pytest run gets `-c <the scorer's file>` (outside the tree), `--rootdir` the tree and
+    `--confcutdir`; the head's options (found as pytest finds them) are merged into that file, a `paths`
+    option made absolute."""
+    tree = tmp_path / "t"
+    (tree / "pkg" / "src").mkdir(parents=True)
+    (tree / "pkg" / "tests").mkdir(parents=True)
+    (tree / "pkg" / "src" / "mod.py").write_text("VALUE = 7\n")
+    (tree / "pkg" / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\naddopts = '--strict-markers'\nmarkers = ['slow: a slow test']\n"
+        "pythonpath = ['src']\n")
+    (tree / "pkg" / "tests" / "test_m.py").write_text(
+        "import pytest\nimport mod\n\n\n@pytest.mark.slow\ndef test_m():\n    assert mod.VALUE == 7\n")
+    (tree / "setup.cfg").write_text("[tool:pytest]\naddopts = -k never_matches\n")  # farther up: not read
+    data, confcut = score.scorer_pytest_config(tree, "pkg/tests/test_m.py", "/work")
+    text = data.decode()
+    assert "# head configuration: pkg/pyproject.toml" in text and confcut == "/work/pkg"
+    assert "addopts = --strict-markers" in text and "slow: a slow test" in text and "/work/pkg/src" in text
+    assert "never_matches" not in text
+    assert score.head_pytest_config(tree, "tests/none.py") == ("setup.cfg", {"addopts": "-k never_matches"})
+    empty = tmp_path / "e"
+    (empty / "tests").mkdir(parents=True)
+    data, confcut = score.scorer_pytest_config(empty, "tests/test_x.py", "/work")
+    assert data.decode().endswith("[pytest]\n") and confcut == "/work"
+    # Run for real: the merged markers, strictness and pythonpath hold, and the tree's own files are not read.
+    runs = local().run(tree, [{"kind": "pytest", "path": "pkg/tests/test_m.py", "noconftest": True}], 120)
+    assert runs[0]["exit"] == 0 and runs[0]["junit_passed"] == 1, runs
+    cmd = runs[0]["command"]
+    config = Path(cmd[cmd.index("-c") + 1])
+    assert tree.resolve() not in config.parents and f"--rootdir={tree.resolve()}" in cmd
+    assert not config.exists()  # the scorer's file is removed with its junit directory
+    # A pytest.toml the head holds in the entry's directory decides over the pyproject above it.
+    (tree / "pkg" / "tests" / "pytest.toml").write_text("[pytest]\naddopts = ['-p', 'no:randomly']\n")
+    source, opts = score.head_pytest_config(tree, "pkg/tests/test_m.py")
+    assert source == "pkg/tests/pytest.toml" and opts == {"addopts": ["-p", "no:randomly"]}
+    assert score.is_protected_path("pkg/tests/pytest.toml") and score.is_protected_path(".pytest.toml")
+
+
+def test_the_container_reads_the_scorers_pytest_config_from_a_read_only_mount(tmp_path, monkeypatch):
+    tree = tmp_path / "holder" / "tree"
+    (tree / "tests").mkdir(parents=True)
+    (tree / "tests" / "test_x.py").write_text("def test_x():\n    pass\n")
+    (tree / "tox.ini").write_text("[pytest]\nmarkers =\n    slow: slow\n")
+    seen = {}
+
+    class FakeProc:
+        returncode = 1
+
+        def __init__(self, argv, **kw):
+            seen["argv"] = argv
+            mount = next(a for a in argv if a.endswith(f":{score.PYTEST_CONFIG_MOUNT}:ro"))
+            host = mount[len("--volume="):-len(f":{score.PYTEST_CONFIG_MOUNT}:ro")]
+            seen["config"] = (Path(host) / "pytest.ini").read_text()
+
+        def communicate(self, timeout=None):
+            return "", None
+
+    monkeypatch.setattr(score.subprocess, "Popen", FakeProc)
+    ex = score.DockerExecutor(image="ghcr.io/x/y@sha256:" + "a" * 64)
+    ex.run(tree, [{"kind": "pytest", "path": "tests/test_x.py"}], 30)
+    argv = seen["argv"]
+    assert argv[argv.index("-c") + 1] == f"{score.PYTEST_CONFIG_MOUNT}/pytest.ini"
+    assert "--rootdir=/work" in argv and "--confcutdir=/work" in argv
+    assert "# head configuration: tox.ini" in seen["config"] and "slow: slow" in seen["config"]
+    assert not any(p.name.endswith("-pytest") for p in (tmp_path / "holder").iterdir())  # removed after
 
 
 def test_the_reference_patch_of_a_task_whose_landing_change_touched_setup_cfg_scores_pass(tmp_path):

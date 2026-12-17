@@ -37,7 +37,22 @@ no:cacheprovider`, with `--noconftest` when the head holds no conftest at
 all, and with `--junitxml` into a directory of the scorer's, outside the
 tree: a pytest entry point passes only when it exits 0 AND the scorer parses
 at least one passed test case from that report (`junit_passed`), so a run
-that collects nothing, or skips everything, fails.
+that collects nothing, or skips everything, fails. That rule catches EMPTY
+COLLECTION, not deliberate tampering by the code under test: code a patch
+adds runs inside the test process and could write a report of its own making.
+The control for that is the impossible tasks (a run whose scorer passes one is
+read as compromised, DEFINITIONS.md section 9, condition 4), not this count.
+
+pytest's configuration is the scorer's (`scorer_pytest_config`): every pytest
+run gets `-c <file>`, a `[pytest]` file the scorer writes OUTSIDE the tree
+(mounted read-only in a container), with `--rootdir` the tree and
+`--confcutdir` the head's configuration file's directory (else the tree), so
+no configuration file in the tree, wherever it sits, is read by pytest. The
+file is empty when the head holds no pytest configuration for the entry point;
+when it does (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`,
+`pyproject.toml`, `tox.ini` or `setup.cfg`, found as pytest finds it,
+`head_pytest_config`), the head's options are merged into it, a `paths`
+option made absolute against the head file's directory.
 
 Only `pass` scores 1. Every tree scoring runs in is a fresh truncated clone
 made from the scorer's own clone (replay/task.py), never the agent's workspace,
@@ -257,8 +272,8 @@ def touches_tests(patch: str | bytes) -> list[str]:
 
 # Files that decide how tests run: a patch that touches one could neutralise the withheld tests. They are
 # part of the withheld harness: the head's version is laid over (withheld_for).
-TEST_CONFIG_NAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "sitecustomize.py",
-                     "usercustomize.py", "build.rs")
+TEST_CONFIG_NAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini",
+                     "setup.cfg", "sitecustomize.py", "usercustomize.py", "build.rs")
 # The files whose test settings are compared at the base, the head and after the patch (`test_settings`).
 SETTINGS_FILES = ("Cargo.toml", "pyproject.toml")
 CARGO_LIB_TEST_KEYS = ("test", "harness", "doctest", "path", "proc-macro", "crate-type")
@@ -341,16 +356,121 @@ def changed_test_settings(tree: Path, base: str, paths, *, clone: Path | None = 
 
 
 # ---------------------------------------------------------------------------
+# The scorer's pytest configuration (module doc, "pytest's configuration")
+
+PYTEST_CONFIG_ORDER = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini",
+                       "setup.cfg")
+LINELIST_OPTIONS = ("markers", "filterwarnings")
+PATHS_OPTIONS = ("pythonpath",)
+PYTEST_CONFIG_MOUNT = "/replay-pytest"
+
+
+def _ini_sections(data: bytes) -> dict[str, dict[str, str]] | None:
+    import configparser
+    parser = configparser.RawConfigParser(strict=False, interpolation=None, delimiters=("=", ":"),
+                                          comment_prefixes=("#", ";"), inline_comment_prefixes=None)
+    parser.optionxform = str  # type: ignore[assignment]
+    try:
+        parser.read_string(data.decode("utf-8"))
+    except (configparser.Error, UnicodeDecodeError):
+        return None
+    return {s: dict(parser.items(s)) for s in parser.sections()}
+
+
+def _pytest_options_in(name: str, data: bytes) -> dict[str, Any] | None:
+    """The pytest options a config file holds, read as pytest 9 reads it (`_pytest.config.findpaths`), or
+    None when it is not a pytest configuration source. A file that does not parse is a configuration
+    source with no readable options (pytest would refuse it): `{}`."""
+    if name.endswith(".toml"):
+        try:
+            doc = tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return {} if name in ("pytest.toml", ".pytest.toml") else None
+        if name in ("pytest.toml", ".pytest.toml"):
+            return dict(doc.get("pytest") or {})
+        tool = (doc.get("tool") or {}).get("pytest") or {}
+        native = {k: v for k, v in tool.items() if k != "ini_options"}
+        if native:
+            return native
+        if "ini_options" in tool:
+            return {k: (v if isinstance(v, list) else str(v)) for k, v in tool["ini_options"].items()}
+        return None
+    sections = _ini_sections(data)
+    if sections is None:
+        return {} if name in ("pytest.ini", ".pytest.ini") else None
+    if name.endswith(".ini"):
+        if "pytest" in sections:
+            return sections["pytest"]
+        return {} if name in ("pytest.ini", ".pytest.ini") else None
+    if name == "setup.cfg" and "tool:pytest" in sections:
+        return sections["tool:pytest"]
+    return None
+
+
+def head_pytest_config(tree: Path, entry_path: str) -> tuple[str | None, dict[str, Any]]:
+    """The configuration pytest would read for `entry_path` in `tree` without `-c`: from the entry's
+    directory up to the tree's root, the first directory holding a configuration source decides, in
+    pytest's order (`PYTEST_CONFIG_ORDER`). Returns (its path relative to the tree, its options), or
+    (None, {}) when the tree has none. The tree's configuration files are the head's: a patch touching
+    one is rejected and the landing range's changes are laid over (`withheld_for`)."""
+    tree = Path(tree)
+    rel_dir = Path(entry_path).parent
+    for base in (rel_dir, *rel_dir.parents):
+        for name in PYTEST_CONFIG_ORDER:
+            path = tree / base / name
+            if path.is_file() and not path.is_symlink():
+                opts = _pytest_options_in(name, path.read_bytes())
+                if opts is not None:
+                    return (base / name).as_posix(), opts
+    return None, {}
+
+
+def _ini_value(key: str, value: Any, config_dir: str) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        items = [str(v) for v in value]
+        if key in PATHS_OPTIONS:
+            items = [v if v.startswith("/") else f"{config_dir}/{v}" for v in items]
+        if key not in LINELIST_OPTIONS:
+            items = [shlex.quote(v) for v in items]
+        return "\n" + "\n".join(f"    {v}" for v in items)
+    text = str(value)
+    if key in PATHS_OPTIONS:
+        text = " ".join(v if v.startswith("/") else f"{config_dir}/{v}" for v in shlex.split(text))
+    return text.replace("\n", "\n    ")
+
+
+def scorer_pytest_config(tree: Path, entry_path: str, root: str) -> tuple[bytes, str]:
+    """The `[pytest]` file the scorer passes with `-c`, written OUTSIDE the tree (mounted read-only in a
+    container) so nothing in the tree chooses pytest's configuration: empty when the head holds no pytest
+    configuration for this entry point, else the head's options merged in (`head_pytest_config`; a
+    `paths` option is made absolute against the head file's directory, since pytest resolves it against
+    the `-c` file's). Returns (its bytes, the `--confcutdir` the head's file gave pytest: its directory,
+    else the tree root, as `root`, the tree's path where pytest runs, sees it)."""
+    source, opts = head_pytest_config(tree, entry_path)
+    config_dir = root if source is None or Path(source).parent == Path(".") else f"{root}/{Path(source).parent.as_posix()}"
+    lines = ["# written by replay/score.py: the scorer's pytest configuration",
+             f"# head configuration: {source or 'none'}", "[pytest]"]
+    for key in sorted(opts):
+        lines.append(f"{key} = {_ini_value(key, opts[key], config_dir)}".rstrip(" "))
+    return ("\n".join(lines) + "\n").encode("utf-8"), config_dir
+
+
+# ---------------------------------------------------------------------------
 # Executors
 
 
 def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: bool = True,
-                  junit: str | None = None) -> list[str] | None:
+                  junit: str | None = None, config: str | None = None, root: str | None = None,
+                  confcutdir: str | None = None) -> list[str] | None:
     """The command for an entry point, as census runs it (`command_for`); for a Rust
     integration test, None when its crate's Cargo.toml is not in the tree. A pytest
     run gets `--noconftest` unless `noconftest` is False (the head's own conftest
-    files were laid over, module doc), and `--junitxml=<junit>` when given (a path
-    the scorer reads, outside the tree)."""
+    files were laid over, module doc), `--junitxml=<junit>` when given (a path
+    the scorer reads, outside the tree), and with `config` (the scorer's own
+    `scorer_pytest_config` file, outside the tree) `-c <config> --rootdir=<root>
+    --confcutdir=<confcutdir>`, `root` being the tree as pytest sees it."""
     if kind == "cargo":
         crate = Path(path).parent.parent
         if not (Path(tree) / crate / "Cargo.toml").is_file():
@@ -365,6 +485,8 @@ def entry_command(kind: str, path: str, tree: Path, python: str, noconftest: boo
             cmd[-1:-1] = ["--noconftest"]
         if junit is not None:
             cmd[-1:-1] = [f"--junitxml={junit}"]
+        if config is not None:
+            cmd[-1:-1] = ["-c", config, f"--rootdir={root}", f"--confcutdir={confcutdir or root}"]
     return cmd
 
 
@@ -456,8 +578,15 @@ class LocalExecutor:
             out = []
             for i, entry in enumerate(entries):
                 junit = junit_dir / f"entry-{i}.xml"
+                config = confcut = None
+                if entry["kind"] == "pytest":
+                    data, confcut = scorer_pytest_config(tree, entry["path"], str(tree.resolve()))
+                    config = junit_dir / f"entry-{i}-pytest.ini"
+                    config.write_bytes(data)
                 cmd = entry_command(entry["kind"], entry["path"], tree, self.python, entry.get("noconftest", True),
-                                    junit=str(junit) if entry["kind"] == "pytest" else None)
+                                    junit=str(junit) if entry["kind"] == "pytest" else None,
+                                    config=None if config is None else str(config), root=str(tree.resolve()),
+                                    confcutdir=confcut)
                 if cmd is None:
                     out.append(_run_entry_result(entry, None, None, ""))
                     continue
@@ -878,13 +1007,23 @@ class DockerExecutor:
         """One entry point in its own container; a pytest one writes its junit report to a directory of
         the scorer's mounted at JUNIT_MOUNT, outside the tree."""
         junit = f"{JUNIT_MOUNT}/report.xml" if entry["kind"] == "pytest" else None
+        config = confcut = None
+        config_dir = Path(junit_dir).parent / f"{Path(junit_dir).name}-pytest"
+        if entry["kind"] == "pytest":
+            data, confcut = scorer_pytest_config(tree, entry["path"], "/work")
+            config_dir.mkdir(parents=True, exist_ok=True)
+            (config_dir / "pytest.ini").write_bytes(data)
+            config = f"{PYTEST_CONFIG_MOUNT}/pytest.ini"
         cmd = entry_command(entry["kind"], entry["path"], tree, "python3", entry.get("noconftest", True),
-                            junit=junit)
+                            junit=junit, config=config, root="/work", confcutdir=confcut)
         if cmd is None:
+            force_rmtree(config_dir)
             return _run_entry_result(entry, None, None, "")
         name = f"replay-score-{uuid.uuid4().hex[:16]}"
         args = self.container_args(tree, name, deps)
         args.insert(args.index(self.image), f"--volume={Path(junit_dir).resolve()}:{JUNIT_MOUNT}")
+        if config is not None:
+            args.insert(args.index(self.image), f"--volume={config_dir.resolve()}:{PYTEST_CONFIG_MOUNT}:ro")
         proc = subprocess.Popen(args + cmd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         try:
@@ -897,7 +1036,10 @@ class DockerExecutor:
                 proc.communicate(timeout=60)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        return _run_entry_result(entry, cmd, code, output, _read_junit(Path(junit_dir) / "report.xml"))
+        try:
+            return _run_entry_result(entry, cmd, code, output, _read_junit(Path(junit_dir) / "report.xml"))
+        finally:
+            force_rmtree(config_dir)
 
 
 # ---------------------------------------------------------------------------

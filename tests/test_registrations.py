@@ -532,9 +532,10 @@ NIST_BEACON = dict(source="nist", pulse_index=2054216, output_value="aa" * 64, c
 
 
 def _settle_log(run_id: int, rnd: int, *, any_verifies: bool, registration: str = RUN_ID, sha: str = EVAL,
-                ref: str = "refs/tags/evaluator-1") -> bytes:
+                ref: str = "refs/tags/evaluator-1", attempt: str = "1") -> bytes:
     return json.dumps({"mode": "settle", "registration": registration, "round": rnd, "any_verifies": any_verifies,
-                       "github": {"github_run_id": str(run_id), "github_sha": sha, "github_ref": ref}}).encode()
+                       "github": {"github_run_id": str(run_id), "github_run_attempt": attempt, "github_sha": sha,
+                                  "github_ref": ref}}).encode()
 
 
 def _settle_entry(run_id: int, started: float, rnd: int, log: bytes, **change) -> dict:
@@ -647,8 +648,10 @@ def test_github_settle_run_reads_the_inputs_from_the_run_name():
     api = {"id": 77, "head_sha": EVAL, "run_started_at": "2026-12-16T00:00:05Z", "created_at": "2026-12-16T00:00:00Z",
            "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "display_title": title}
     got = R.github_settle_run(api)
+    # started_at is GitHub's created_at (the dispatch time a re-run does not move), never run_started_at.
     assert (got["run_id"], got["mode"], got["registration"], got["round"], got["head_sha"], got["conclusion"],
-            got["started_at"]) == (77, "settle", RUN_ID, 6708597, EVAL, "success", "2026-12-16T00:00:05Z")
+            got["started_at"], got["run_started_at"]) == (77, "settle", RUN_ID, 6708597, EVAL, "success",
+                                                          "2026-12-16T00:00:00Z", "2026-12-16T00:00:05Z")
     for bad in (dict(api, display_title=title + " "), dict(api, display_title="Settle"),
                 dict(api, event="push"), dict(api, display_title=title.replace("settle ", "settle  "))):
         assert R.github_settle_run(bad)["mode"] is None  # unreadable, never guessed
@@ -672,6 +675,71 @@ def test_settle_decision_reads_githubs_first_counting_run():
                              p=P)["state"] == "unknown"
     assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[], attested_log=lambda r: None,
                              p=P)["state"] == "no_settling_read"
+
+
+def test_a_run_at_another_commit_is_set_aside_before_its_inputs_are_read():
+    """A8: a run GitHub recorded at another commit never counts and never makes the decision UNKNOWN,
+    even with a title that does not parse; one AT the evaluator whose title does not parse, created no
+    later than the first counting run, voids the close (never UNKNOWN)."""
+    run, _ = run_reg()
+    rnd = run["round"]
+    open_, _ = schedule.settle_window(rnd, P)
+    good = _settle_log(4, rnd, any_verifies=False)
+    counting = _gh(_settle_entry(4, open_ + 60, rnd, good))
+    foreign = dict(_gh(_settle_entry(3, open_ + 10, rnd, good)), head_sha="f" * 40, mode=None, registration=None,
+                   round=None)
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[foreign, counting], attested_log=lambda r: good, p=P)
+    assert d["state"] == "read" and d["run_id"] == 4
+    unparsed = dict(foreign, head_sha=EVAL)
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[unparsed, counting], attested_log=lambda r: good, p=P)
+    assert d["state"] == "void" and "['3']" in d["why"]
+    # The closing that carries such a run is void, not unknown.
+    log3 = _settle_log(3, rnd, any_verifies=False)
+    entry3 = dict(_settle_entry(3, open_ + 10, rnd, log3, mode=None, registration=None, round=None),
+                  log=None, attestation=None)
+    reg, ctx, _, _ = _nist_close(runs=[entry3, _settle_entry(4, open_ + 60, rnd, good)],
+                                 logs={hashlib.sha256(good).hexdigest(): good})
+    out = R.validate(reg, ctx)
+    assert out.verdict == "void" and any("which run decides cannot be shown" in r for r in out)
+    # A run created after the first counting run decides nothing either way.
+    later = dict(unparsed, started_at=iso(open_ + 600))
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[later, counting], attested_log=lambda r: good, p=P)
+    assert d["state"] == "read"
+
+
+def test_a_re_run_attempt_is_never_the_read():
+    """A6: GitHub's record is read as attempt 1 (seal.settle.github_settle_runs); a run whose record is a
+    later attempt is unreadable, and a log written by a later attempt is not the run's read."""
+    run, _ = run_reg()
+    rnd = run["round"]
+    open_, _ = schedule.settle_window(rnd, P)
+    good = _settle_log(4, rnd, any_verifies=False)
+    counting = _gh(_settle_entry(4, open_ + 60, rnd, good))
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[dict(counting, run_attempt=2)],
+                          attested_log=lambda r: good, p=P)
+    assert d["state"] == "void"
+    second = _settle_log(4, rnd, any_verifies=False, attempt="2")
+    d = R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[dict(counting, run_attempt=1)],
+                          attested_log=lambda r: second, p=P)
+    assert d["state"] == "unknown" and "attempt '2'" in d["why"]
+    # Runs are ordered and windowed by GitHub's created_at (`started_at`), not by when an attempt started.
+    api = {"id": 5, "head_sha": EVAL, "created_at": iso(open_ - 30), "run_started_at": iso(open_ + 30),
+           "run_attempt": 1, "status": "completed", "conclusion": "success", "event": "workflow_dispatch",
+           "display_title": f"settle-dispatch mode=settle registration={RUN_ID} round={rnd} role= week_start="}
+    assert R.settle_decision(RUN_ID, rnd, EVAL, github_runs=[R.github_settle_run(api)],
+                             attested_log=lambda r: good, p=P)["state"] == "no_settling_read"
+
+
+def test_a_closing_carries_githubs_values_verbatim():
+    """A9: a value GitHub's record does not give stays None in the closing, and compares equal only to None."""
+    assert R.settle_run_differences({"mode": None, "registration": None, "round": None, "head_sha": EVAL,
+                                     "started_at": iso(G0)},
+                                    {"mode": None, "registration": None, "round": None, "head_sha": EVAL,
+                                     "started_at": iso(G0)}) == []
+    assert R.settle_run_differences({"mode": "settle", "registration": None, "round": None, "head_sha": EVAL,
+                                     "started_at": iso(G0)},
+                                    {"mode": None, "registration": None, "round": None, "head_sha": EVAL,
+                                     "started_at": iso(G0)})
 
 
 def test_the_first_counting_settle_run_decides_and_a_verified_drand_read_voids_the_nist_outputs():
@@ -812,8 +880,63 @@ def test_mirror_files_publish_the_line_and_the_body_read_back_at_their_first_com
     _publish(repo2, {R.STATUS_PATH: files[R.STATUS_PATH], f"ledgers/horizon/registrations/{F0}.md": body + "x"})
     commit2("bad")
     m2 = R.DevNotesMirror(repo2, ref="main")
-    assert m2.body(F0) is None and any("does not hash" in n for n in m2.notes)
+    assert m2.body(F0) is None and any("hashes to its first mirror line's sha256" in n for n in m2.notes)
     assert R.DevNotesMirror(repo2, ref="main").body(CLOSE_ID) is None  # never mirrored
+
+
+def test_the_body_is_the_earliest_commit_that_verifies_not_only_the_first(tmp_path):
+    """A5: a body first committed with other bytes, then corrected to the bytes the first mirror line
+    carries, reads at the correction; a later rewrite to other bytes changes nothing."""
+    title, body = R.build_definitions(C1, {"DEFINITIONS.md": H, "THRESHOLDS.toml": H, "SEAL.md": H})
+    files = R.mirror_files("definitions", F0, title, body)
+    path = f"ledgers/horizon/registrations/{F0}.md"
+    repo, commit = _notes_repo(tmp_path)
+    _publish(repo, {R.STATUS_PATH: files[R.STATUS_PATH], path: body + "x"})
+    commit("bad bytes first")
+    (repo / path).write_bytes(body.encode("utf-8"))
+    commit("corrected")
+    fixed = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    (repo / path).write_bytes((body + "later\n").encode("utf-8"))
+    commit("rewritten after")
+    m = R.DevNotesMirror(repo, ref="main")
+    assert m.body(F0) == body and m.body_commit(F0) == fixed
+    assert any("the earliest that does" in n for n in m.notes)
+
+
+def test_execution_lines_are_read_from_the_mirror_history(tmp_path):
+    repo, commit = _notes_repo(tmp_path)
+    one = R.execution_mirror_line(RUN_ID, "a" * 32, "nist")
+    two = R.execution_mirror_line(RUN_ID, "b" * 32, "drand")
+    _publish(repo, {R.STATUS_PATH: one})
+    commit("one")
+    _publish(repo, {R.STATUS_PATH: two})
+    commit("two")
+    _publish(repo, {R.STATUS_PATH: R.execution_mirror_line(CLOSE_ID, "c" * 32, "drand")})
+    commit("other")
+    got = R.DevNotesMirror(repo, ref="main").executions(RUN_ID)
+    assert [(x["execution"], x["source"]) for x in got] == [("a" * 32, "nist"), ("b" * 32, "drand")]
+    assert R.parse_execution_line(one) == {"registration": RUN_ID, "execution": "a" * 32, "source": "nist"}
+    with pytest.raises(R.RegistrationError):
+        R.execution_mirror_line(RUN_ID, "a" * 32, "other")
+
+
+def test_resolve_remote_main_reads_the_remote_never_a_local_ref(tmp_path):
+    remote, commit = _notes_repo(tmp_path / "remote")
+    _publish(remote, {R.STATUS_PATH: "x"})
+    commit("one")
+    head = subprocess.run(["git", "-C", str(remote), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+    _publish(remote, {R.STATUS_PATH: "y"})
+    commit("two")
+    newer = subprocess.run(["git", "-C", str(remote), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert newer != head
+    # The clone's origin/main still names the old commit; the remote's main is what is read, fetched.
+    assert R.resolve_remote_main(clone) == newer
+    assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", newer]).returncode == 0
+    subprocess.run(["git", "-C", str(clone), "remote", "set-url", "origin", str(tmp_path / "nowhere")], check=True)
+    with pytest.raises(R.MirrorError):
+        R.resolve_remote_main(clone)
 
 
 def test_list_by_key_sends_no_topic_and_reads_only_live_heads():

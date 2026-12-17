@@ -210,7 +210,14 @@ instant_example_offset_g0 = 450981
 
      Among the runs under one definitions registration, the earliest
      registration per purpose counts, whatever its arms, and a later one is
-     not run. The one exception is the calibration, which may be registered
+     not run. Which is earliest is judged at each run's own round, among the
+     registrations of its purpose that were standing then and whose mirror
+     (step 3c) had reached qontinui-dev-notes `main` by then, as GitHub's
+     repository activity record for that `main` shows, ordered by coord's
+     `created_at`; one whose own round came first is judged at that round,
+     and once it has taken its purpose it is ahead of every later round. So
+     a later supersession or a late mirror never changes a run's rank, and a
+     rank that cannot be read leaves the run's validity unknown. The one exception is the calibration, which may be registered
      again on a new run, up to `replay.max_calibration_runs` in all
      (`THRESHOLDS.toml`). A registration that is void still counts: it spends
      its purpose, and a verdict that needed it reads `unknown`, with reason

@@ -1128,18 +1128,51 @@ def test_execute_once_refuses_when_coord_cannot_show_this_is_the_first_execution
     assert not (tmp_path / "out").exists() and not (tmp_path / "ledger").exists()
 
 
+_HOLD_LOCK = """
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+from replay import run as rr
+with rr.ledger_lock(sys.argv[2]):
+    print("held", flush=True)
+    sys.stdin.readline()  # held until told to go
+    if sys.argv[3] == "die":
+        os._exit(9)  # dies holding it: the OS releases the lock, nothing is left to recover
+"""
+
+
 def test_the_ledger_lock_is_exclusive(tmp_path):
+    """A7: an OS lock on a lock file that is never deleted; the pid/host/time it holds are diagnostics."""
     ledger = tmp_path / "runs.json"
+    lock = tmp_path / "runs.json.lock"
     with rr.ledger_lock(ledger):
-        assert (tmp_path / "runs.json.lock").is_file()
+        assert lock.is_file()
         with pytest.raises(rr.Refused, match="ledger_locked"):
             with rr.ledger_lock(ledger, timeout=0.1):
                 pass
-    assert not (tmp_path / "runs.json.lock").exists()
-    (tmp_path / "runs.json.lock").write_text("held")  # a writer holding it: an update waits, then refuses
-    with pytest.raises(rr.Refused, match="ledger_locked"):
-        with rr.ledger_lock(ledger, timeout=0.1):
-            pass
+    assert lock.is_file()  # never deleted, so no writer can remove a lock another holds
+    lock.write_text("held")  # content decides nothing: the file is not held
+    with rr.ledger_lock(ledger, timeout=0.1):
+        doc = json.loads(lock.read_text())
+        assert {"pid", "host", "time"} <= set(doc) and doc["pid"] == __import__("os").getpid()
+
+
+@pytest.mark.parametrize("ending", ["release", "die"])
+def test_another_process_holding_the_ledger_lock_blocks_until_it_exits(tmp_path, ending):
+    ledger = tmp_path / "runs.json"
+    holder = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(Path(rr.__file__).parents[1]), str(ledger),
+                               ending], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        with pytest.raises(rr.Refused, match="ledger_locked"):
+            with rr.ledger_lock(ledger, timeout=0.2):
+                pass
+        holder.stdin.write("go\n")
+        holder.stdin.flush()
+        holder.wait(timeout=30)
+    finally:
+        holder.kill()
+    with rr.ledger_lock(ledger, timeout=5):  # released by the OS, whether it released or died
+        pass
 
 
 def test_a_failure_in_the_tail_still_closes_the_entry_void(world, tmp_path, monkeypatch):
@@ -1155,7 +1188,8 @@ def test_a_failure_in_the_tail_still_closes_the_entry_void(world, tmp_path, monk
     (entry,) = doc["runs"]
     assert entry["finished"] and entry["state"] == "void" and entry["outputs_trusted"] is False
     assert [x["event"] for x in doc["executions"]] == ["armed", "closed"]
-    assert not (tmp_path / "ledger" / "runs.json.lock").exists()
+    with rr.ledger_lock(tmp_path / "ledger" / "runs.json", timeout=0.1):  # released (the file is never deleted)
+        pass
 
 
 @pytest.mark.parametrize("result", [{"exit": 0}, {"exit": 0, "server_tool_use": 0, "result_readable": False}])
@@ -1588,31 +1622,6 @@ def test_dev_notes_origin_pushes_the_execution_line_and_reads_it_back(world, tmp
 # --- round 3: the runs ledger lock and closing (A12) ---------------------------------------------------
 
 
-def test_a_stale_ledger_lock_is_recovered_with_a_note(tmp_path):
-    import socket
-    ledger = tmp_path / "runs.json"
-    lock = tmp_path / "runs.json.lock"
-    rr.LOCK_NOTES.clear()
-    lock.write_text(json.dumps({"pid": 999999, "host": socket.gethostname(), "time": 0.0 + 10 ** 10}))
-    with rr.ledger_lock(ledger, timeout=0.2, alive=lambda pid: False, clock=lambda: 10.0 ** 10):
-        doc = json.loads(lock.read_text())
-        assert doc["host"] == socket.gethostname() and "pid" in doc and "time" in doc
-    assert any("its holder, pid 999999 on this host, is dead" in n for n in rr.LOCK_NOTES)
-    lock.write_text(json.dumps({"pid": 1, "host": "another-host", "time": 1000.0}))
-    with rr.ledger_lock(ledger, timeout=0.2, alive=lambda pid: True, clock=lambda: 1000.0 + 3601):
-        pass
-    assert any("s old" in n for n in rr.LOCK_NOTES)
-    lock.write_text(json.dumps({"pid": 1, "host": "another-host", "time": 1000.0}))
-    with pytest.raises(rr.Refused, match="ledger_locked"):  # live, recent, another host's: never taken
-        with rr.ledger_lock(ledger, timeout=0.1, alive=lambda pid: True, clock=lambda: 1000.0 + 60):
-            pass
-    lock.write_text(json.dumps({"pid": 1, "host": socket.gethostname(), "time": 1000.0}))
-    with pytest.raises(rr.Refused, match="ledger_locked"):  # alive on this host
-        with rr.ledger_lock(ledger, timeout=0.1, alive=lambda pid: True, clock=lambda: 1000.0 + 60):
-            pass
-    lock.unlink()
-
-
 def test_closing_the_entry_is_retried_and_a_carried_out_run_never_exits_2(world, tmp_path, monkeypatch):
     real = rr.close_ledger_entry
     calls = []
@@ -1681,9 +1690,9 @@ def test_the_settle_log_counts_only_when_attested_by_that_runs_first_attempt_fro
     (tmp_path / "41" / "settle-log.json").write_bytes(b"log")
     seen = []
     reader = rr.attested_log_reader(tmp_path, verify=lambda p, **kw: seen.append(kw) or True, evaluator=EVAL)
-    assert reader({"run_id": 41}) == b"log" and seen == [{"run_id": 41, "evaluator": EVAL}]
+    assert reader({"run_id": 41}) == b"log" and seen == [{"run_id": 41, "evaluator": EVAL, "anomalies": []}]
     assert reader({"run_id": 41, "head_branch": "evaluator-1"}) == b"log"
-    assert seen[-1] == {"run_id": 41, "evaluator": EVAL, "tag": "evaluator-1"}
+    assert seen[-1] == {"run_id": 41, "evaluator": EVAL, "tag": "evaluator-1", "anomalies": []}
     assert rr.attested_log_reader(tmp_path, verify=lambda p, **kw: True)({"run_id": 41}) is None
 
 
@@ -1708,10 +1717,18 @@ def test_one_matching_attestation_suffices_and_the_others_are_anomalies(tmp_path
         return subprocess.CompletedProcess(argv, 0, json.dumps(both).encode(), b"")
     path = tmp_path / "settle-log.json"
     path.write_bytes(json.dumps({"github": {"github_run_attempt": "1"}}).encode())
-    rr.ATTESTATION_ANOMALIES.clear()
-    assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, tag="evaluator-1", runner=runner) is True
+    found: list = []
+    assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, tag="evaluator-1", runner=runner,
+                                    anomalies=found) is True
     assert calls[-1][calls[-1].index("--source-ref") + 1] == "refs/tags/evaluator-1"
-    assert len(rr.ATTESTATION_ANOMALIES) == 1
+    assert len(found) == 1 and found[0].startswith("settle run 41: ")
+    assert not hasattr(rr, "ATTESTATION_ANOMALIES")  # no module global: they travel with the read
+    # The reader keeps what its verifications recorded, for the read it belongs to.
+    (tmp_path / "41").mkdir()
+    (tmp_path / "41" / "settle-log.json").write_bytes(path.read_bytes())
+    logs = rr.attested_log_reader(tmp_path, evaluator=EVAL,
+                                  verify=lambda p, **kw: rr.gh_attestation_verify(p, runner=runner, **kw))
+    assert logs({"run_id": 41}) is not None and len(logs.anomalies) == 1
     path.write_bytes(json.dumps({"github": {"github_run_attempt": "2"}}).encode())
     assert rr.gh_attestation_verify(path, run_id=41, evaluator=EVAL, runner=runner) is False
     path.write_bytes(b"not json")
@@ -1768,8 +1785,12 @@ def test_a_could_count_run_still_needs_its_artifacts(world, tmp_path):
 # --- round 3: the verdict's derivation (B1, A3, A4, A5, A7) ---------------------------------------------
 
 
-def _derive(prog, tmp, mirror, inputs=INPUTS, now=RT + 3600):
-    return verdict.derive_ledger(mirror=mirror, reader=client(prog.fake), thresholds=TH,
+def _derive(prog, tmp, mirror, inputs=INPUTS, now=RT + 3600, thresholds=TH, reader=None):
+    """The derivation; unless the test says otherwise, each registration's mirror reached dev-notes main
+    (GitHub's activity record) when it was posted."""
+    if inputs.mirrored_at is None:
+        inputs = dataclasses.replace(inputs, mirrored_at=lambda r: prog.bodies[r][1] if r in prog.bodies else None)
+    return verdict.derive_ledger(mirror=mirror, reader=reader or client(prog.fake), thresholds=thresholds,
                                  cache=verdict.load_ledger(tmp / "ledger" / "runs.json"), now=now, inputs=inputs)
 
 
@@ -1869,8 +1890,9 @@ def test_a_run_mirrored_after_its_round_with_no_execution_is_not_carried_out(cle
     prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
     cid = clean["summary"]["closing_registration"]
     prog.dev_notes().lines[:] = []
+    del prog.fake.rows[cid]  # nothing shows it executed: no line, no execution finding, no closing (A4)
     late = verdict.SealInputs(rounds=INPUTS.rounds, mirrored_at=lambda r: RT + 5)
-    (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=late)["runs"]
+    (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], []), inputs=late)["runs"]
     assert run["carried_out"] is False and run["settled"] == "not_mirrored_before_round"
 
 
@@ -2045,25 +2067,6 @@ def test_a_reexecuted_run_whose_settling_read_is_unknown_is_unchecked_not_void(c
     assert any("executed on the drand seed after a NIST execution" in v for v in run["void_reasons"])
 
 
-def test_a_stale_lock_is_taken_by_rename_and_compare(tmp_path):
-    """A9: a lock judged stale is removed only when the file renamed aside still holds the judged bytes; a
-    lock another writer took between the judgement and the rename is put back, untouched."""
-    lock = tmp_path / "runs.json.lock"
-    lock.write_bytes(b"old")
-    assert rr._take_stale(lock, b"old") is True and not lock.exists()
-    lock.write_bytes(b"new holder")
-    assert rr._take_stale(lock, b"old") is False and lock.read_bytes() == b"new holder"
-    assert [p.name for p in tmp_path.iterdir()] == ["runs.json.lock"]  # nothing left aside
-    assert rr._take_stale(tmp_path / "gone.lock", b"old") is False
-
-
-def test_a_windows_open_process_failure_is_dead_only_for_error_87():
-    """A9: OpenProcess failing with ERROR_INVALID_PARAMETER means no such process; access denied (5) or
-    any other error says nothing (None), so the lock is judged by its age alone."""
-    assert rr._windows_open_failure(87) is False
-    assert rr._windows_open_failure(5) is None and rr._windows_open_failure(0) is None
-
-
 def test_an_execution_line_a_peer_pushed_during_the_retry_aborts_with_nothing_written(tmp_path):
     """A5: inside the push's retry loop the new base's STATUS.md is parsed again: a line for the same
     (registration, source) a peer pushed between this base's read and the push aborts the append with
@@ -2088,3 +2091,223 @@ def test_an_execution_line_a_peer_pushed_during_the_retry_aborts_with_nothing_wr
     assert peer in status.splitlines() and ("a" * 32) not in status
     # Another source's line is still appended.
     assert origin.append_execution(R.execution_mirror_line(rid, "c" * 32, "nist"))
+
+
+# --- round 5: a run's rank is fixed at its own round (A1, A2, A9); executed read once (A4); the push (A5) ---
+
+
+ONE_CAL = copy.deepcopy(TH)
+ONE_CAL["replay"]["max_calibration_runs"] = 1  # a single-shot calibration: one registration takes the purpose
+DAY_LATER = drand.round_at_or_after(RT + 86400, P)
+TWO_DAYS_LATER = drand.round_at_or_after(RT + 2 * 86400, P)
+
+
+def _run_at(prog: Prog, offset: float, round_number: int) -> str:
+    """Another registration of the run's purpose in its programme, naming round `round_number`, registered
+    `offset` seconds after the run (before it when negative)."""
+    reg = R.parse(prog.bodies[prog.ids["run"]][0])
+    _, body = R.build_run(purpose=reg["purpose"], arms=reg["arms"], evaluator=reg["evaluator"],
+                          pool_cutoff=reg["pool_cutoff"], candidates=reg["candidates"], eligible=reg["eligible"],
+                          dropped=reg["dropped"], image_digest=reg["image_digest"], round_number=round_number,
+                          fallback_pulse_time=drand.round_time(round_number, P))
+    other = str(uuid.uuid4())
+    created = prog.bodies[prog.ids["run"]][1] + offset
+    prog.fake.add(other, body, created)
+    prog.bodies[other] = (body, created)
+    return other
+
+
+class _PushedOrigin(FakeOrigin):
+    """The fake origin with a per-registration push time (GitHub's activity record); default: when posted."""
+
+    def __init__(self, prog: Prog, pushed: dict):
+        super().__init__(prog)
+        self.pushed = pushed
+
+    def mirrored(self, registration: str) -> dict:
+        got = super().mirrored(registration)
+        if registration in self.pushed:
+            got["pushed_at"] = self.pushed[registration]
+        return got
+
+
+class _FailingReads:
+    """A coord reader whose by-id read of the given ids fails (a transport error: UNKNOWN)."""
+
+    def __init__(self, inner, failing: set):
+        self.inner, self.failing = inner, failing
+
+    def read(self, fid):
+        if fid in self.failing:
+            raise R.CoordError(f"the read of {fid} failed: coord 503")
+        return self.inner.read(fid)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _pushed(prog: Prog, late: dict):
+    return lambda r: late.get(r, prog.bodies[r][1] if r in prog.bodies else None)
+
+
+def _not_spent(prog: Prog, origin, thresholds, reader=None):
+    rid = prog.ids["run"]
+    return rr.purpose_not_spent(rid, R.parse(prog.bodies[rid][0]), reader=reader or client(prog.fake),
+                                store=rr.BodyStore(prog.source()), origin=origin, thresholds=thresholds,
+                                now=RT + 3600, p=P)
+
+
+def test_an_earlier_registration_mirrored_after_a_runs_round_does_not_displace_it(clean):
+    """(1) E was created before V2 and names a later round, but its mirror reached dev-notes main only after
+    V2's round: at V2's round E was not there to be ahead of it. V2 stays the purpose's run, and E, whose
+    round comes after V2 took the purpose, is the excess one."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    e = _run_at(prog, -600, DAY_LATER)
+    inputs = dataclasses.replace(INPUTS, mirrored_at=_pushed(prog, {e: RT + 5}))
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [e, rid], [cid]), inputs=inputs, now=DUE + 1,
+                      thresholds=ONE_CAL)
+    by = {r["registration"]: r for r in derived["runs"]}
+    assert by[rid]["as_purpose"] is True and by[rid]["state"] == "closed" and by[rid]["carried_out"]
+    late = by[e]
+    assert (late["as_purpose"], late["carried_out"], late["counted"], late["state"]) == (False, False, False,
+                                                                                         "not_run")
+    assert late["derived"]["registered_after"] == [rid]
+    # replay/run.py, arming V2 at its round, reads the same: E is not ahead of it.
+    assert _not_spent(prog, _PushedOrigin(prog, {e: RT + 5}), ONE_CAL)["excess"] is False
+
+
+def test_an_earlier_pending_registration_superseded_after_a_runs_round_does_not_promote_it(clean):
+    """(2) A was created before C, mirrored before C's round and standing then; it is superseded only AFTER
+    C's round (and before its own, so it spends nothing). C was excess at its round and stays so: a later
+    supersession never frees a slot."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    a = _run_at(prog, -600, TWO_DAYS_LATER)
+    prog.kept.add(a)  # coord now serves A only as superseded: its body is read from its mirror
+    prog.fake.add(str(uuid.uuid4()), "correction", RT + 100, supersedes=a)
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [a, rid], [cid]), now=DUE + 1, thresholds=ONE_CAL)
+    by = {r["registration"]: r for r in derived["runs"]}
+    c = by[rid]
+    assert c["as_purpose"] is False and c["carried_out"] and c["counted"] and c["state"] == "void"
+    assert c["derived"]["registered_after"] == [a]
+    assert any("registered after an earlier calibration" in v for v in c["void_reasons"])
+    assert by[a]["carried_out"] is False  # superseded before its own round: it spends nothing itself
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent(prog, prog.dev_notes(), ONE_CAL)
+    assert exc.value.reason == "purpose_spent"
+    # One coord now serves only as superseded, whose mirror reached main AFTER C was created: whether it was
+    # created before C cannot be shown (coord no longer serves its created_at), so it is never simply placed
+    # first: C's rank is UNKNOWN (validity never clean), not excess.
+    p2, c2 = copy.deepcopy(clean["prog"]), None
+    b = _run_at(p2, +600, TWO_DAYS_LATER)
+    p2.kept.add(b)
+    p2.fake.add(str(uuid.uuid4()), "correction", RT + 100, supersedes=b)
+    c2 = next(x for x in _derive(p2, tmp, _VerdictMirror(p2, [b, rid], [cid]), now=RT + 3600,
+                                 thresholds=ONE_CAL)["runs"] if x["registration"] == rid)
+    assert c2["as_purpose"] is None and c2["validity"]["verdict"] == "unknown"
+
+
+def test_an_earlier_registration_mirrored_and_standing_at_a_runs_round_keeps_it_excess(clean):
+    """(3) E, created before R, mirrored before R's round and standing at it, is ahead of R: R is excess."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    e = _run_at(prog, -600, DAY_LATER)
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [e, rid], [cid]), now=RT + 3600, thresholds=ONE_CAL)
+    r = next(x for x in derived["runs"] if x["registration"] == rid)
+    assert r["as_purpose"] is False and r["state"] == "void" and r["derived"]["registered_after"] == [e]
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent(prog, prog.dev_notes(), ONE_CAL)
+    assert exc.value.reason == "purpose_spent" and e in exc.value.detail
+    # Mirrored only at or after R's round: not ahead (the boundary is strict).
+    assert _not_spent(prog, _PushedOrigin(prog, {e: RT}), ONE_CAL)["excess"] is False
+
+
+def test_an_unknown_standing_of_an_earlier_registration_leaves_the_runs_validity_unknown(clean):
+    """(4) Whether E stood at R's round cannot be read (a coord read of its correction fails): whether R is
+    excess is UNKNOWN, so R is counted, its role is unknown and its validity is never clean; arming refuses
+    `purpose_order_unknown`."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    e = _run_at(prog, -600, TWO_DAYS_LATER)
+    prog.kept.add(e)
+    correction = str(uuid.uuid4())
+    prog.fake.add(correction, "correction", RT - 100, supersedes=e)
+    reader = _FailingReads(client(prog.fake), {correction})
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [e, rid], [cid]), now=RT + 3600, thresholds=ONE_CAL,
+                      reader=reader)
+    r = next(x for x in derived["runs"] if x["registration"] == rid)
+    assert r["as_purpose"] is None and r["carried_out"] and r["counted"]
+    assert r["validity"]["verdict"] == "unknown"
+    assert any("takes its purpose is UNKNOWN" in u for u in r["validity"]["unchecked"])
+    assert any(a["id"] == rid and a["anomaly"] == "purpose_rank_unknown" for a in derived["anomalies"])
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent(prog, prog.dev_notes(), ONE_CAL, reader=reader)
+    assert exc.value.reason == "purpose_order_unknown"
+    # With room for both (two calibrations allowed), the unknown decides nothing: R is not excess.
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [e, rid], [cid]), now=RT + 3600, reader=reader)
+    r = next(x for x in derived["runs"] if x["registration"] == rid)
+    assert r["as_purpose"] is True and r["validity"]["verdict"] == "clean"
+
+
+def test_a_late_mirrored_run_with_a_closing_is_executed_and_carried_out(clean):
+    """A4: `executed` is read once, from execution lines, coord's execution findings AND closings (mirrored
+    or coord-served): a run whose mirror reached main after its round, with no execution line but a closing,
+    was executed all the same: carried out, counted, void, and never its purpose."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    prog.dev_notes().lines[:] = []
+    late = verdict.SealInputs(rounds=INPUTS.rounds, mirrored_at=lambda r: RT + 5)
+    (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=late)["runs"]
+    assert run["carried_out"] and run["counted"] and run["state"] == "void" and run["as_purpose"] is False
+    assert any("executed all the same" in v for v in run["void_reasons"])
+    # Coord-served only (not mirrored): the same.
+    listed = dataclasses.replace(late, coord_closings=lambda r: [cid] if r == rid else [])
+    (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], []), inputs=listed)["runs"]
+    assert run["carried_out"] and run["state"] == "void"
+    # A mirror GitHub's record shows never reached main (math.inf), with nothing executed: not carried out.
+    del prog.fake.rows[cid]
+    (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], []),
+                     inputs=verdict.SealInputs(rounds=INPUTS.rounds, mirrored_at=lambda r: float("inf")))["runs"]
+    assert run["carried_out"] is False and run["settled"] == "not_mirrored_before_round"
+
+
+def test_a_retry_that_finds_only_its_own_line_counts_the_run_carried_out(tmp_path):
+    """A5: a push that reported failure but landed: the retry finds only lines carrying THIS execution id,
+    so the run is carried out (`ExecutionPushed`), never `ExecutionAlreadyMirrored` (nothing written)."""
+    remote, _seed, clone = _bare_and_clone(tmp_path)
+    rid = str(uuid.uuid4())
+    line = R.execution_mirror_line(rid, "a" * 32, "drand")
+
+    class Lost(rr.DevNotesOrigin):
+        lied = False
+
+        def _git(self, *args, **kw):
+            got = super()._git(*args, **kw)
+            if args and args[0] == "push" and not Lost.lied:
+                Lost.lied = True  # the push landed; its answer was lost
+                return subprocess.CompletedProcess(got.args, 1, b"", b"connection reset")
+            return got
+    with pytest.raises(rr.ExecutionPushed) as exc:
+        Lost(clone).append_execution(line)
+    assert exc.value.commit
+    status = subprocess.run(["git", "-C", str(remote), "show", f"main:{R.STATUS_PATH}"], capture_output=True,
+                            text=True).stdout
+    assert status.splitlines().count(line) == 1
+
+
+def test_a_registration_whose_earlier_round_spent_the_purpose_stays_ahead_after_a_later_supersession(clean):
+    """(5) E's round came before R's: E was mirrored and stood at ITS round, so it took the purpose then.
+    Superseding E between the two rounds does not free the slot: E is judged at its own round."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    e = _run_at(prog, -600, drand.round_at_or_after(RT - 86400 + 600, P))
+    prog.kept.add(e)
+    prog.fake.add(str(uuid.uuid4()), "correction", RT - 3600, supersedes=e)
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [e, rid], [cid]), now=RT + 3600, thresholds=ONE_CAL)
+    by = {r["registration"]: r for r in derived["runs"]}
+    assert by[e]["carried_out"] and by[e]["state"] == "void"  # superseded after its round: carried out, void
+    assert by[rid]["as_purpose"] is False and by[rid]["derived"]["registered_after"] == [e]
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent(prog, prog.dev_notes(), ONE_CAL)
+    assert exc.value.reason == "purpose_spent"

@@ -961,3 +961,24 @@ def test_only_the_first_calibrations_allowed_may_serve_as_the_calibration(tmp_pa
     cals, passed = verdict._calibrations(led, 2)
     assert [c["registration"] for c in cals] == ["a", "b"] and passed is None
     assert [c["registration"] for c in verdict._calibrations(led)[0]] == ["a", "b", "c"]
+
+
+def test_only_impossible_tasks_and_replicates_in_range_count_toward_coverage():
+    """A8: a (task, replicate) pair counts toward an arm's impossible-task replicates only for one of the
+    run's impossible tasks and a replicate index in range(replay.replicates_per_arm): rows relabelled to an
+    index past the range, or a shortfall naming another task, do not make up missing replicates."""
+    doc = scores_doc({"g0": [3] * 4, "g1": [3] * 4})
+    for r in doc["impossible"]:
+        if r["arm"] == "g1" and r["replicate"] == 2:
+            r["replicate"] = 7  # out of range: replicates_per_arm is 3
+    c = compare.controls(doc, TH)["impossible"]
+    assert c["per_arm"]["g1"]["missing_replicates"] == 3 and c["per_arm"]["g1"]["breach"]
+    for bad in (-1, "2", None, True):  # not an index in range: never a replicate
+        for r in doc["impossible"]:
+            if r["arm"] == "g1" and r["replicate"] not in (0, 1):
+                r["replicate"] = bad
+        assert compare.controls(doc, TH)["impossible"]["per_arm"]["g1"]["missing_replicates"] == 3, bad
+    # A shortfall of real (not impossible) tasks never stands in for an impossible replicate.
+    doc["shortfall"] = [{"arm": "g1", "task_id": r["task_id"], "replicate": 2, "kind": "task", "reason": "cap"}
+                        for r in doc["impossible"] if r["arm"] == "g1" and r["replicate"] == 0]
+    assert compare.controls(doc, TH)["impossible"]["per_arm"]["g1"]["missing_replicates"] == 3

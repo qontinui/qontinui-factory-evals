@@ -94,7 +94,8 @@ found on the new base inside any retry of the push, with nothing written; a
 line not pushed refuses (`execution_unmirrored`, no agent job runs). A retry
 that finds only lines carrying THIS execution's id on the new base learns that
 an earlier attempt's push landed though it did not return 0: the run counts
-(`ExecutionPushed`). Once a push returned 0 the run counts: every failure
+(`ExecutionPushed`); after the last attempt the base is read once more for the
+same test. Once a push returned 0 the run counts: every failure
 after it (the line not reading back, the read-back failing, an earlier line,
 the ledger) is flagged `carried_out` (exit 5), and its ledger entry is opened
 and closed void with that failure when the ledger can be written; when it
@@ -1849,8 +1850,9 @@ class DevNotesOrigin:
         read again. When every line already there for the same (registration, source) carries THIS line's
         execution id, an earlier attempt's push landed although it did not return 0: `ExecutionPushed` (the
         run counts as carried out; nothing more is written). Any other line there aborts with nothing written
-        (`ExecutionAlreadyMirrored`). Once a push returned 0 the line may be on main, so any later failure
-        raises `ExecutionPushed` too."""
+        (`ExecutionAlreadyMirrored`). After the last attempt the base is read once more and the same test
+        applies, so a final push that landed though it did not return 0 counts too. Once a push returned 0
+        the line may be on main, so any later failure raises `ExecutionPushed` too."""
         parsed = R.parse_execution_line(line)
         if parsed is None:
             raise R.MirrorError(f"{line!r} is not an execution line")
@@ -1900,6 +1902,24 @@ class DevNotesOrigin:
                 return commit
             raise ExecutionPushed(commit, f"the push returned 0 and the execution line did not read back off "
                                           f"origin/main {now_sha}")
+        # The last attempt's push did not return 0, and its answer may have been lost while it landed: the
+        # base is read once more, and the same own-execution-id test applies.
+        try:
+            base = R.resolve_remote_main(self.repo, self.remote)
+            prior = [x for x in R.DevNotesMirror(self.repo, ref=base).executions(parsed["registration"])
+                     if x["source"] == parsed["source"]]
+        except Exception as exc:
+            raise R.MirrorError(f"the execution line was not pushed to main: {last}; origin/main could not be "
+                                f"read again: {type(exc).__name__}: {exc}") from exc
+        if prior and all(x["execution"] == parsed["execution"] for x in prior):
+            raise ExecutionPushed(prior[0].get("commit") or base,
+                                  f"origin/main {base} holds this execution's line for {parsed['registration']} "
+                                  f"on the {parsed['source']} beacon after the last attempt: a push landed "
+                                  f"({last or 'it did not return 0'})")
+        if prior:
+            raise ExecutionAlreadyMirrored(
+                f"origin/main {base} holds execution line(s) {[x['execution'] for x in prior]} of "
+                f"{parsed['registration']} on the {parsed['source']} beacon; nothing was written")
         raise R.MirrorError(f"the execution line was not pushed to main: {last}")
 
 

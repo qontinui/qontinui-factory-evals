@@ -1271,8 +1271,9 @@ def test_the_verdict_derives_the_runs_from_the_mirror_not_the_ledger(clean):
     prog, tmp, rid = clean["prog"], clean["tmp"], clean["prog"].ids["run"]
     cid = clean["summary"]["closing_registration"]
     cache = verdict.load_ledger(tmp / "ledger" / "runs.json")
+    pushed = dataclasses.replace(INPUTS, mirrored_at=lambda r: prog.bodies[r][1])
     derived = verdict.derive_ledger(mirror=_VerdictMirror(prog, [rid], [cid]), reader=client(prog.fake),
-                                    thresholds=TH, cache=cache, now=RT + 3600, inputs=INPUTS)
+                                    thresholds=TH, cache=cache, now=RT + 3600, inputs=pushed)
     (run,) = derived["runs"]
     assert run["registration"] == rid and run["carried_out"] and run["closing_registration"] == cid
     assert run["outputs_trusted"] is True and run["settled"] == "outputs_verified"
@@ -1282,7 +1283,7 @@ def test_the_verdict_derives_the_runs_from_the_mirror_not_the_ledger(clean):
     lying["runs"][0].update(outputs_trusted=False, counted=False, state="void", carried_out=False,
                             validity={"void": [], "unchecked": [], "verdict": "clean"})
     again = verdict.derive_ledger(mirror=_VerdictMirror(prog, [rid], [cid]), reader=client(prog.fake),
-                                  thresholds=TH, cache=lying, now=RT + 3600, inputs=INPUTS)
+                                  thresholds=TH, cache=lying, now=RT + 3600, inputs=pushed)
     assert again["runs"] == derived["runs"]
     c4 = verdict.condition_4(derived, TH, permutations=50)
     assert c4["k"] == 1
@@ -2179,8 +2180,10 @@ def test_an_earlier_registration_mirrored_after_a_runs_round_does_not_displace_i
 
 def test_an_earlier_pending_registration_superseded_after_a_runs_round_does_not_promote_it(clean):
     """(2) A was created before C, mirrored before C's round and standing then; it is superseded only AFTER
-    C's round (and before its own, so it spends nothing). C was excess at its round and stays so: a later
-    supersession never frees a slot."""
+    C's round (and before its own, so it spends nothing). At C's round A stood and C was excess; read after
+    the supersession, A at C's round is CORRECTED_UNPROVEN_BEFORE, which is UNDECIDED, never standing: C's
+    rank becomes undecided (validity unknown, void-equivalent), and the slot is never freed for C (arming
+    refuses `purpose_order_unknown`)."""
     prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
     cid = clean["summary"]["closing_registration"]
     a = _run_at(prog, -600, TWO_DAYS_LATER)
@@ -2189,13 +2192,12 @@ def test_an_earlier_pending_registration_superseded_after_a_runs_round_does_not_
     derived = _derive(prog, tmp, _VerdictMirror(prog, [a, rid], [cid]), now=DUE + 1, thresholds=ONE_CAL)
     by = {r["registration"]: r for r in derived["runs"]}
     c = by[rid]
-    assert c["as_purpose"] is False and c["carried_out"] and c["counted"] and c["state"] == "void"
-    assert c["derived"]["registered_after"] == [a]
-    assert any("registered after an earlier calibration" in v for v in c["void_reasons"])
+    assert c["as_purpose"] is None and c["carried_out"] and c["counted"] and c["derived"]["rank_undecided"] == [a]
+    assert c["validity"]["verdict"] == "unknown"
     assert by[a]["carried_out"] is False  # superseded before its own round: it spends nothing itself
     with pytest.raises(rr.Refused) as exc:
         _not_spent(prog, prog.dev_notes(), ONE_CAL)
-    assert exc.value.reason == "purpose_spent"
+    assert exc.value.reason == "purpose_order_unknown"
     # One coord now serves only as superseded, whose mirror reached main AFTER C was created: whether it was
     # created before C cannot be shown (coord no longer serves its created_at), so it is never simply placed
     # first: C's rank is UNKNOWN (validity never clean), not excess.
@@ -2253,14 +2255,14 @@ def test_an_unknown_standing_of_an_earlier_registration_leaves_the_runs_validity
 def test_a_late_mirrored_run_with_a_closing_is_executed_and_carried_out(clean):
     """A4: `executed` is read once, from execution lines, coord's execution findings AND closings (mirrored
     or coord-served): a run whose mirror reached main after its round, with no execution line but a closing,
-    was executed all the same: carried out, counted, void, and never its purpose."""
+    was executed all the same: carried out, counted, void, and it spends its purpose (SEAL.md 3a)."""
     prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
     cid = clean["summary"]["closing_registration"]
     prog.dev_notes().lines[:] = []
     late = verdict.SealInputs(rounds=INPUTS.rounds, mirrored_at=lambda r: RT + 5)
     (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=late)["runs"]
-    assert run["carried_out"] and run["counted"] and run["state"] == "void" and run["as_purpose"] is False
-    assert any("executed all the same" in v for v in run["void_reasons"])
+    assert run["carried_out"] and run["counted"] and run["state"] == "void" and run["as_purpose"] is True
+    assert any("executed all the same" in v and "spends its purpose" in v for v in run["void_reasons"])
     # Coord-served only (not mirrored): the same.
     listed = dataclasses.replace(late, coord_closings=lambda r: [cid] if r == rid else [])
     (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], []), inputs=listed)["runs"]
@@ -2298,7 +2300,9 @@ def test_a_retry_that_finds_only_its_own_line_counts_the_run_carried_out(tmp_pat
 
 def test_a_registration_whose_earlier_round_spent_the_purpose_stays_ahead_after_a_later_supersession(clean):
     """(5) E's round came before R's: E was mirrored and stood at ITS round, so it took the purpose then.
-    Superseding E between the two rounds does not free the slot: E is judged at its own round."""
+    Superseding E between the two rounds does not free the slot: read afterwards, E at its own round is
+    CORRECTED_UNPROVEN_BEFORE, which is undecided, so whether E took the purpose is unknown and R's rank is
+    undecided (validity unknown), never freed: arming refuses R `purpose_order_unknown`."""
     prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
     cid = clean["summary"]["closing_registration"]
     e = _run_at(prog, -600, drand.round_at_or_after(RT - 86400 + 600, P))
@@ -2307,7 +2311,119 @@ def test_a_registration_whose_earlier_round_spent_the_purpose_stays_ahead_after_
     derived = _derive(prog, tmp, _VerdictMirror(prog, [e, rid], [cid]), now=RT + 3600, thresholds=ONE_CAL)
     by = {r["registration"]: r for r in derived["runs"]}
     assert by[e]["carried_out"] and by[e]["state"] == "void"  # superseded after its round: carried out, void
-    assert by[rid]["as_purpose"] is False and by[rid]["derived"]["registered_after"] == [e]
+    assert by[rid]["as_purpose"] is None and by[rid]["derived"]["rank_undecided"] == [e]
+    assert by[rid]["validity"]["verdict"] == "unknown"
     with pytest.raises(rr.Refused) as exc:
         _not_spent(prog, prog.dev_notes(), ONE_CAL)
-    assert exc.value.reason == "purpose_spent"
+    assert exc.value.reason == "purpose_order_unknown"
+
+
+# --- round 6: undecided standings never free a slot; mirror time unread; late-mirrored executions; the push --
+
+
+def _not_spent_of(prog: Prog, rid: str, origin, now: float, thresholds=ONE_CAL):
+    return rr.purpose_not_spent(rid, R.parse(prog.bodies[rid][0]), reader=client(prog.fake),
+                                store=rr.BodyStore(prog.source()), origin=origin, thresholds=thresholds, now=now, p=P)
+
+
+def test_a_second_correction_after_an_outcome_never_frees_the_purpose_for_a_later_run(clean):
+    """The second-shot lever. X (the earliest round) takes the purpose: D, created before X, was superseded
+    (c1) before X's round. After X's outcome is seen, a second correction c2 of D, posted after X's round,
+    makes coord name only c2, so D at X's round reads CORRECTED_UNPROVEN_BEFORE. Were that standing, D
+    would now be ahead of X, X excess, and a later run R would take the purpose. It is UNDECIDED: X's role
+    is unknown (not excess and clean), R is refused at arming `purpose_order_unknown`, and the verdict
+    gives R no purpose."""
+    prog, tmp = copy.deepcopy(clean["prog"]), clean["tmp"]
+    x, cid = prog.ids["run"], clean["summary"]["closing_registration"]
+    r = _run_at(prog, -600, TWO_DAYS_LATER)  # created before X, latest round, mirrored after X's round
+    d = _run_at(prog, -300, DAY_LATER)  # created before X, mirrored when posted, round between
+    prog.kept.add(d)
+    prog.fake.add(str(uuid.uuid4()), "correction", RT - 100, supersedes=d)  # c1: before X's round
+    origin = _PushedOrigin(prog, {r: RT + 5})
+    assert _not_spent_of(prog, x, origin, RT + 60)["excess"] is False  # at its round X takes the purpose
+    prog.fake.add(str(uuid.uuid4()), "correction", RT + 3600, supersedes=d)  # c2: after X's outcome
+    rt_r = drand.round_time(TWO_DAYS_LATER, P)
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent_of(prog, x, origin, rt_r + 60)
+    assert exc.value.reason == "purpose_order_unknown" and d in exc.value.detail
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent_of(prog, r, origin, rt_r + 60)
+    assert exc.value.reason == "purpose_order_unknown" and x in exc.value.detail
+    inputs = dataclasses.replace(INPUTS, mirrored_at=_pushed(prog, {r: RT + 5}))
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [x, d, r], [cid]), inputs=inputs, now=rt_r + 60,
+                      thresholds=ONE_CAL)
+    by = {e["registration"]: e for e in derived["runs"]}
+    assert by[x]["as_purpose"] is None and by[x]["derived"]["rank_undecided"] == [d]
+    assert by[x]["carried_out"] and by[x]["validity"]["verdict"] != "clean"
+    assert by[r]["as_purpose"] is not True and by[r]["derived"]["rank_undecided"] == [x]
+    assert (by[r]["validity"] or {}).get("verdict") != "clean"  # open until due, then void: never clean
+    assert {(a["id"], a["anomaly"]) for a in derived["anomalies"]} >= {(x, "purpose_rank_unknown"),
+                                                                       (r, "purpose_rank_unknown")}
+    assert "registered_after" not in by[x]["derived"]  # X is never made excess
+
+
+def test_a_run_whose_own_mirror_time_is_unread_is_unchecked_and_its_taking_unknown(clean):
+    """A run whose own mirror time reads None (the record not given, or its read raised) and that is not
+    `unmirrored`: its validity has an unchecked item (unknown, never clean), and `took` is None."""
+    prog, tmp, rid = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+
+    def raises(_r):
+        raise RuntimeError("GitHub's activity record: 502")
+    for unread in (lambda _r: None, raises):
+        inputs = dataclasses.replace(INPUTS, mirrored_at=unread)
+        (run,) = _derive(prog, tmp, _VerdictMirror(prog, [rid], [cid]), inputs=inputs)["runs"]
+        assert run["carried_out"] and run["validity"]["verdict"] == "unknown"
+        assert any("mirror reached qontinui-dev-notes main was not read" in u for u in run["validity"]["unchecked"])
+        ranks = verdict.programme_ranks(mirror=_VerdictMirror(prog, [rid], [cid]), reader=client(prog.fake),
+                                        thresholds=TH, definitions=run["definitions_registration"],
+                                        now=RT + 3600, p=P, mirrored_at=unread)
+        assert ranks[rid]["took"] is None
+
+
+def test_a_late_mirrored_executed_run_takes_its_purpose_slot(clean):
+    """SEAL.md 3a: a run executed although its mirror reached main only after its round is carried out,
+    counted and void, and it SPENDS its purpose: it ranks as though its mirror had reached main by its own
+    round, so a later run of the purpose is excess (not run) and is refused at arming `purpose_spent`."""
+    prog, tmp, x = copy.deepcopy(clean["prog"]), clean["tmp"], clean["prog"].ids["run"]
+    cid = clean["summary"]["closing_registration"]
+    r = _run_at(prog, +600, DAY_LATER)
+    inputs = dataclasses.replace(INPUTS, mirrored_at=_pushed(prog, {x: RT + 5}))
+    rt_r = drand.round_time(DAY_LATER, P)
+    derived = _derive(prog, tmp, _VerdictMirror(prog, [x, r], [cid]), inputs=inputs, now=rt_r + 60,
+                      thresholds=ONE_CAL)
+    by = {e["registration"]: e for e in derived["runs"]}
+    assert by[x]["carried_out"] and by[x]["counted"] and by[x]["state"] == "void" and by[x]["as_purpose"] is True
+    assert (by[r]["as_purpose"], by[r]["carried_out"], by[r]["state"]) == (False, False, "not_run")
+    assert by[r]["derived"]["registered_after"] == [x]
+    origin = _PushedOrigin(prog, {x: RT + 5})
+    origin.lines = prog.dev_notes().lines  # X's execution line, as origin/main holds it
+    assert origin.executions(x)
+    with pytest.raises(rr.Refused) as exc:
+        _not_spent_of(prog, r, origin, rt_r + 60)
+    assert exc.value.reason == "purpose_spent" and x in exc.value.detail
+    # Not executed (no line on main): the late mirror spends nothing, and R takes the purpose.
+    origin.lines[:] = []
+    assert _not_spent_of(prog, r, origin, rt_r + 60)["excess"] is False
+
+
+def test_a_last_attempt_whose_push_landed_unanswered_counts_the_run_carried_out(tmp_path):
+    """A5: the LAST attempt's push landed but did not return 0: after the loop the base is read once more,
+    and finding only lines carrying THIS execution id, the run counts (`ExecutionPushed`), never a plain
+    MirrorError (`execution_unmirrored`, nothing carried out)."""
+    remote, _seed, clone = _bare_and_clone(tmp_path)
+    rid = str(uuid.uuid4())
+    line = R.execution_mirror_line(rid, "a" * 32, "drand")
+
+    class Lost(rr.DevNotesOrigin):
+        def _git(self, *args, **kw):
+            got = super()._git(*args, **kw)
+            if args and args[0] == "push":
+                return subprocess.CompletedProcess(got.args, 1, b"", b"connection reset")  # landed, unanswered
+            return got
+    with pytest.raises(rr.ExecutionPushed) as exc:
+        Lost(clone).append_execution(line, attempts=1)
+    assert exc.value.commit
+    status = subprocess.run(["git", "-C", str(remote), "show", f"main:{R.STATUS_PATH}"], capture_output=True,
+                            text=True).stdout
+    assert status.splitlines().count(line) == 1

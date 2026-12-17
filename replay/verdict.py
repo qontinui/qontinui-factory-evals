@@ -61,14 +61,19 @@ counted, void. A run's purpose is decided by its rank, FIXED AT ITS OWN ROUND
 of it only when, at the run's round (or at the other's, when that came first),
 the other's mirror line and verified body had reached dev-notes main by
 GitHub's activity record and it, and every registration it names, stood
-(CORRECTED_UNPROVEN_BEFORE counts as standing), and it was created before the
+(SUPERSEDED_BEFORE is not ahead; CORRECTED_UNPROVEN_BEFORE, a read back absent
+or a failed read is UNDECIDED, never standing), and it was created before the
 run by coord's `created_at` or had already taken its purpose at its own earlier
-round. The first `replay.max_calibration_runs` calibrations, and the first
-interim and verdict run, are their purpose. So a later supersession, a late
-mirror or a later execution of another registration never changes a run's
-rank. A later one is an anomaly, "registered after an earlier <purpose>, not
-run", and is never that purpose: not counted when no execution of it is shown,
-and counted void in condition 4 when one is. A run whose rank cannot be read
+round. A run executed although its mirror reached main only after its round
+(or never) spends its purpose: it ranks as though its mirror had reached main
+by its own round. The first `replay.max_calibration_runs` calibrations, and the
+first interim and verdict run, are their purpose. A later supersession or a
+late mirror can make a run's rank undecided (its validity unknown, which counts
+as void), but never frees a slot for a run nor takes one from it: an undecided
+earlier rank leaves every later one undecided too, and replay/run.py refuses
+to arm a run whose rank is undecided. A later one is an anomaly, "registered
+after an earlier <purpose>, not run", and is never that purpose: not counted
+when no execution of it is shown, and counted void in condition 4 when one is. A run whose rank cannot be read
 (a coord read failed, a mirror time was not read, an order coord does not
 serve) is counted as carried out, and its validity is never clean
 (`purpose_rank_unknown`). "Executed" is read once per run: an execution line
@@ -86,7 +91,9 @@ For each run:
   above) whose mirror GitHub's activity record shows reached dev-notes main at
   or after its round's time, or never, is not carried out (replay/run.py
   refuses such a run before anything outcome-revealing); one executed all the
-  same is carried out, counted and void, and never takes its purpose.
+  same is carried out, counted and void, and spends its purpose (it takes its
+  purpose's slot as though its mirror had reached main by its round). A run
+  whose own mirror time was not read is carried out with its validity unknown.
 - **Its executions**: replay/run.py mirrors an `execution <registration>
   <execution id> source=<drand|nist>` line to STATUS.md on origin/main before
   its first agent job. More than one line per source voids the run; a drand
@@ -665,21 +672,30 @@ def _purpose_ranks(infos: list[dict], definitions: str | None, rp: dict, *, read
     `t = min(E's round time, R's round time)`:
 
     - E's mirror (line and verified body) had reached dev-notes main, by GitHub's activity record
-      (`mirrored < t`), AND E and every registration it names stood then (none SUPERSEDED_BEFORE `t`;
-      CORRECTED_UNPROVEN_BEFORE counts as standing, as it does for a run's own carrying out); and
+      (`mirrored < t`; an E executed although its mirror reached main only at or after its own round, or
+      never, ranks as though it had reached main by its own round: it spends its purpose, SEAL.md section
+      2, step 3a), AND E and every registration it names stood then. SUPERSEDED_BEFORE `t` is not ahead.
+      CORRECTED_UNPROVEN_BEFORE, a registration read back absent, or a read that failed is UNDECIDED,
+      never standing: coord names only a registration's newest correction, so a correction posted after
+      `t` can turn a SUPERSEDED_BEFORE reading into CORRECTED_UNPROVEN_BEFORE, and counting that as
+      standing would let a session that saw a run's outcome push it out of its slot and free the
+      purpose for a later run; and
     - E was created before R by coord's `created_at` (a registration coord serves only as superseded is
       shown created before R only when its mirror reached main before R's `created_at`), OR E's round came
       before R's and E took its purpose then.
 
     `t` is R's round unless E's came first, when it is E's: by R's round whether E spent its purpose was
-    already decided at E's own. So everything a rank reads happened by R's round: a later supersession, a
-    late mirror, or a later execution of another registration never frees a slot for R nor pushes R out.
+    already decided at E's own. A later supersession or a late mirror can make a rank UNDECIDED (validity
+    unknown, which counts as void) but never frees a slot for R nor takes one from it: an E whose rank is
+    undecided has `took` None, which leaves every later R it could be ahead of undecided too, and
+    replay/run.py refuses to arm an undecided R (`purpose_order_unknown`), so the slot is never handed on.
     What cannot be read (a coord read that fails, a mirror time not read, an order coord does not serve)
     is UNKNOWN: when it decides whether R is excess, `excess` is None, and R's role is unknown (its
     validity is never clean).
 
     Returns `{rid: {"rank", "limit", "excess": True | False | None, "earlier", "undecided", "took"}}`;
-    `took` is whether R takes its purpose (its own mirror and standing at its round, and not excess)."""
+    `took` is whether R takes its purpose (its own mirror and standing at its round, and not excess); None
+    when R's own mirror time was not read."""
     from seal import registrations as R
 
     S = R.StandingState
@@ -690,16 +706,26 @@ def _purpose_ranks(infos: list[dict], definitions: str | None, rp: dict, *, read
             stood[(fid, t)] = R.stood_at(fid, t, reader)
         return stood[(fid, t)]
 
+    def late_executed(e: dict) -> bool:
+        """Executed although its mirror reached main only at or after its own round (or never): it spends
+        its purpose, ranked as though its mirror had reached main by its round (SEAL.md section 2, 3a)."""
+        m = e["mirrored"]
+        return bool(e.get("executed")) and not e["rb"].get("unmirrored") and m is not None and m >= e["rt"]
+
     def visible(e: dict, t: float):
         m = e["mirrored"]
         mirrored = None if m is None else m < t
+        if mirrored is False and t >= e["rt"] and late_executed(e):
+            mirrored = True
         if mirrored is False:
             return False
         states = [standing(fid, t) for fid in [e["rid"], *e["closure"]]]
         if any(s.state is S.SUPERSEDED_BEFORE for s in states):
             return False
-        unknown = any(s.state is S.UNKNOWN and not str(s.reason or "").startswith("absent") for s in states)
-        return _all3(mirrored, None if unknown else True)
+        # Undecided, never standing: CORRECTED_UNPROVEN_BEFORE (a later correction may have turned an
+        # earlier SUPERSEDED_BEFORE reading into it), a registration read back absent, a failed read.
+        undecided = any(s.state in (S.CORRECTED_UNPROVEN_BEFORE, S.UNKNOWN) for s in states)
+        return _all3(mirrored, None if undecided else True)
 
     def created_before(e: dict, r: dict):
         ce, cr = _coord_created(e), _coord_created(r)
@@ -733,9 +759,12 @@ def _purpose_ranks(infos: list[dict], definitions: str | None, rp: dict, *, read
                     undecided.append(e)
             n, u = len(ahead), len(undecided)
             excess = True if n >= limit else (False if n + u < limit else None)
+            took = _all3(visible(r, r["rt"]), None if excess is None else not excess)
+            if r["mirrored"] is None and not r["rb"].get("unmirrored"):
+                took = None  # its own mirror time was not read: whether it took its purpose is UNKNOWN
             out[r["rid"]] = {"rank": n, "limit": limit, "excess": excess,
                              "earlier": [e["rid"] for e in ahead], "undecided": [e["rid"] for e in undecided],
-                             "took": _all3(visible(r, r["rt"]), None if excess is None else not excess)}
+                             "took": took}
     return out
 
 
@@ -747,9 +776,13 @@ def programme_ranks(*, mirror, reader, thresholds: dict, definitions: str, now: 
     registration body cannot be read (UNKNOWN); a standing or mirror time that cannot be read makes the
     ranks it decides `excess: None`."""
     bodies = _Bodies(reader, store if store is not None else mirror)
-    run_bodies, _, _ = _enumerate(mirror, bodies)
+    run_bodies, closings, _ = _enumerate(mirror, bodies)
     inputs = SealInputs(mirrored_at=mirrored_at)
-    infos = [_classify(rid, rb, bodies=bodies, reader=reader, mirror=mirror, now=now, p=p, inputs=inputs)
+    # Executed, as the mirror shows it (an execution line or a mirrored closing): a run executed although
+    # its mirror reached main only after its round spends its purpose (`_purpose_ranks`).
+    closed_runs = {c["reg"].get("registration") for c in closings.values()}
+    infos = [_classify(rid, rb, bodies=bodies, reader=reader, mirror=mirror, now=now, p=p, inputs=inputs,
+                       executed=bool(mirror.executions(rid)) or rid in closed_runs)
              for rid, rb in run_bodies.items()]
     return _purpose_ranks(infos, definitions, thresholds["replay"], reader=reader)
 
@@ -961,11 +994,13 @@ def derive_ledger(*, mirror, reader, thresholds: dict, cache: dict | None = None
             entry.update(carried_out=False, state="void", settled="not_mirrored_before_round")
             continue
         if executed and not rb.get("unmirrored") and info["mirrored"] is not None and info["mirrored"] >= rt:
-            entry["as_purpose"] = False
+            # It spends its purpose: ranked as though its mirror had reached main by its round (`_purpose_ranks`).
             entry["void_reasons"].append("its registration's mirror had not reached qontinui-dev-notes main before "
                                          "its round (GitHub's activity record), and it was executed all the same: "
-                                         "carried out, counted and void, and it never takes its purpose (SEAL.md "
+                                         "carried out, counted and void, and it spends its purpose (SEAL.md "
                                          "section 2, step 3a)")
+        if info["mirrored"] is None and not rb.get("unmirrored"):
+            entry["derived"]["mirror_time_unknown"] = True
         closure = info["closure"]
         standings = info["standings"]
         entry["derived"]["standing"] = {fid: st.state.value for fid, st in standings.items()}
@@ -1051,6 +1086,10 @@ def _derive_closing(entry: dict, info: dict, *, closings: dict, bodies: _Bodies,
         unchecked.append(f"whether it takes its purpose is UNKNOWN: registration(s) "
                          f"{entry['derived'].get('rank_undecided')} may have been ahead of it at its round "
                          "(SEAL.md section 2, step 3a)")
+    if entry["derived"].get("mirror_time_unknown"):
+        unchecked.append("when its registration's mirror reached qontinui-dev-notes main was not read (GitHub's "
+                         "activity record), so whether it was mirrored before its round, and whether it took its "
+                         "purpose, is UNKNOWN (SEAL.md section 2, step 3a)")
     kept = []
     nist_decision = None
     if any(c["reg"]["beacon"]["source"] == "nist" for _, c in mine) or "nist" in first_line:

@@ -215,9 +215,16 @@ instant_example_offset_g0 = 450981
      (step 3c) had reached qontinui-dev-notes `main` by then, as GitHub's
      repository activity record for that `main` shows, ordered by coord's
      `created_at`; one whose own round came first is judged at that round,
-     and once it has taken its purpose it is ahead of every later round. So
-     a later supersession or a late mirror never changes a run's rank, and a
-     rank that cannot be read leaves the run's validity unknown. The one exception is the calibration, which may be registered
+     and once it has taken its purpose it is ahead of every later round. A
+     registration superseded before that instant was not standing; one coord
+     reads as corrected after it without being able to rule out an earlier
+     correction (coord names only the newest), one read back absent, and one
+     whose read fails leave the rank undecided, never standing. A later
+     supersession or a late mirror can therefore make a run's rank undecided,
+     which leaves its validity unknown and counts as void, but it never frees
+     a slot for another run nor takes one from it: a run whose rank is
+     undecided leaves every later rank it could be ahead of undecided too, and
+     no run is armed while its rank is undecided. The one exception is the calibration, which may be registered
      again on a new run, up to `replay.max_calibration_runs` in all
      (`THRESHOLDS.toml`). A registration that is void still counts: it spends
      its purpose, and a verdict that needed it reads `unknown`, with reason
@@ -238,7 +245,9 @@ instant_example_offset_g0 = 450981
        is not carried out: the run is refused before its beacon is read, and
        its run may be registered again. A run that was executed all the same
        (an execution line or closing of it is mirrored, or coord serves one)
-       is carried out, counted and void.
+       is carried out, counted and void, and it spends its purpose: it takes
+       its purpose's place as though its mirror had reached `main` by its
+       round.
 
      Only the session that posted a registration may supersede it. Coord does
      not enforce that: any session of the tenant can supersede a finding. A

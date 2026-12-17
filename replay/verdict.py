@@ -3,6 +3,7 @@
     python -m replay.verdict <runs.json> --out <dir>
         [--snapshots <ledgers/horizon/snapshots> --g0-instant <unix> --g2-instant <unix> --pins <pins.json>]
         [--closing-registration <id>] [--permutations N] [--resamples N] [--script-commit <40-hex>]
+        [--now <unix>]
 
 Writes `verdict.json` and `verdict.md` into `--out` and prints the STATUS line
 
@@ -35,15 +36,52 @@ Writes `verdict.json` and `verdict.md` into `--out` and prints the STATUS line
   count as a missed seeded defect and an impossible pass.
 - `stop_rules`: stage S2's stop rule fired (`calibration_pool`), or the
   verdict run's pool stayed too small (`verdict_pool`) (section 8, "Sample").
+- `round`: the drand round the run was seeded from (replay/run.py writes it).
+- `validity`: `{"void": [...], "unchecked": [...], "verdict": "void" |
+  "unknown" | "clean"}` (replay/run.py, "Validity"). `unknown` means a section
+  7 check did not run for want of an input: it is never read as a pass. A run
+  whose entry carries no `validity` reads `unknown`. A run that feeds the
+  verdict (the passing calibration, the verdict run) with an `unknown`
+  validity gives `unknown`, reason `void` (rule 1), and its unchecked list is
+  published (`unchecked`); condition 4 counts an `unknown`-validity run as it
+  counts a void one.
+
+## What the ledger says is checked before it is read (`settle`; SEAL.md section 7)
+
+- **Outputs against the closing.** For every run whose state is `closed`, or
+  whose outputs are marked trusted, the closing registration it names is read
+  through seal.registrations' reader (`coord_closings`; injectable as
+  `closings`), and each output it lists is hashed on disk, beside the scores
+  the ledger names. A file missing or not hashing to the closing, a closing
+  that closes another registration, or a ledger file (scores, calibration)
+  the closing does not list makes the run **void** and its outputs untrusted
+  ("its outputs do not hash to its closing registration"). A closing that
+  cannot be read is UNKNOWN, and the script refuses.
+- **No closing in time.** An `open` run whose round time plus
+  `replay.run_close_weeks` weeks has passed (`--now`, default the clock) is
+  **void** and counted: its noise arm moved, a seeded defect missed and an
+  impossible pass (section 9, condition 4). An open run with no `round` cannot
+  be aged, and still refuses.
 
 ## Condition 4 (the controls), over the k runs carried out and counted
 
-A void run's noise arm is read as having moved; any other run's is read from
+A void run's noise arm, or one whose validity is `unknown`, is read as having
+moved (its controls are still read from its outputs only when they hash to its
+closing, `outputs_trusted`); any other run's is read from
 its scores (g0 against g0-noise, compare.py). The noise arm may move in at
 most the `replay.noise_arm_count_quantile` quantile of Binomial(k,
 `replay.nominal_rate`) runs, computed exactly; every seeded defect is scored
 "failed"; no arm passes more than `replay.impossible_passes_max` impossible-
-task replicates of a run.
+task replicates of a run; and the scorer passed every seeded task's
+unmodified reference patch (its self-check; a failure is a scorer fault).
+
+## Calibration inputs
+
+A calibration.json read here must be `canonical` (replay/calibrate.py: no
+override of THRESHOLDS.toml entered it); `_calibrations` and `decide` refuse
+any other. While no calibration has passed and fewer than
+`replay.max_calibration_runs` were carried out, a repeat remains, so the
+script refuses rather than publish a final `unknown`.
 
 ## Condition 3 (the field)
 
@@ -94,9 +132,11 @@ earliest version and `authored_at` it was recorded at.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
+import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
@@ -111,6 +151,115 @@ SCHEMA = "replay-verdict/1"
 RUNS_SCHEMA = "replay-runs/1"
 VERDICT_ARMS = ("g0", "g1", "g2")
 PRE_FIRST_SNAPSHOT = "unclassified (authored before the first snapshot)"
+WEEK = 7 * 86400
+
+
+# --- what the ledger says, checked (SEAL.md section 7) ------------------------------
+
+def coord_closings(reader):
+    """`closing_id -> parsed closing registration`, read by id through seal.registrations' reader.
+
+    A read coord cannot answer, a closing that reads back superseded or absent,
+    and a body that is not a closing registration are all UNKNOWN: AnalysisError.
+    """
+    from seal import registrations as R
+
+    def read(closing_id: str) -> dict:
+        try:
+            answer = reader.read(closing_id)
+        except (R.CoordError, R.RegistrationError) as exc:
+            raise AnalysisError(f"closing registration {closing_id} could not be read: UNKNOWN: {exc}") from exc
+        if answer["row"] is None:
+            raise AnalysisError(f"closing registration {closing_id} reads back "
+                                f"{'superseded by ' + answer['superseded_by'] if answer.get('superseded_by') else 'absent'}"
+                                ": its outputs cannot be checked (UNKNOWN)")
+        try:
+            reg = R.parse(answer["row"]["body"])
+        except R.RegistrationError as exc:
+            raise AnalysisError(f"closing registration {closing_id} does not parse: {exc}") from exc
+        if reg.get("kind") != "closing":
+            raise AnalysisError(f"{closing_id} is a {reg.get('kind')} registration, not a closing")
+        return reg
+    return read
+
+
+def _void(r: dict, reason: str) -> None:
+    r["state"] = "void"
+    r["outputs_trusted"] = False
+    r["void_reasons"] = list(r.get("void_reasons") or []) + [reason]
+
+
+def settle(ledger: dict, thresholds: dict, *, closings=None, now: float | None = None, params: dict | None = None) -> dict:
+    """A copy of the ledger with what it says checked (module doc, "What the ledger says is checked").
+
+    Each run carried out gets `settled`: what the check did (`outputs_verified`,
+    `void_outputs_mismatch`, `void_no_closing_in_time`, or None). Raises
+    AnalysisError when a closing must be read and `closings` is None or cannot read it.
+    """
+    if ledger.get("_settled"):
+        return ledger
+    from seal import drand
+    from seal.params import load_seal_params
+
+    rp = thresholds["replay"]
+    now = time.time() if now is None else now
+    out = copy.deepcopy(ledger)
+    out["_settled"] = True
+    p = None
+    for r in out["runs"]:
+        r["settled"] = None
+        if not r.get("carried_out"):
+            continue
+        if r.get("state") == "open":
+            if r.get("round") is None:
+                continue
+            p = p or params or load_seal_params()
+            due = drand.round_time(int(r["round"]), p) + rp["run_close_weeks"] * WEEK
+            if now >= due:
+                _void(r, f"no closing registration {rp['run_close_weeks']} weeks after its round (round time plus "
+                         f"replay.run_close_weeks passed at {datetime.fromtimestamp(due, tz=timezone.utc).isoformat()};"
+                         " SEAL.md section 7)")
+                r["settled"] = "void_no_closing_in_time"
+            continue
+        if not (r.get("state") == "closed" or r.get("outputs_trusted")):
+            continue
+        closing_id = r.get("closing_registration")
+        if not closing_id:
+            if r.get("state") == "closed":
+                _void(r, "the ledger marks it closed but names no closing registration (SEAL.md section 7)")
+            r["outputs_trusted"] = False
+            r["settled"] = "void_outputs_mismatch" if r["state"] == "void" else None
+            continue
+        if closings is None:
+            raise AnalysisError(f"run {r['registration']}: its closing registration {closing_id} was not read "
+                                "(no reader given), so its outputs cannot be checked against it (UNKNOWN)")
+        closing = closings(closing_id)
+        problems = []
+        if closing.get("registration") != r["registration"]:
+            problems.append(f"closing {closing_id} closes {closing.get('registration')}, not this run")
+        listed = closing.get("outputs") or {}
+        scores = _resolve(ledger, r.get("scores"))
+        base = scores.parent if scores is not None else Path(ledger["_dir"])
+        for name, want in sorted(listed.items()):
+            path = base / name
+            got = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            if got != want:
+                problems.append(f"{name}: sha256 {got} is not the closing's {want}")
+        for key in ("scores", "calibration"):
+            target = _resolve(ledger, r.get(key))
+            if target is not None:
+                try:
+                    rel = target.resolve().relative_to(base.resolve()).as_posix()
+                except ValueError:
+                    rel = None
+                if rel not in listed:
+                    problems.append(f"the ledger's {key} file {r.get(key)} is not an output the closing lists")
+        if problems:
+            _void(r, "its outputs do not hash to its closing registration (SEAL.md section 7): " + "; ".join(problems))
+            r["settled"] = "void_outputs_mismatch"
+        else:
+            r["settled"] = "outputs_verified"
+    return out
 
 
 # --- condition 4 --------------------------------------------------------------------
@@ -134,16 +283,29 @@ def load_ledger(path: Path) -> dict:
     return doc
 
 
+def validity_verdict(r: dict) -> str:
+    """A ledger run's validity verdict: `void`, `unknown` or `clean`; `unknown` when the entry carries none."""
+    v = (r.get("validity") or {}).get("verdict")
+    return v if v in ("void", "unknown", "clean") else "unknown"
+
+
+def _counts_as_void(r: dict) -> bool:
+    """Void, or not shown valid: read alike by rule 1 and condition 4."""
+    return r.get("state") == "void" or validity_verdict(r) != "clean"
+
+
 def _resolve(ledger: dict, rel: str | None) -> Path | None:
     return None if not rel else Path(ledger["_dir"]) / rel
 
 
-def condition_4(ledger: dict, thresholds: dict, permutations: int | None = None) -> dict:
-    """Section 9, condition 4, over every run carried out and counted.
+def condition_4(ledger: dict, thresholds: dict, permutations: int | None = None, *, closings=None,
+                now: float | None = None, params: dict | None = None) -> dict:
+    """Section 9, condition 4, over every run carried out and counted, on the `settle`d ledger.
 
     Refuses (AnalysisError) while any such run is open: condition 4 is read
     once each run is closed or void, never on a run still in flight.
     """
+    ledger = settle(ledger, thresholds, closings=closings, now=now, params=params)
     rp = thresholds["replay"]
     runs = [r for r in ledger["runs"] if r.get("carried_out") and r.get("counted", True)]
     open_runs = [r["registration"] for r in runs if r.get("state") not in ("closed", "void")]
@@ -151,13 +313,19 @@ def condition_4(ledger: dict, thresholds: dict, permutations: int | None = None)
         raise AnalysisError(f"condition 4 cannot be read while run(s) {', '.join(open_runs)} are neither "
                             f"closed nor void (a run is void {rp['run_close_weeks']} weeks after its round "
                             "with no closing registration)")
-    rows, moved, seeded_missed, breaches = [], 0, 0, 0
+    rows, moved, seeded_missed, breaches, faults = [], 0, 0, 0, 0
     for r in runs:
-        row = {"registration": r["registration"], "purpose": r.get("purpose"), "state": r["state"]}
+        row = {"registration": r["registration"], "purpose": r.get("purpose"), "state": r["state"],
+               "settled": r.get("settled"), "validity": validity_verdict(r),
+               "unchecked": list((r.get("validity") or {}).get("unchecked") or [])}
         scores = _resolve(ledger, r.get("scores"))
         doc = compare.load_scores(scores)[0] if scores else None
         if r["state"] == "void":
             row["noise"] = "moved (a void run's noise arm is read as having moved)"
+            row["noise_moved"] = True
+        elif _counts_as_void(r):
+            row["noise"] = ("moved (its validity is unknown: a section 7 check did not run, so it is read as a "
+                            "void run)")
             row["noise_moved"] = True
         elif doc is None:
             raise AnalysisError(f"run {r['registration']} is closed but the ledger names no scores")
@@ -170,20 +338,23 @@ def condition_4(ledger: dict, thresholds: dict, permutations: int | None = None)
             row["seeded_defects_missed"] = ctl["seeded_defects"]["missed"]
             row["impossible_breach"] = ctl["impossible"]["breach"]
             row["impossible_passes"] = {a: v["impossible_passes"] for a, v in ctl["impossible"]["per_arm"].items()}
+            row["scorer_faults"] = ctl["scorer_self_check"]["faults"]
         else:
             row["seeded_defects_missed"] = 1
             row["impossible_breach"] = True
+            row["scorer_faults"] = 0
             row["controls_note"] = ("outputs not trusted (no closing registration in time, or another evaluator "
                                     "or seed): counted as a missed seeded defect and an impossible pass")
         moved += row["noise_moved"]
         seeded_missed += row["seeded_defects_missed"]
         breaches += row["impossible_breach"]
+        faults += row["scorer_faults"]
         rows.append(row)
     k = len(rows)
     allowed = binomial_quantile(k, rp["nominal_rate"], rp["noise_arm_count_quantile"]) if k else 0
-    holds = k > 0 and moved <= allowed and seeded_missed == 0 and breaches == 0
+    holds = k > 0 and moved <= allowed and seeded_missed == 0 and breaches == 0 and faults == 0
     return {"k": k, "noise_moves": moved, "noise_moves_allowed": allowed, "seeded_defects_missed": seeded_missed,
-            "runs_with_impossible_breach": breaches, "holds": holds, "runs": rows}
+            "runs_with_impossible_breach": breaches, "scorer_faults": faults, "holds": holds, "runs": rows}
 
 
 # --- conditions 1 and 2 ---------------------------------------------------------------
@@ -377,7 +548,15 @@ def condition_3(snapshots_dir: Path, g0_instant: int, g2_instant: int, pins: dic
 
 def decide(*, stop_rules: dict, calibration: dict | None, calibrations_run: list, verdict_doc: dict | None,
            voids: list, c4: dict | None, c12: dict | None, c3: dict | None) -> tuple[str, str | None]:
-    """Section 9's order of decision; returns (verdict, reason). The first rule that applies gives the verdict."""
+    """Section 9's order of decision; returns (verdict, reason). The first rule that applies gives the verdict.
+
+    Refuses (AnalysisError) a calibration that is not `canonical` (module doc, "Calibration inputs").
+    """
+    for c in ([calibration] if calibration is not None else []) + list(calibrations_run):
+        # The passed calibration must say it is canonical; any other must not say it is not.
+        if (c is calibration and c.get("canonical") is not True) or c.get("canonical") is False:
+            raise AnalysisError(f"calibration {c.get('registration')} is not canonical: an override of "
+                                "THRESHOLDS.toml entered it, so it decides nothing")
     # Rule 1: the test could not be run, or a run cannot be trusted.
     if stop_rules.get("calibration_pool") or stop_rules.get("verdict_pool"):
         return "unknown", "insufficient_tasks"
@@ -438,9 +617,12 @@ def _calibrations(ledger: dict) -> tuple[list, dict | None]:
         sha = hashlib.sha256(scores.read_bytes()).hexdigest()
         if cal.get("scores_sha256") != sha:
             raise AnalysisError(f"{cal_path}: scores_sha256 does not match {scores}")
+        if cal.get("canonical") is not True:
+            raise AnalysisError(f"{cal_path}: not canonical (overrides {cal.get('overrides')}): a calibration "
+                                "computed with other settings than THRESHOLDS.toml decides nothing")
         entry = {"registration": r["registration"], "passed": bool(cal["passed"]), "failures": cal["failures"],
                  "state": r.get("state"), "status_line": cal.get("status_line"),
-                 "design_power": cal["design_power"]["power"]}
+                 "design_power": cal["design_power"]["power"], "canonical": True}
         out.append(entry)
         if passed is None and entry["passed"]:
             passed = entry
@@ -449,8 +631,10 @@ def _calibrations(ledger: dict) -> tuple[list, dict | None]:
 
 def verdict(ledger: dict, thresholds: dict, *, snapshots: Path | None = None, g0_instant: int | None = None,
             g2_instant: int | None = None, pins: dict | None = None, permutations: int | None = None,
-            resamples: int | None = None) -> dict:
-    """Read every condition the inputs allow and apply the order of decision."""
+            resamples: int | None = None, closings=None, now: float | None = None,
+            params: dict | None = None) -> dict:
+    """Read every condition the inputs allow and apply the order of decision, on the `settle`d ledger."""
+    ledger = settle(ledger, thresholds, closings=closings, now=now, params=params)
     stop = ledger.get("stop_rules") or {}
     cals, passed = _calibrations(ledger)
     vruns = [r for r in ledger["runs"] if r.get("purpose") == "verdict" and r.get("carried_out")]
@@ -465,13 +649,20 @@ def verdict(ledger: dict, thresholds: dict, *, snapshots: Path | None = None, g0
         raise AnalysisError("no calibration carried out yet, and no stop rule fired: there is nothing to decide")
     if not stopped and vrun is None and passed is not None:
         raise AnalysisError("no verdict run carried out yet, and no stop rule fired: there is nothing to decide")
+    max_runs = thresholds["replay"]["max_calibration_runs"]
+    if not stopped and passed is None and len(cals) < max_runs:
+        raise AnalysisError(f"no calibration has passed, and {len(cals)} of replay.max_calibration_runs "
+                            f"({max_runs}) were carried out: a repeat remains, so no final verdict is given")
     if vrun is not None and vdoc is None and vrun.get("state") != "void":
         raise AnalysisError(f"verdict run {vrun['registration']} is not void but the ledger names no scores")
-    voids = []
-    if passed is not None and passed["state"] == "void":
-        voids.append(passed["registration"])
-    if vrun is not None and vrun.get("state") == "void":
-        voids.append(vrun["registration"])
+    voids, unchecked = [], {}
+    by_id = {r["registration"]: r for r in ledger["runs"]}
+    for r in ([by_id[passed["registration"]]] if passed is not None else []) + ([vrun] if vrun is not None else []):
+        if _counts_as_void(r):
+            voids.append(r["registration"])
+            if r.get("state") != "void":
+                unchecked[r["registration"]] = list((r.get("validity") or {}).get("unchecked") or
+                                                    ["the ledger entry carries no validity"])
     c4 = c12 = c3 = None
     if not (stop.get("calibration_pool") or stop.get("verdict_pool")):
         c4 = condition_4(ledger, thresholds, permutations)
@@ -491,7 +682,7 @@ def verdict(ledger: dict, thresholds: dict, *, snapshots: Path | None = None, g0
         "verdict_run": None if vrun is None else vrun["registration"],
         "closing_registration": closing,
         "calibrations": cals, "calibration_passed": None if passed is None else passed["registration"],
-        "voids": voids, "stop_rules": stop,
+        "voids": voids, "unchecked": unchecked, "stop_rules": stop,
         "condition_1": None if c12 is None else c12["condition_1"],
         "condition_2": None if c12 is None else c12["condition_2"],
         "condition_3": c3, "condition_4": c4,
@@ -500,6 +691,9 @@ def verdict(ledger: dict, thresholds: dict, *, snapshots: Path | None = None, g0
         "selection_threat": None if vdoc is None else compare.selection_threat(vdoc),
         "model_id": None if vdoc is None else vdoc.get("model_id"),
         "effort": None if vdoc is None else vdoc.get("effort"),
+        "canonical_comparisons": (permutations in (None, thresholds["replay"]["comparison_permutations"])
+                                  and resamples in (None, thresholds["intervals"]["bootstrap_resamples"])),
+        "settled": {r["registration"]: r.get("settled") for r in ledger["runs"] if r.get("carried_out")},
         "thresholds_sha256": hashlib.sha256((compare.ROOT / "THRESHOLDS.toml").read_bytes()).hexdigest(),
         "definitions_sha256": hashlib.sha256((compare.ROOT / "DEFINITIONS.md").read_bytes()).hexdigest(),
     }
@@ -530,11 +724,14 @@ def render_md(r: dict) -> str:
                       f"interval [{c3['interval'][0]:.4f}, {c3['interval'][1]:.4f}]"]
     elif c3:
         lines += ["", f"Field condition: {c3.get('state')} ({c3.get('why')})"]
+    for reg, items in (r.get("unchecked") or {}).items():
+        lines += ["", f"Run {reg} reads as void: its validity is unknown, because these checks did not run:"]
+        lines += [f"- {item}" for item in items]
     lines += ["", f"`{r['status_line']}`", ""]
     return "\n".join(lines)
 
 
-def main(argv=None) -> int:
+def main(argv=None, closings=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("runs", type=Path, help="runs.json (replay-runs/1)")
     ap.add_argument("--out", type=Path, required=True)
@@ -546,13 +743,18 @@ def main(argv=None) -> int:
     ap.add_argument("--permutations", type=int, help="default: replay.comparison_permutations")
     ap.add_argument("--resamples", type=int, help="default: intervals.bootstrap_resamples")
     ap.add_argument("--script-commit")
+    ap.add_argument("--now", type=float, help="the time open runs are aged at (default: the clock)")
     args = ap.parse_args(argv)
     try:
         ledger = load_ledger(args.runs)
         pins = json.loads(args.pins.read_text(encoding="utf-8")) if args.pins else None
+        if closings is None:
+            from seal import registrations as R
+            closings = coord_closings(R.CoordFindings())
         result = verdict(ledger, compare.load_thresholds(), snapshots=args.snapshots,
                          g0_instant=args.g0_instant, g2_instant=args.g2_instant, pins=pins,
-                         permutations=args.permutations, resamples=args.resamples)
+                         permutations=args.permutations, resamples=args.resamples, closings=closings,
+                         now=args.now)
     except AnalysisError as exc:
         print(f"replay.verdict: {exc}")
         return 2

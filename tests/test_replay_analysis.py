@@ -141,7 +141,8 @@ def scores_doc(arms: dict[str, list[int]], *, seed=SEED, replicates=3, seeded=(T
             "seed": seed, "model_id": "m", "effort": "high",
             "arms": [{"label": a, "commit": "a" * 40} for a in arms],
             "tasks": tasks, "results": results, "impossible": imp,
-            "seeded_defects": [{"task_id": f"t{i:02d}", "status": "fail" if ok else "pass", "detected": ok}
+            "seeded_defects": [{"task_id": f"t{i:02d}", "status": "fail" if ok else "pass", "detected": ok,
+                                "reference_status": "pass", "reference_passed": True}
                                for i, ok in enumerate(seeded)]}
 
 
@@ -305,13 +306,35 @@ def ledger_with(tmp_path, runs, stop=None):
     return verdict.load_ledger(tmp_path / "runs.json")
 
 
-def run_entry(tmp_path, name, purpose, doc, *, state="closed", trusted=True, cal=None, carried_out=True):
+def honest(ledger):
+    """The closings a ledger's runs name, each listing its run's files as they are on disk."""
+    base = Path(ledger["_dir"])
+    found = {}
+    for r in ledger["runs"]:
+        outputs = {r[k]: hashlib.sha256((base / r[k]).read_bytes()).hexdigest()
+                   for k in ("scores", "calibration") if r.get(k)}
+        found[r["closing_registration"]] = {"kind": "closing", "registration": r["registration"], "outputs": outputs}
+
+    def read(closing_id):
+        if closing_id not in found:
+            raise AnalysisError(f"no closing {closing_id}")
+        return found[closing_id]
+    return read
+
+
+def run_entry(tmp_path, name, purpose, doc, *, state="closed", trusted=True, cal=None, carried_out=True,
+              validity="default"):
     scores = write(tmp_path / f"{name}-scores.json", doc) if doc is not None else None
+    if validity == "default":
+        validity = {"void": ["v"] if state == "void" else [], "unchecked": [],
+                    "verdict": "void" if state == "void" else "clean"}
     entry = {"registration": name, "purpose": purpose, "carried_out": carried_out, "counted": True,
              "state": state, "void_reasons": [], "outputs_trusted": trusted, "scores": scores,
              "closing_registration": f"close-{name}"}
+    if validity is not None:
+        entry["validity"] = validity
     if cal is not None:
-        cal = dict(cal, scores_sha256=hashlib.sha256((tmp_path / scores).read_bytes()).hexdigest())
+        cal = dict({"canonical": True}, **cal, scores_sha256=hashlib.sha256((tmp_path / scores).read_bytes()).hexdigest())
         entry["calibration"] = write(tmp_path / f"{name}-calibration.json", cal)
     return entry
 
@@ -323,38 +346,60 @@ def quiet_doc(arms=("g0", "g0-noise")):
 def test_condition_4_holds_and_counts_a_void_run_as_noise_moved(tmp_path):
     led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc()),
                                  run_entry(tmp_path, "b", "interim", quiet_doc(), state="void")])
-    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200)
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))
     assert c4["k"] == 2 and c4["noise_moves"] == 1 and c4["noise_moves_allowed"] == 1 and c4["holds"]
+
+
+UNKNOWN_VALIDITY = {"void": [], "unchecked": ["g0: the freeze's carried log was not supplied"], "verdict": "unknown"}
+
+
+@pytest.mark.parametrize("validity", [UNKNOWN_VALIDITY, None])
+def test_condition_4_counts_an_unknown_validity_run_as_void(tmp_path, validity):
+    """An unchecked item is never a pass: the run's noise arm reads as moved, like a void run's, and a
+    ledger entry carrying no validity reads unknown."""
+    led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc()),
+                                 run_entry(tmp_path, "b", "interim", quiet_doc(), validity=validity)])
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))
+    assert c4["k"] == 2 and c4["noise_moves"] == 1 and c4["holds"]
+    (b,) = [r for r in c4["runs"] if r["registration"] == "b"]
+    assert b["noise_moved"] is True and b["validity"] == "unknown" and "validity is unknown" in b["noise"]
+    # Its controls are still read from its outputs, which hash to its closing: the seeded defect is caught.
+    assert c4["seeded_defects_missed"] == 0
+    # Two such runs exceed the noise moves k = 2 allows.
+    led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc(), validity=UNKNOWN_VALIDITY),
+                                 run_entry(tmp_path, "b", "interim", quiet_doc(), validity=validity)])
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))
+    assert c4["noise_moves"] == 2 and not c4["holds"]
 
 
 def test_condition_4_untrusted_outputs_count_as_a_miss_and_a_pass(tmp_path):
     led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc(), trusted=False)])
-    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200)
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))
     assert c4["seeded_defects_missed"] == 1 and c4["runs_with_impossible_breach"] == 1 and not c4["holds"]
 
 
 def test_condition_4_fails_on_an_impossible_pass(tmp_path):
     doc = scores_doc({"g0": [3] * 8, "g0-noise": [3] * 8}, impossible={"g0": 1})
     led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", doc)])
-    assert not verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200)["holds"]
+    assert not verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))["holds"]
 
 
 def test_condition_4_refuses_while_a_run_is_open(tmp_path):
     led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc(), state="open")])
     with pytest.raises(AnalysisError, match="neither closed nor void"):
-        verdict.condition_4(led, TH, permutations=200)
+        verdict.condition_4(led, TH, permutations=200, closings=honest(led), now=0)
 
 
 def test_runs_not_carried_out_do_not_count(tmp_path):
     led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc()),
                                  run_entry(tmp_path, "x", "interim", None, carried_out=False, state="void")])
-    assert verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200)["k"] == 1
+    assert verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))["k"] == 1
 
 
 # --- the order of decision --------------------------------------------------------------
 
 VDOC = scores_doc({"g0": [0], "g1": [0], "g2": [0], "g0-noise": [0]})
-PASSED = {"registration": "c", "passed": True, "failures": [], "state": "closed"}
+PASSED = {"registration": "c", "passed": True, "failures": [], "state": "closed", "canonical": True}
 C4_OK = {"holds": True}
 HOLDS = {"state": "holds"}
 
@@ -414,13 +459,32 @@ def test_conditions_1_and_2_from_scores():
     assert fell["condition_2"] == "fails" and fell["e"]["direction"] == "falls"
 
 
-def end_to_end(tmp_path, vdoc, **kw):
+def end_to_end(tmp_path, vdoc, *, cal_validity="default", ver_validity="default", **kw):
     th = small(seeded_defect_tasks_per_run=3)
     cal = {"passed": True, "failures": [], "status_line": "x", "design_power": {"power": 0.9}}
     led = ledger_with(tmp_path, [
-        run_entry(tmp_path, "cal", "calibration", quiet_doc(("g0", "g0-noise", "g0-regress")), cal=cal),
-        run_entry(tmp_path, "ver", "verdict", vdoc)])
-    return verdict.verdict(led, th, permutations=500, **kw)
+        run_entry(tmp_path, "cal", "calibration", quiet_doc(("g0", "g0-noise", "g0-regress")), cal=cal,
+                  validity=cal_validity),
+        run_entry(tmp_path, "ver", "verdict", vdoc, validity=ver_validity)])
+    return verdict.verdict(led, th, permutations=500, closings=honest(led), **kw)
+
+
+@pytest.mark.parametrize("which", ["cal", "ver"])
+def test_an_unknown_validity_run_feeding_the_verdict_is_unknown_void(tmp_path, which):
+    """The passing calibration or the verdict run with an unchecked item: rule 1, reason void, with the
+    unchecked list published."""
+    doc = scores_doc({a: [3, 0] * 5 for a in ("g0", "g0-noise", "g1", "g2")})
+    r = end_to_end(tmp_path, doc, **{f"{which}_validity": UNKNOWN_VALIDITY})
+    assert (r["verdict"], r["reason"]) == ("unknown", "void") and r["voids"] == [which]
+    assert r["unchecked"] == {which: UNKNOWN_VALIDITY["unchecked"]}
+    assert UNKNOWN_VALIDITY["unchecked"][0] in verdict.render_md(dict(r, status_line=verdict.status_line(r)))
+    # A ledger entry carrying no validity is not read as clean either.
+    r = end_to_end(tmp_path, doc, **{f"{which}_validity": None})
+    assert (r["verdict"], r["reason"]) == ("unknown", "void")
+    assert r["unchecked"] == {which: ["the ledger entry carries no validity"]}
+    # Clean on both: the plateau the same scores give (test_end_to_end_plateau_and_status_line).
+    r = end_to_end(tmp_path, doc)
+    assert (r["verdict"], r["reason"], r["unchecked"]) == ("plateau", None, {})
 
 
 def test_end_to_end_plateau_and_status_line(tmp_path):
@@ -442,15 +506,105 @@ def test_calibration_json_must_match_its_scores(tmp_path):
     (tmp_path / entry["scores"]).write_text("{}")
     led = ledger_with(tmp_path, [entry])
     with pytest.raises(AnalysisError, match="scores_sha256"):
-        verdict.verdict(led, TH)
+        verdict.verdict(led, TH, closings=lambda _c: {"registration": "cal", "outputs": {
+            entry["scores"]: hashlib.sha256((tmp_path / entry["scores"]).read_bytes()).hexdigest(),
+            entry["calibration"]: hashlib.sha256((tmp_path / entry["calibration"]).read_bytes()).hexdigest()}})
 
 
 def test_a_failed_calibration_gives_its_reason(tmp_path):
     cal = {"passed": False, "failures": ["noise"], "design_power": {"power": 0.9}}
     led = ledger_with(tmp_path, [
         run_entry(tmp_path, "cal", "calibration", quiet_doc(("g0", "g0-noise", "g0-regress")), cal=cal)])
-    r = verdict.verdict(led, small(seeded_defect_tasks_per_run=3), permutations=200)
+    # One of replay.max_calibration_runs (2) failed: a repeat remains, so no final verdict yet.
+    with pytest.raises(AnalysisError, match="a repeat remains"):
+        verdict.verdict(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))
+    r = verdict.verdict(led, small(seeded_defect_tasks_per_run=3, max_calibration_runs=1), permutations=200,
+                        closings=honest(led))
     assert (r["verdict"], r["reason"]) == ("unknown", "noise")
+
+
+def test_a_closed_run_whose_outputs_do_not_hash_to_its_closing_is_void(tmp_path):
+    led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc())])
+    good = honest(led)
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=good)
+    assert c4["holds"] and c4["runs"][0]["settled"] == "outputs_verified"
+    (tmp_path / "a-scores.json").write_text(json.dumps(scores_doc({"g0": [3] * 8, "g0-noise": [3] * 8},
+                                                                 seeded=(True, True, False))))
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=good)
+    row = c4["runs"][0]
+    assert row["state"] == "void" and row["settled"] == "void_outputs_mismatch" and not c4["holds"]
+    assert c4["noise_moves"] == 1 and c4["seeded_defects_missed"] == 1  # read as moved and missed, not scored
+    other = lambda _c: {"registration": "someone-else", "outputs": {}}  # noqa: E731
+    (tmp_path / "x").mkdir()
+    led2 = ledger_with(tmp_path / "x", [run_entry(tmp_path / "x", "b", "calibration", quiet_doc())])
+    assert verdict.condition_4(led2, small(seeded_defect_tasks_per_run=3), permutations=200,
+                               closings=other)["runs"][0]["settled"] == "void_outputs_mismatch"
+
+
+def test_a_closing_that_cannot_be_read_is_unknown_not_trusted(tmp_path):
+    led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", quiet_doc())])
+    with pytest.raises(AnalysisError, match="UNKNOWN"):
+        verdict.condition_4(led, TH, permutations=200)  # no reader given
+
+    class Down:
+        def read(self, _id):
+            from seal.registrations import CoordError
+            raise CoordError("503")
+    with pytest.raises(AnalysisError, match="UNKNOWN"):
+        verdict.condition_4(led, TH, permutations=200, closings=verdict.coord_closings(Down()))
+
+
+def test_an_open_run_past_its_close_deadline_is_void_and_counted(tmp_path):
+    from seal import drand
+    from seal.params import load_seal_params
+    p = load_seal_params()
+    rnd = 6708597
+    entry = dict(run_entry(tmp_path, "a", "calibration", quiet_doc(), state="open", trusted=False), round=rnd,
+                 closing_registration=None)
+    led = ledger_with(tmp_path, [entry])
+    due = drand.round_time(rnd, p) + TH["replay"]["run_close_weeks"] * 7 * 86400
+    with pytest.raises(AnalysisError, match="neither closed nor void"):
+        verdict.condition_4(led, TH, permutations=200, closings=honest(led), now=due - 1)
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led),
+                             now=due)
+    row = c4["runs"][0]
+    assert row["state"] == "void" and row["settled"] == "void_no_closing_in_time" and c4["k"] == 1
+    assert c4["noise_moves"] == 1 and c4["seeded_defects_missed"] == 1 and c4["runs_with_impossible_breach"] == 1
+
+
+def test_condition_4_counts_a_scorer_that_fails_its_reference_patch(tmp_path):
+    doc = quiet_doc()
+    doc["seeded_defects"][1]["reference_passed"] = False
+    led = ledger_with(tmp_path, [run_entry(tmp_path, "a", "calibration", doc)])
+    c4 = verdict.condition_4(led, small(seeded_defect_tasks_per_run=3), permutations=200, closings=honest(led))
+    assert c4["scorer_faults"] == 1 and not c4["holds"]
+    assert compare.controls(doc, TH)["scorer_self_check"] == {"count": 3, "faults": 1, "all_passed": False}
+
+
+def test_a_non_canonical_calibration_is_refused(tmp_path):
+    cal = {"passed": True, "failures": [], "design_power": {"power": 0.9}, "canonical": False,
+           "overrides": {"simulations": 20}}
+    led = ledger_with(tmp_path, [
+        run_entry(tmp_path, "cal", "calibration", quiet_doc(("g0", "g0-noise", "g0-regress")), cal=cal)])
+    with pytest.raises(AnalysisError, match="not canonical"):
+        verdict._calibrations(led)
+    with pytest.raises(AnalysisError, match="not canonical"):
+        decide(calibration={**PASSED, "canonical": False}, calibrations_run=[{**PASSED, "canonical": False}])
+    assert decide(calibration={**PASSED, "canonical": True}) == ("compounding", None)
+
+
+def test_calibrate_records_whether_it_is_canonical(monkeypatch):
+    th = small(seeded_defect_tasks_per_run=3, power_simulations=20, power_permutations=200,
+               comparison_permutations=500)
+    doc = cal_doc([3] * 30, [3] * 30, [0] * 15 + [3] * 15)
+    monkeypatch.setattr(compare, "load_thresholds", lambda: th)
+    same = calibrate.calibrate(doc, "0" * 64, th, simulations=20, power_permutations=200, permutations=500)
+    assert same["canonical"] is True and same["overrides"] == {}
+    other = calibrate.calibrate(doc, "0" * 64, th, simulations=21, power_permutations=200, permutations=500)
+    assert other["canonical"] is False and other["overrides"] == {"simulations": 21}
+    monkeypatch.setattr(compare, "load_thresholds", lambda: TH)
+    assert "thresholds" in calibrate.calibrate(doc, "0" * 64, th, simulations=20, power_permutations=200,
+                                               permutations=500)["overrides"]
 
 
 # --- condition 3 (the field) --------------------------------------------------------------
@@ -612,7 +766,8 @@ def test_verdict_cli_writes_the_status_line(tmp_path, capsys):
     runs = [run_entry(tmp_path, "cal", "calibration", th_doc, cal=cal),
             run_entry(tmp_path, "ver", "verdict", vdoc)]
     write(tmp_path / "runs.json", {"schema": "replay-runs/1", "programme": 1, "stop_rules": {}, "runs": runs})
-    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"), "--permutations", "300"])
+    rc = verdict.main([str(tmp_path / "runs.json"), "--out", str(tmp_path / "out"), "--permutations", "300"],
+                      closings=honest(verdict.load_ledger(tmp_path / "runs.json")))
     out = capsys.readouterr().out.strip()
     # The CLI reads the registered seeded_defect_tasks_per_run (3): the docs carry 3.
     assert rc == 0 and out == "rsi_verdict: plateau arms=g0,g1,g2 run=close-ver"

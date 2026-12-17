@@ -60,10 +60,16 @@ def schedule_reg(g0: int = G0, expiry: int | None = None) -> dict:
     return R.parse(body)
 
 
+STOOD = R.Standing(R.StandingState.STOOD)
+
+
 def freeze_log(role: str, commit: str, instant: int) -> dict:
     start, end = schedule.role_week(role, G0, P)
     return {
         "schema": settle.FREEZE_SCHEMA, "mode": "freeze", "ok": True, "role": role, "week_start": start,
+        "in_window": True,
+        "github": {"github_run_id": "11", "github_run_attempt": "1", "github_sha": EVAL,
+                   "github_ref": "refs/tags/evaluator-1", "runner_environment": "github-hosted"},
         "items": [
             {"type": "entry", "time_unix": start - 100, "time": iso(start - 100), "kind": "push",
              "before": "0" * 40, "after": C2, "id": 1},
@@ -106,11 +112,11 @@ def in_window(role: str) -> float:
 
 def known_programme() -> dict[str, R.Known]:
     return {
-        DEF_ID: R.Known(definitions(), G0 - 30 * 86400),
-        SCHED_ID: R.Known(schedule_reg(), G0 - 8 * 86400),
-        F0: R.Known(freeze_reg("g0"), in_window("g0")),
-        F1: R.Known(freeze_reg("g1"), in_window("g1")),
-        F2: R.Known(freeze_reg("g2"), in_window("g2")),
+        DEF_ID: R.Known(definitions(), G0 - 30 * 86400, STOOD),
+        SCHED_ID: R.Known(schedule_reg(), G0 - 8 * 86400, STOOD),
+        F0: R.Known(freeze_reg("g0"), in_window("g0"), STOOD),
+        F1: R.Known(freeze_reg("g1"), in_window("g1"), STOOD),
+        F2: R.Known(freeze_reg("g2"), in_window("g2"), STOOD),
     }
 
 
@@ -316,6 +322,128 @@ def test_freeze_round_checked_against_the_pinned_chain_when_an_audit_fetched_it(
     assert any("does not verify (round_mismatch)" in r for r in reasons)
 
 
+def _log_for(role: str, **change) -> tuple[bytes, str]:
+    """A freeze's carried log (as `freeze_reg` names it), with top-level or `github` fields changed."""
+    instant = schedule.instant(role, G0, bytes.fromhex(SIG), P)
+    log = freeze_log(role, C1, instant)
+    for key, value in change.items():
+        if key.startswith("github_"):
+            log["github"][key] = value
+        else:
+            log[key] = value
+    raw = json.dumps(log).encode()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _runs(role: str, *runs: tuple[int, int, str]) -> dict[str, list[dict]]:
+    """GitHub's freeze-mode runs list for a role: (run_id, seconds after the window opens, conclusion)."""
+    open_ = schedule.role_window(role, G0, P)[0]
+    return {role: [{"run_id": rid, "started_at": iso(open_ + dt_), "conclusion": c} for rid, dt_, c in runs]}
+
+
+def _full_freeze_ctx(role: str, monkeypatch, **kw) -> tuple[dict, R.Context]:
+    """Every input a freeze check reads, supplied; the drawing round's pairing check stubbed, since no
+    recorded round draws these synthetic weeks (test_freeze_round_checked_against_the_pinned_chain...
+    exercises the real check)."""
+    monkeypatch.setattr(drand, "verify_round", lambda round_json, number, p: None)
+    raw, digest = _log_for(role, **kw.pop("log", {}))
+    reg = freeze_reg(role, log_sha=digest, **kw.pop("reg", {}))
+    number = schedule.drawing_round(role, G0, P)
+    ctx = freeze_ctx(role, logs={digest: raw}, rounds={number: {"round": number, "signature": SIG}},
+                     freeze_runs=kw.pop("runs", _runs(role, (10, 30, "failure"), (11, 60, "success"))),
+                     evaluator_files=dict.fromkeys(R.DEFINITION_FILES, H), **kw)
+    return reg, ctx
+
+
+@pytest.mark.parametrize("role", ["g0", "g1", "g2"])
+def test_a_freeze_with_every_input_supplied_is_clean(role, monkeypatch):
+    reg, ctx = _full_freeze_ctx(role, monkeypatch)
+    out = R.validate(reg, ctx)
+    assert out == [] and out.unchecked == [] and out.verdict == "clean"
+
+
+def test_a_freeze_whose_inputs_are_missing_is_unknown_not_clean():
+    out = R.validate(freeze_reg("g0"), freeze_ctx("g0"))
+    assert out == [] and out.verdict == "unknown"
+    text = " | ".join(out.unchecked)
+    assert "was not fetched" in text  # the round, so the instant rests on an unverified signature
+    assert "carried log" in text and "was not supplied" in text
+    assert "runs list" in text
+    assert "evaluator" in text and "hash to the definitions registration's values is UNKNOWN" in text
+    # A freeze whose schedule is not known is unknown, not void.
+    known = known_programme()
+    del known[SCHED_ID]
+    out = R.validate(freeze_reg("g1"), R.Context(created_at=in_window("g1"), known=known, params=P))
+    assert out == [] and out.verdict == "unknown" and "is not known" in out.unchecked[0]
+
+
+def test_freeze_void_when_its_settle_run_started_outside_the_window(monkeypatch):
+    open_, close = schedule.role_window("g1", G0, P)
+    for started in (open_ - 1, close):
+        settle_run = {"run_id": 11, "run_attempt": 1, "head_sha": EVAL, "started_at": iso(started),
+                      "week_start": schedule.role_week("g1", G0, P)[0], "html_url": "u"}
+        _, body = R.build_freeze(**dict(_freeze_kwargs("g1"), round_number=schedule.drawing_round("g1", G0, P),
+                                        instant=schedule.instant("g1", G0, bytes.fromhex(SIG), P),
+                                        settle_run=settle_run, land=None))
+        assert any("settle run started at" in r for r in R.validate(R.parse(body), freeze_ctx("g1")))
+
+
+@pytest.mark.parametrize("change, expect", [
+    ({"in_window": False}, "did not start in its role's freeze window"),
+    ({"github_sha": "f" * 40}, "not settle_run.head_sha"),
+    ({"github_ref": "refs/heads/main"}, "not a tag"),
+    ({"github_run_id": "12"}, "not settle run 11's"),
+])
+def test_freeze_void_when_its_carried_log_is_not_the_named_runs_read(change, expect, monkeypatch):
+    reg, ctx = _full_freeze_ctx("g1", monkeypatch, log=change)
+    reasons = R.validate(reg, ctx)
+    assert any(expect in r for r in reasons), reasons
+
+
+def test_freeze_names_the_first_completed_run_and_every_earlier_failed_one(monkeypatch):
+    reg, ctx = _full_freeze_ctx("g1", monkeypatch, runs=_runs("g1", (9, 10, "success"), (11, 60, "success")))
+    assert any("not the first completed one (9)" in r for r in R.validate(reg, ctx))
+    reg, ctx = _full_freeze_ctx("g1", monkeypatch, runs=_runs("g1", (8, 5, "cancelled"), (10, 30, "failure"),
+                                                              (11, 60, "success")))
+    assert any("failed_runs omits" in r and "'8'" in r for r in R.validate(reg, ctx))
+    # A run started outside the window is not the role's, and a later completed one changes nothing.
+    reg, ctx = _full_freeze_ctx("g1", monkeypatch, runs=_runs("g1", (7, -5, "success"), (10, 30, "failure"),
+                                                              (11, 60, "success"), (12, 90, "success")))
+    assert R.validate(reg, ctx).verdict == "clean"
+    reg, ctx = _full_freeze_ctx("g1", monkeypatch, runs=_runs("g1", (10, 30, "failure")))
+    assert any("no completed run" in r for r in R.validate(reg, ctx))
+
+
+def test_g0s_evaluator_files_must_hash_to_the_definitions_registration(monkeypatch):
+    reg, ctx = _full_freeze_ctx("g0", monkeypatch)
+    ctx.evaluator_files = dict(ctx.evaluator_files, **{"SEAL.md": "0" * 64})
+    assert any("do not hash to the definitions registration's values: ['SEAL.md']" in r
+               for r in R.validate(reg, ctx))
+    del ctx.known[DEF_ID]
+    out = R.validate(reg, ctx)
+    assert out == [] and any("UNKNOWN" in u for u in out.unchecked)
+
+
+def test_a_later_roles_freeze_is_checked_against_the_g0_freeze_that_stood(monkeypatch):
+    reg, ctx = _full_freeze_ctx("g1", monkeypatch)
+    other = str(uuid.UUID(int=99, version=4))
+    ctx.known[F0] = R.Known(ctx.known[F0].reg, ctx.known[F0].created_at,
+                            R.Standing(R.StandingState.SUPERSEDED_BEFORE, "x"))
+    ctx.known[other] = R.Known(freeze_reg("g0", head_sha="f" * 40) | {"evaluator": "f" * 40},
+                               in_window("g0"), STOOD)
+    # The superseded g0 freeze is skipped; the one that stood names another evaluator.
+    assert any("evaluator commit g0's freeze names" in r for r in R.validate(reg, ctx))
+    # Two that stood: ambiguous, so unchecked rather than a guess.
+    ctx.known[F0] = R.Known(ctx.known[F0].reg, ctx.known[F0].created_at, STOOD)
+    out = R.validate(reg, ctx)
+    assert out == [] and any("2 g0 freezes" in u for u in out.unchecked)
+    # Standing not decided: not the role's freeze either.
+    del ctx.known[other]
+    ctx.known[F0] = R.Known(ctx.known[F0].reg, ctx.known[F0].created_at)
+    out = R.validate(reg, ctx)
+    assert out == [] and any("none of them known to have stood" in u for u in out.unchecked)
+
+
 # --- run ------------------------------------------------------------------------------------
 
 
@@ -374,22 +502,157 @@ def test_retrospective_and_closing():
     known = dict(known_programme(), **{RUN_ID: R.Known(run, run_created)})
     drand_close = R.parse(R.build_closing(registration=RUN_ID, outputs={"scores.json": H},
                                           beacon={"source": "drand", "round": run["round"], "signature": SIG})[1])
-    assert R.validate(drand_close, R.Context(created_at=run_created + 9 * 86400, known=known, params=P)) == []
+    out = R.validate(drand_close, R.Context(created_at=run_created + 9 * 86400, known=known, params=P))
+    assert out == [] and out.verdict == "unknown" and "not verified" in out.unchecked[0]
     wrong = R.parse(R.build_closing(registration=RUN_ID, outputs={"scores.json": H},
                                     beacon={"source": "drand", "round": run["round"] + 1, "signature": SIG})[1])
     assert R.validate(wrong, R.Context(created_at=run_created, known=known, params=P)) != []
+    out = R.validate(drand_close, R.Context(created_at=run_created, params=P))
+    assert out == [] and out.verdict == "unknown" and "is not known" in out.unchecked[0]
 
-    open_, close = schedule.settle_window(run["round"], P)
-    nist = dict(source="nist", pulse_index=2054216, output_value="aa" * 64, certificate_id="bb" * 64)
-    settled = [{"run_id": 3, "started_at": iso(open_ + 60), "attestation": {"sha256": H, "path": "a"}}]
-    nist_close = R.parse(R.build_closing(registration=RUN_ID, outputs={"scores.json": H}, beacon=nist,
-                                         settle_runs=settled)[1])
-    assert R.validate(nist_close, R.Context(created_at=close, known=known, params=P)) == []
-    assert any("before the settle window closed" in r
-               for r in R.validate(nist_close, R.Context(created_at=close - 1, known=known, params=P)))
-    unsettled = R.parse(R.build_closing(registration=RUN_ID, outputs={"scores.json": H}, beacon=nist,
-                                        settle_runs=[dict(settled[0], started_at=iso(close + 1))])[1])
-    assert any("no settle run" in r for r in R.validate(unsettled, R.Context(created_at=close, known=known, params=P)))
+
+def test_a_drand_close_verifies_its_round_when_the_round_is_in_context():
+    vector = json.loads((ROOT / P["vectors"]["drand_round_file"]).read_text(encoding="utf-8"))
+    number = vector["round"]
+    run, run_created = run_reg(rnd=number, created=drand.round_time(number, P) - 2 * 86400)
+    known = {RUN_ID: R.Known(run, run_created)}
+    close = lambda sig: R.parse(R.build_closing(registration=RUN_ID, outputs={"scores.json": H},
+                                                beacon={"source": "drand", "round": number, "signature": sig})[1])
+    ctx = lambda rounds: R.Context(created_at=run_created + 86400 * 3, known=known, params=P, rounds=rounds)
+    assert R.validate(close(vector["signature"]), ctx({number: vector})).verdict == "clean"
+    assert any("not the one the pinned chain serves" in r for r in R.validate(close(SIG), ctx({number: vector})))
+    sig = bytearray(bytes.fromhex(vector["signature"]))
+    sig[40] ^= 0x01
+    tampered = dict(vector, signature=sig.hex(), randomness=hashlib.sha256(bytes(sig)).hexdigest())
+    assert any("does not verify" in r for r in R.validate(close(sig.hex()), ctx({number: tampered})))
+
+
+NIST_BEACON = dict(source="nist", pulse_index=2054216, output_value="aa" * 64, certificate_id="bb" * 64)
+
+
+def _settle_log(run_id: int, rnd: int, *, any_verifies: bool, registration: str = RUN_ID, sha: str = EVAL,
+                ref: str = "refs/tags/evaluator-1") -> bytes:
+    return json.dumps({"mode": "settle", "registration": registration, "round": rnd, "any_verifies": any_verifies,
+                       "github": {"github_run_id": str(run_id), "github_sha": sha, "github_ref": ref}}).encode()
+
+
+def _settle_entry(run_id: int, started: float, rnd: int, log: bytes, **change) -> dict:
+    return {"run_id": run_id, "started_at": iso(started), "mode": "settle", "registration": RUN_ID, "round": rnd,
+            "head_sha": EVAL, "conclusion": "success",
+            "log": {"sha256": hashlib.sha256(log).hexdigest(), "path": f"settle/{run_id}.json"},
+            "attestation": {"sha256": H, "path": f"settle/{run_id}.bundle"}, **change}
+
+
+def _nist_close(*, runs=None, logs=None, reads=None, created_at=None, pulse=None, listed=None):
+    """A NIST-seeded close of the run registration and a context holding every input it reads."""
+    run, run_created = run_reg()
+    rnd = run["round"]
+    open_, close = schedule.settle_window(rnd, P)
+    if runs is None:
+        log = _settle_log(3, rnd, any_verifies=False)
+        runs, logs = [_settle_entry(3, open_ + 60, rnd, log)], {hashlib.sha256(log).hexdigest(): log}
+    allowed = schedule.fallback_allowed_from(rnd, P)
+    reads = reads if reads is not None else [{"time": iso(allowed + 5), "outcome": "http_503"}]
+    reg = R.parse(R.build_closing(registration=RUN_ID, outputs={"scores.json": H}, beacon=NIST_BEACON,
+                                  settle_runs=runs, drand_reads=reads)[1])
+    ctx = R.Context(created_at=close if created_at is None else created_at,
+                    known=dict(known_programme(), **{RUN_ID: R.Known(run, run_created)}), params=P,
+                    logs=logs or {}, nist_pulse={"pulseIndex": 2054216, "outputValue": "AA" * 64} if pulse is None
+                    else pulse, settle_runs=[{"run_id": r["run_id"], "started_at": r["started_at"]} for r in runs]
+                    if listed is None else listed)
+    return reg, ctx, rnd, (open_, close)
+
+
+def test_a_nist_close_with_every_input_supplied_is_clean():
+    reg, ctx, _, _ = _nist_close()
+    out = R.validate(reg, ctx)
+    assert out == [] and out.verdict == "clean"
+
+
+def test_a_nist_close_is_void_for_each_section_4_reason():
+    reg, ctx, rnd, (open_, close) = _nist_close()
+    ctx.created_at = close - 1
+    assert any("before the settle window closed" in r for r in R.validate(reg, ctx))
+
+    reg, ctx, _, _ = _nist_close(pulse={"pulseIndex": 2054217, "outputValue": "AA" * 64})
+    assert any("not the one section 4 selects" in r for r in R.validate(reg, ctx))
+
+    allowed = schedule.fallback_allowed_from(rnd, P)
+    reg, ctx, _, _ = _nist_close(reads=[{"time": iso(allowed - 5), "outcome": "http_503"},
+                                        {"time": iso(allowed + 5), "outcome": "verified"}])
+    assert any("fallback_wait_seconds" in r for r in R.validate(reg, ctx))
+
+    log = _settle_log(3, rnd, any_verifies=False)
+    late = [_settle_entry(3, close + 1, rnd, log)]
+    reg, ctx, _, _ = _nist_close(runs=late, logs={hashlib.sha256(log).hexdigest(): log})
+    assert any("no counting settle run" in r for r in R.validate(reg, ctx))
+
+    reg, ctx, _, _ = _nist_close(listed=[{"run_id": 3, "started_at": iso(open_ + 60)},
+                                         {"run_id": 2, "started_at": iso(open_ + 30)}])
+    assert any("omits runs GitHub started in the window: ['2']" in r for r in R.validate(reg, ctx))
+
+
+def test_the_first_counting_settle_run_decides_and_a_verified_drand_read_voids_the_nist_outputs():
+    run, _ = run_reg()
+    rnd = run["round"]
+    open_, _ = schedule.settle_window(rnd, P)
+    verified = _settle_log(4, rnd, any_verifies=True)
+    unverified = _settle_log(5, rnd, any_verifies=False)
+    foreign_log = _settle_log(2, rnd, any_verifies=False, registration=CLOSE_ID)
+    logs = {hashlib.sha256(b).hexdigest(): b for b in (verified, unverified, foreign_log)}
+    runs = [
+        _settle_entry(5, open_ + 600, rnd, unverified),  # listed first, started later: does not decide
+        _settle_entry(4, open_ + 60, rnd, verified),  # the first counting run: its drand read verified
+        _settle_entry(2, open_ + 10, rnd, foreign_log, registration=CLOSE_ID),  # another registration's: no count
+        _settle_entry(1, open_ + 5, rnd, unverified, mode="freeze"),  # freeze mode never counts
+    ]
+    reg, ctx, _, _ = _nist_close(runs=runs, logs=logs)
+    reasons = R.validate(reg, ctx)
+    assert any("settle run 4 logged the drand round verifying" in r and "decide nothing" in r for r in reasons)
+    # The same runs with the first one's read failing: the NIST outputs count.
+    runs[1] = _settle_entry(4, open_ + 60, rnd, _settle_log(4, rnd, any_verifies=False))
+    logs[runs[1]["log"]["sha256"]] = _settle_log(4, rnd, any_verifies=False)
+    reg, ctx, _, _ = _nist_close(runs=runs, logs=logs)
+    assert R.validate(reg, ctx).verdict == "clean"
+    # A first counting run that ended first: no settling read.
+    runs[1] = dict(runs[1], conclusion="cancelled")
+    reg, ctx, _, _ = _nist_close(runs=runs, logs=logs)
+    assert any("ended cancelled" in r for r in R.validate(reg, ctx))
+
+
+def test_a_nist_close_whose_inputs_are_missing_is_unknown():
+    reg, ctx, _, _ = _nist_close()
+    ctx.logs, ctx.nist_pulse, ctx.settle_runs = {}, None, None
+    out = R.validate(reg, ctx)
+    assert out == [] and out.verdict == "unknown"
+    text = " | ".join(out.unchecked)
+    assert "log was not supplied" in text and "pulse" in text and "runs list" in text
+    # A carried log that is not the run's own read decides nothing either way: void.
+    rnd = reg["settle_runs"][0]["round"]
+    log = _settle_log(3, rnd, any_verifies=False, ref="refs/heads/main")
+    open_ = schedule.settle_window(rnd, P)[0]
+    reg, ctx, _, _ = _nist_close(runs=[_settle_entry(3, open_ + 60, rnd, log)],
+                                 logs={hashlib.sha256(log).hexdigest(): log})
+    assert any("is not that run's settling read" in r for r in R.validate(reg, ctx))
+
+
+def test_a_closing_settle_run_must_record_what_decides_whether_it_counts():
+    with pytest.raises(R.RegistrationError, match="each settle run needs"):
+        R.build_closing(registration=RUN_ID, outputs={"a": H}, beacon=NIST_BEACON,
+                        settle_runs=[{"run_id": 3, "started_at": iso(G0), "attestation": {"sha256": H, "path": "a"}}])
+
+
+def test_validators_report_unchecked_inputs_instead_of_passing():
+    reg = definitions()
+    out = R.validate(reg, R.Context(created_at=0, params=P))
+    assert out == [] and out.verdict == "unknown"
+    out = R.validate(schedule_reg(), R.Context(created_at=G0 - P["freeze"]["schedule_notice_seconds"], params=P))
+    assert out == [] and out.verdict == "unknown" and "definitions registration" in out.unchecked[0]
+    run, created = run_reg()
+    out = R.validate(run, R.Context(created_at=created, known=known_programme(), params=P))
+    assert out == [] and out.verdict == "unknown" and "image" in out.unchecked[0]
+    out = R.validate(run, R.Context(created_at=created, params=P, image_digest="sha256:" + "c" * 64))
+    assert out == [] and any("is not known" in u for u in out.unchecked)
 
 
 # --- the STATUS.md mirror ---------------------------------------------------------------------
@@ -426,20 +689,32 @@ def test_the_mirror_line_counts_as_first_committed_not_as_it_reads_now(tmp_path)
 
 
 class FakeCoord:
-    """Coord's /coord/agent-findings, by-id reads hiding a superseded row and naming its correction."""
+    """Coord's /coord/agent-findings, by-id reads hiding a superseded row and naming its correction.
+
+    A finding can be superseded more than once; as coord's `superseded_by()` does
+    (findings.rs: `ORDER BY s.created_at DESC LIMIT 1`), a by-id read names only
+    the NEWEST of its correctors.
+    """
 
     def __init__(self):
         self.rows: dict[str, dict] = {}
-        self.supersedes: dict[str, str] = {}  # superseded id -> correcting id
+        self.correctors: dict[str, list[str]] = {}  # superseded id -> every correcting id
+        self.created: dict[str, float] = {}
         self.available = True
         self.posted: list[dict] = []
         self.tamper = False
+        self.dedup = False
 
     def add(self, fid: str, body: str, created: float, supersedes: str | None = None) -> None:
         self.rows[fid] = {"finding_id": fid, "body": body, "title": "t", "created_at": iso(created),
                           "topic": R.TOPIC, "kind": R.FINDING_KIND}
+        self.created[fid] = created
         if supersedes:
-            self.supersedes[supersedes] = fid
+            self.correctors.setdefault(supersedes, []).append(fid)
+
+    def superseded_by(self, fid: str) -> str | None:
+        by = self.correctors.get(fid)
+        return max(by, key=lambda c: self.created[c]) if by else None
 
     def __call__(self, method, url, headers, body):
         assert headers["Authorization"] == "Bearer device-jwt"
@@ -449,15 +724,15 @@ class FakeCoord:
             self.posted.append(payload)
             fid = str(uuid.uuid4())
             self.add(fid, payload["body"] + ("x" if self.tamper else ""), G0)
-            return 201, json.dumps({"posted": True, "finding": self.rows[fid]}).encode()
+            finding = dict(self.rows[fid], **({"deduplicated": True} if self.dedup else {}))
+            return 201, json.dumps({"posted": True, "finding": finding}).encode()
         fid = url.split("finding_id=")[1].split("&")[0]
         if not self.available:
             return 200, json.dumps({"findings": [], "available": False, "finding_id_applied": fid}).encode()
-        hidden = fid in self.supersedes
-        rows = [self.rows[fid]] if fid in self.rows and not hidden else []
+        by = self.superseded_by(fid)
+        rows = [self.rows[fid]] if fid in self.rows and by is None else []
         return 200, json.dumps({"count": len(rows), "findings": rows, "available": True,
-                                "finding_id_applied": fid,
-                                "superseded_by": self.supersedes.get(fid)}).encode()
+                                "finding_id_applied": fid, "superseded_by": by}).encode()
 
 
 def client(fake: FakeCoord) -> R.CoordFindings:
@@ -488,25 +763,105 @@ def test_an_unavailable_store_or_a_refusal_is_unknown_never_absent():
 
 
 def test_stood_at():
+    S = R.StandingState
     fake = FakeCoord()
     a, b, c, d = ids(4)
     fake.add(a, "body", G0)
-    assert R.stood_at(a, G0 + 10, client(fake))
+    assert R.stood_at(a, G0 + 10, client(fake)).state is S.STOOD
 
-    fake.add(b, "body", G0 + 100, supersedes=a)  # superseded after the instant: it stood
-    stood = R.stood_at(a, G0 + 10, client(fake))
-    assert stood and stood.superseded_by == b
-    stood = R.stood_at(a, G0 + 100, client(fake))  # superseded at the instant: it did not
-    assert not stood and "at or before the instant" in stood.reason
+    # Superseded after the instant: coord names only the newest correction, so an earlier one at or
+    # before the instant cannot be ruled out. Corrected, not shown before: never "stood".
+    fake.add(b, "body", G0 + 100, supersedes=a)
+    st = R.stood_at(a, G0 + 10, client(fake))
+    assert st.state is S.CORRECTED_UNPROVEN_BEFORE and st.superseded_by == b and "after the instant" in st.reason
+    st = R.stood_at(a, G0 + 100, client(fake))  # superseded at the instant: it did not stand
+    assert st.state is S.SUPERSEDED_BEFORE and "at or before the instant" in st.reason
 
-    fake.add(c, "body", G0 + 200, supersedes=b)  # the correction itself corrected: its time is hidden
-    stood = R.stood_at(a, G0 + 10, client(fake))
-    assert not stood and stood.reason.startswith("unknown")
-    assert not R.stood_at(a, G0 + 300, client(fake))  # the chain's head precedes the instant
+    # The correction itself corrected: its time is hidden, its chain bounds it from above.
+    fake.add(c, "body", G0 + 200, supersedes=b)
+    st = R.stood_at(a, G0 + 10, client(fake))
+    assert st.state is S.CORRECTED_UNPROVEN_BEFORE and c in st.reason
+    st = R.stood_at(a, G0 + 300, client(fake))  # the chain's head precedes the instant
+    assert st.state is S.SUPERSEDED_BEFORE and c in st.reason
 
-    stood = R.stood_at(d, G0, client(fake))
-    assert not stood and stood.reason.startswith("absent")
-    assert not bool(R.Standing(False, "x"))
+    st = R.stood_at(d, G0, client(fake))
+    assert st.state is S.UNKNOWN and st.reason.startswith("absent")
+    with pytest.raises(TypeError):
+        bool(st)  # no truth value to misread
+    assert not any(R.Standing(s).stood for s in (S.UNKNOWN, S.SUPERSEDED_BEFORE, S.CORRECTED_UNPROVEN_BEFORE))
+
+
+def test_stood_at_a_registration_corrected_before_and_again_after_the_instant_is_not_stood():
+    """The session that corrects its registration before the round, sees the seed, then corrects it
+    again after: coord's by-id read names only the NEWEST correction, which postdates the instant."""
+    S = R.StandingState
+    fake = FakeCoord()
+    reg, early, late = ids(3)
+    fake.add(reg, "body", G0)
+    fake.add(early, "body", G0 + 50, supersedes=reg)
+    st = R.stood_at(reg, G0 + 100, client(fake))
+    assert st.state is S.SUPERSEDED_BEFORE and st.superseded_by == early
+    fake.add(late, "body", G0 + 500, supersedes=reg)
+    assert client(fake).read(reg)["superseded_by"] == late  # coord hides the earlier correction
+    st = R.stood_at(reg, G0 + 100, client(fake))
+    assert st.state is S.CORRECTED_UNPROVEN_BEFORE and st.superseded_by == late
+
+
+def test_stood_at_a_chain_that_breaks_or_runs_long_is_corrected_not_shown_before():
+    S = R.StandingState
+    fake = FakeCoord()
+    reg, ghost = ids(2)
+    fake.add(reg, "body", G0)
+    fake.correctors[reg] = [ghost]  # a correction that reads back as neither a row nor superseded
+    fake.created[ghost] = G0 + 1
+    st = R.stood_at(reg, G0 + 100, client(fake))
+    assert st.state is S.CORRECTED_UNPROVEN_BEFORE and "neither a row nor superseded" in st.reason
+
+    fake = FakeCoord()
+    chain = ids(5)
+    fake.add(chain[0], "body", G0)
+    for prev, nxt in zip(chain, chain[1:]):
+        fake.add(nxt, "body", G0 + 1, supersedes=prev)
+    st = R.stood_at(chain[0], G0 + 100, client(fake), max_hops=2)
+    assert st.state is S.CORRECTED_UNPROVEN_BEFORE and "max_hops" in st.reason
+
+
+def test_stood_at_is_unknown_when_a_coord_read_fails():
+    """A read that fails decides nothing: UNKNOWN, apart from every decided state."""
+    S = R.StandingState
+    fake = FakeCoord()
+    reg, corr = ids(2)
+    fake.add(reg, "body", G0)
+    fake.add(corr, "body", G0 + 500, supersedes=reg)
+    fake.available = False  # coord.findings unavailable: the read raises CoordError
+    st = R.stood_at(reg, G0 + 100, client(fake))
+    assert st.state is S.UNKNOWN and "failed" in st.reason
+    garbled = R.CoordFindings(base_url="https://c", token=lambda: "device-jwt",
+                              transport=lambda *a: (502, b"bad gateway"))
+    assert R.stood_at(reg, G0 + 100, garbled).state is S.UNKNOWN
+    # The first hop reads; the correction's read fails.
+    calls = []
+
+    def flaky(method, url, headers, body):
+        calls.append(url)
+        return fake(method, url, headers, body) if len(calls) == 1 else (503, b"{}")
+
+    fake.available = True
+    st = R.stood_at(reg, G0 + 100, R.CoordFindings(base_url="https://c", token=lambda: "device-jwt",
+                                                    transport=flaky))
+    assert st.state is S.UNKNOWN and corr in st.reason and st.superseded_by == corr
+
+
+def test_a_deduplicated_post_and_a_non_json_read_are_errors():
+    fake = FakeCoord()
+    title, body = R.build_definitions(C1, {"DEFINITIONS.md": H, "THRESHOLDS.toml": H, "SEAL.md": H})
+    fake.dedup = True
+    with pytest.raises(R.CoordError, match="fresh finding"):
+        client(fake).post(title, body)
+    garbled = R.CoordFindings(base_url="https://c", token=lambda: "device-jwt",
+                              transport=lambda *a: (200, b"<html>gateway</html>"))
+    with pytest.raises(R.CoordError, match="no JSON"):
+        garbled.read(F0)
 
 
 def test_names_closure_follows_freezes_to_their_schedule_and_definitions():
@@ -530,3 +885,14 @@ def test_names_closure_follows_freezes_to_their_schedule_and_definitions():
     interim, _ = run_reg("interim")
     closure = R.names_closure(interim, client(fake))
     assert closure[F1]["row"] is None and closure[F1]["superseded_by"] is None
+
+
+def test_a_closing_carries_the_runs_validity_by_digest():
+    validity = {"verdict": "unknown", "sha256": H, "path": "validity.json"}
+    closing = R.parse(R.build_closing(registration=RUN_ID, outputs={"validity.json": H},
+                                      beacon={"source": "drand", "round": 1, "signature": SIG},
+                                      validity=validity)[1])
+    assert closing["validity"] == validity
+    with pytest.raises(R.RegistrationError, match="validity"):
+        R.build_closing(registration=RUN_ID, outputs={"a": H}, beacon={"source": "drand", "round": 1, "signature": SIG},
+                        validity=dict(validity, verdict="pass"))

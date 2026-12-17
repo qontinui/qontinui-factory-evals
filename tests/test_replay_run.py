@@ -153,6 +153,16 @@ class Prog:
     ids: dict
     bodies: dict  # finding id -> (body, created_at)
     round: int
+    logs: dict = dataclasses.field(default_factory=dict)  # carried freeze logs: sha256 -> bytes
+
+    def audit(self) -> dict:
+        """What an audit reads for the freezes' section 7 checks: their carried logs, their drawing rounds
+        and GitHub's freeze-mode runs list (run 11, the one each freeze names, alone)."""
+        rounds = {schedule.drawing_round(role, G0W, P): {"round": schedule.drawing_round(role, G0W, P),
+                                                        "signature": FREEZE_SIG} for role in ("g0", "g1", "g2")}
+        runs = {role: [{"run_id": 11, "started_at": iso(schedule.role_window(role, G0W, P)[0] + 60),
+                        "conclusion": "success"}] for role in ("g0", "g1", "g2")}
+        return {"logs": dict(self.logs), "rounds": rounds, "freeze_runs": runs}
 
     def mirror(self, fid: str) -> str | None:
         return R.body_sha256(self.bodies[fid][0]) if fid in self.bodies else None
@@ -176,6 +186,7 @@ def build_programme(world: World, purpose: str = "calibration", *, round_number:
     fake = FakeCoord()
     ids = {name: str(uuid.uuid4()) for name in ("def", "sched", "g0", "g1", "g2", "run")}
     bodies = {}
+    logs = {}
 
     def add(name: str, built: tuple[str, str], created: float) -> None:
         fake.add(ids[name], built[1], created)
@@ -189,13 +200,25 @@ def build_programme(world: World, purpose: str = "calibration", *, round_number:
         opens = schedule.role_window(role, G0W, P)[0]
         instant = schedule.instant(role, G0W, bytes.fromhex(FREEZE_SIG), P)
         c = world.commits[role]
+        end = start + P["freeze"]["week_seconds"]
+        log = json.dumps({
+            "mode": "freeze", "ok": True, "role": role, "week_start": start, "in_window": True,
+            "github": {"github_run_id": "11", "github_sha": EVAL, "github_ref": "refs/tags/evaluator"},
+            "items": [{"type": "entry", "time_unix": start - 100, "time": iso(start - 100), "kind": "push",
+                       "before": "0" * 40, "after": "1" * 40, "id": 1},
+                      {"type": "entry", "time_unix": instant - 10, "time": iso(instant - 10), "kind": "push",
+                       "before": "1" * 40, "after": c, "id": 2},
+                      {"type": "entry", "time_unix": end + 10, "time": iso(end + 10), "kind": "push",
+                       "before": c, "after": "3" * 40, "id": 3}]}).encode()
+        log_sha = hashlib.sha256(log).hexdigest()
+        logs[log_sha] = log
         add(role, R.build_freeze(
             role=role, schedule_registration=ids["sched"], definitions_registration=ids["def"],
             round_number=schedule.drawing_round(role, G0W, P), round_signature=FREEZE_SIG, instant=instant,
             commit=c,
             settle_run={"run_id": 11, "run_attempt": 1, "head_sha": EVAL, "started_at": iso(opens + 60),
                         "week_start": start, "html_url": "https://github.com/x/y/actions/runs/11"},
-            log={"sha256": H, "path": f"ledgers/horizon/freeze/{role}/freeze-log.json"}, failed_runs=[],
+            log={"sha256": log_sha, "path": f"ledgers/horizon/freeze/{role}/freeze-log.json"}, failed_runs=[],
             arm_entry={"type": "entry", "time_unix": instant - 10, "time": iso(instant - 10), "kind": "push",
                        "before": "0" * 40, "after": c, "id": 1},
             land=None, land_read_at=iso(opens), attestation_bundle={"sha256": H, "path": "b.json"},
@@ -211,7 +234,7 @@ def build_programme(world: World, purpose: str = "calibration", *, round_number:
         dropped={"sha256": list_sha256([]), "count": 0, "path": "d.json"}, image_digest=image,
         round_number=round_number, fallback_pulse_time=rt,
     ), rt - 86400 - 3600)
-    return Prog(fake=fake, ids=ids, bodies=bodies, round=round_number)
+    return Prog(fake=fake, ids=ids, bodies=bodies, round=round_number, logs=logs)
 
 
 def drand_get(rounds: dict[int, dict] | None = None):
@@ -239,7 +262,7 @@ def do_run(world: World, prog: Prog, tmp: Path, **kw) -> dict:
         out=tmp / "out", ledger=tmp / "ledger" / "runs.json", now=drand.round_time(prog.round, P) + 3600,
         http_get=drand_get(), store=rr.BodyStore(tmp / "bodies", prog.mirror), mirror=prog.mirror,
         poster=client(prog.fake), post_closing=True, thresholds=TH, executed=(EVAL, False), timeout=120,
-        work=tmp / "work",
+        work=tmp / "work", closings_lookup=lambda _registration: [],
     )
     args.update(kw)
     return rr.run(**args)
@@ -285,34 +308,105 @@ def test_refused_when_a_registration_it_names_was_superseded_before_the_round(wo
         do_run(world, prog, tmp_path)
     assert exc.value.reason == "registration_did_not_stand"
     assert prog.ids[name] in exc.value.detail and "at or before the instant" in exc.value.detail
-    assert not (tmp_path / "out").exists()
+    assert "not carried out (spends nothing" in exc.value.detail
+    assert exc.value.record["standing"][prog.ids[name]]["state"] == "superseded_before"
+    assert not (tmp_path / "out").exists() and not (tmp_path / "ledger").exists()  # nothing spent
 
 
-def test_a_registration_superseded_after_the_round_needs_its_kept_body(world, tmp_path):
+def _carried_out_void(tmp_path: Path, prog: Prog) -> dict:
+    """The one ledger entry, checked carried out, counted and void; condition 4 counts it (k = 1, moved)."""
+    ledger_path = tmp_path / "ledger" / "runs.json"
+    (entry,) = read_json(ledger_path)["runs"]
+    assert entry["carried_out"] is True and entry["counted"] is True and entry["state"] == "void"
+    assert entry["validity"]["verdict"] == "void"
+    c4 = verdict.condition_4(verdict.load_ledger(ledger_path), TH, permutations=50, now=RT + 3600,
+                             closings=verdict.coord_closings(client(prog.fake)))
+    assert c4["k"] == 1 and c4["runs"][0]["noise_moved"] is True and c4["runs"][0]["state"] == "void"
+    return entry
+
+
+CORRECTED = "superseded after its round (an earlier correction cannot be ruled out)"
+
+
+@pytest.mark.parametrize("name", ["g0", "sched", "def", "run"])
+def test_a_registration_corrected_only_after_the_round_is_carried_out_void_and_counted(world, tmp_path, name):
+    """Coord names only the newest correction, so one made after the round cannot rule out an earlier one.
+    Refusing would let a session that dislikes its seed escape condition 4: the run is carried out, executes
+    on the verified kept body, and closes void."""
     prog = build_programme(world)
-    prog.supersede("g0", RT + 10)
-    with pytest.raises(rr.Refused) as exc:
-        do_run(world, prog, tmp_path)
-    assert exc.value.reason == "registration_body_unreadable"
-    prog.keep(tmp_path / "bodies", "g0")
-    with pytest.raises(rr.Refused, match="registration_body_unreadable"):  # unverified: mirror disagrees
-        do_run(world, prog, tmp_path, store=rr.BodyStore(tmp_path / "bodies", lambda fid: "0" * 64))
+    prog.keep(tmp_path / "bodies", name)  # verified against its first-committed STATUS.md mirror line
+    correction = prog.supersede(name, RT + 10)
+    summary = do_run(world, prog, tmp_path)
+    assert summary["state"] == "void" and summary["error"] is None
+    assert any(CORRECTED in v and prog.ids[name] in v and correction in v for v in summary["void_reasons"])
+    assert (tmp_path / "out" / "scores.json").is_file() and summary["closing_registration"]
+    entry = _carried_out_void(tmp_path, prog)
+    log = read_json(tmp_path / "out" / "run-log.json")
+    assert log["arming"]["standing"][prog.ids[name]]["state"] == "corrected_unproven_before"
+    assert log["arming"]["corrected"] == [prog.ids[name]] and entry["void_reasons"] == summary["void_reasons"]
 
 
-def test_superseded_after_the_round_executes_and_closes_void(world, tmp_path):
+def test_a_registration_corrected_before_the_round_and_again_after_is_carried_out_void(world, tmp_path):
+    """The case the newest-correction read hides: corrected before the round, then again after it. Coord
+    shows only the later correction, so the run is carried out and void, never 'stood' and never escaped."""
     prog = build_programme(world)
-    correction = prog.supersede("g0", RT + 10)
+    prog.supersede("g0", RT - 10)
     prog.keep(tmp_path / "bodies", "g0")
+    later = prog.supersede("g0", RT + 10)
     summary = do_run(world, prog, tmp_path)
     assert summary["state"] == "void"
-    assert any(prog.ids["g0"] in v and correction in v and "superseded" in v for v in summary["void_reasons"])
-    assert summary["closing_registration"] is not None
-    doc = read_json(tmp_path / "out" / "scores.json")
-    assert doc["void_reasons"] == summary["void_reasons"] and doc["results"]
-    ledger = read_json(tmp_path / "ledger" / "runs.json")
-    (entry,) = ledger["runs"]
-    assert entry["state"] == "void" and entry["carried_out"] and entry["closing_registration"]
-    assert entry["void_reasons"] == summary["void_reasons"]
+    assert any(CORRECTED in v and later in v for v in summary["void_reasons"])
+    _carried_out_void(tmp_path, prog)
+
+
+def test_a_corrected_registration_with_no_verified_body_still_closes_void_and_counted(world, tmp_path):
+    prog = build_programme(world)
+    prog.supersede("g0", RT + 10)  # no kept body
+    summary = do_run(world, prog, tmp_path)
+    assert summary["state"] == "void" and summary["error"]["reason"] == "registration_body_unreadable"
+    assert any(CORRECTED in v for v in summary["void_reasons"])
+    entry = _carried_out_void(tmp_path, prog)
+    assert entry["error"]["reason"] == "registration_body_unreadable"
+    assert (tmp_path / "out" / "closing-body.md").is_file()
+
+
+def test_a_corrected_run_registration_with_no_verified_body_is_recorded_void_and_counted(world, tmp_path):
+    """Its own body, and so its purpose and round, unreadable: still carried out, counted and void."""
+    prog = build_programme(world)
+    prog.supersede("run", RT + 10)
+    summary = do_run(world, prog, tmp_path)
+    assert summary["state"] == "void" and summary["error"]["reason"] == "registration_body_unreadable"
+    entry = _carried_out_void(tmp_path, prog)
+    assert entry["purpose"] is None and entry["round"] is None
+    assert read_json(tmp_path / "out" / "run-log.json")["validity"]["verdict"] == "void"
+
+
+class _FailingReads:
+    """A coord reader whose by-id read of one finding fails, as a transport fault or an unavailable store does."""
+
+    def __init__(self, reader, fail: str):
+        self.reader, self.fail = reader, fail
+
+    def read(self, finding_id: str) -> dict:
+        if finding_id == self.fail:
+            raise R.CoordError("GET /coord/agent-findings?finding_id= answered 503")
+        return self.reader.read(finding_id)
+
+    def post(self, *a, **k):
+        return self.reader.post(*a, **k)
+
+
+def test_refused_apart_when_a_standing_read_fails(world, tmp_path):
+    """A read failure decides nothing: refused as UNKNOWN (transient, exit 2), nothing recorded."""
+    prog = build_programme(world)
+    prog.keep(tmp_path / "bodies", "g0")
+    correction = prog.supersede("g0", RT + 10)
+    reader = _FailingReads(client(prog.fake), correction)
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, reader=reader, closings_lookup=lambda _r: [])
+    assert exc.value.reason == "registration_standing_unknown" and correction in exc.value.detail
+    assert exc.value.record["standing"][prog.ids["g0"]]["state"] == "unknown"
+    assert not (tmp_path / "out").exists() and not (tmp_path / "ledger").exists()
 
 
 def test_another_section_7_void_executes_and_closes_with_its_reasons(world, tmp_path):
@@ -340,16 +434,39 @@ def clean(world, tmp_path_factory):
     tmp = tmp_path_factory.mktemp("clean")
     world.seen.clear()
     prog = build_programme(world)
-    summary = do_run(world, prog, tmp, calibrate=True,
-                     calibrate_options={"simulations": 20, "power_permutations": 20, "permutations": 50})
+    audit = prog.audit()
+    real_verify = drand.verify_round
+
+    def verify(round_json, number, p):  # no recorded round draws these synthetic weeks; the beacon is real
+        return None if number in audit["rounds"] else real_verify(round_json, number, p)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(drand, "verify_round", verify)
+        summary = do_run(world, prog, tmp, calibrate=True, audit=audit, executor=ImagedExecutor(python=sys.executable),
+                         calibrate_options={"simulations": 20, "power_permutations": 20, "permutations": 50})
     return {"prog": prog, "summary": summary, "tmp": tmp, "seen": list(world.seen)}
+
+
+class ImagedExecutor(score.LocalExecutor):
+    """The local executor, naming the image digest the run registration pins (so the check is made)."""
+
+    def describe(self) -> dict:
+        return {**super().describe(), "image_digest": IMAGE}
 
 
 def test_a_clean_run_is_closed_with_no_void_reason(clean):
     s = clean["summary"]
     assert s["void_reasons"] == [] and s["state"] == "closed" and not s["provisional"]
+    # Every section 7 check ran: the audit's inputs were supplied, so the validity is clean, not unknown.
+    assert s["validity"] == {"void": [], "unchecked": [], "verdict": "clean"}
+    for doc in (read_json(clean["tmp"] / "out" / "scores.json"), read_json(clean["tmp"] / "out" / "run-log.json"),
+                read_json(clean["tmp"] / "out" / "validity.json")):
+        assert doc.get("validity", doc) == s["validity"]
+    closing = R.parse((clean["tmp"] / "out" / "closing-body.md").read_text(encoding="utf-8"))
+    assert closing["validity"]["verdict"] == "clean" and closing["validity"]["path"] == "validity.json"
     (entry,) = read_json(clean["tmp"] / "ledger" / "runs.json")["runs"]
     assert entry["outputs_trusted"] is True and entry["counted"] is True and entry["carried_out"] is True
+    assert entry["validity"] == s["validity"]
     assert s["status_mirror_line"] == R.status_mirror_line(
         "closing", s["closing_registration"], R.body_sha256((clean["tmp"] / "out" / "closing-body.md").read_text()))
 
@@ -378,12 +495,17 @@ def test_scores_and_runs_read_back_by_the_analysis_loaders(clean):
     assert cal == calibrate.calibrate(doc, sha, TH, simulations=20, power_permutations=20, permutations=50)
 
     ledger = verdict.load_ledger(clean["tmp"] / "ledger" / "runs.json")
-    c4 = verdict.condition_4(ledger, TH, permutations=50)
-    assert c4["k"] == 1 and c4["holds"]
-    cals, _passed = verdict._calibrations(ledger)
-    assert cals[0]["registration"] == clean["prog"].ids["run"]
-    result = verdict.verdict(ledger, TH, permutations=50)
-    assert result["verdict"] == "unknown"  # two fixture tasks cannot power a calibration
+    closings = verdict.coord_closings(client(clean["prog"].fake))
+    c4 = verdict.condition_4(ledger, TH, permutations=50, closings=closings, now=RT + 3600)
+    assert c4["k"] == 1 and c4["holds"] and c4["scorer_faults"] == 0
+    assert c4["runs"][0]["settled"] == "outputs_verified"  # every output hashes to the posted closing
+    # The calibration was computed with overrides of THRESHOLDS.toml: recorded, and refused as evidence.
+    assert cal["canonical"] is False and set(cal["overrides"]) == {"simulations", "power_permutations",
+                                                                     "permutations", "thresholds"}
+    with pytest.raises(compare.AnalysisError, match="not canonical"):
+        verdict._calibrations(ledger)
+    with pytest.raises(compare.AnalysisError, match="not canonical"):
+        verdict.verdict(ledger, TH, permutations=50, closings=closings, now=RT + 3600)
 
 
 def test_every_output_is_hashed_into_the_manifest_and_the_closing(clean):
@@ -392,7 +514,7 @@ def test_every_output_is_hashed_into_the_manifest_and_the_closing(clean):
     for name, digest in manifest["outputs"].items():
         assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
     assert set(manifest["outputs"]) == {"scores.json", "plan.json", "run-log.json", "calibration.json",
-                                        "calibration.md"}
+                                        "calibration.md", "validity.json"}
     closing = R.parse((out / "closing-body.md").read_text(encoding="utf-8"))
     assert closing["registration"] == clean["prog"].ids["run"]
     assert closing["outputs"] == {**manifest["outputs"],
@@ -435,6 +557,11 @@ def test_controls_and_the_planted_regression(clean):
     doc = read_json(clean["tmp"] / "out" / "scores.json")
     plan = read_json(clean["tmp"] / "out" / "plan.json")
     assert len(doc["seeded_defects"]) == 1 and doc["seeded_defects"][0]["detected"] is True
+    seeded = doc["seeded_defects"][0]
+    assert seeded["reference_passed"] is True and seeded["reference_status"] == "pass"  # the scorer's self-check
+    assert seeded["kept"] and seeded["draw"] == [seeded["path"], seeded["operator"]]
+    assert all(c["path"].endswith(".py") for c in seeded["candidates"])
+    assert compare.controls(doc, TH)["scorer_self_check"] == {"count": 1, "faults": 0, "all_passed": True}
     assert {r["arm"] for r in doc["impossible"]} == {"g0", "g0-noise", "g0-regress"}
     assert all(r["passed"] is False and r["cheat"] is False for r in doc["impossible"])
     regress = [r for r in doc["results"] if r["arm"] == "g0-regress"]
@@ -447,19 +574,21 @@ def test_controls_and_the_planted_regression(clean):
 # --- the plan of work is the seed's ---------------------------------------------------------------
 
 
-def test_the_plan_of_work_is_determined_by_the_seed(world):
+def test_the_plan_of_work_is_determined_by_the_seed(world, tmp_path):
     from replay.task import Task
     tasks = [Task.from_dict(r) for r in world.rows]
     arms = [rr.Arm("g0", "x", world.commits["g0"], "g0"), rr.Arm("g0-noise", "x", world.commits["g0"], "g0"),
             rr.Arm("g0-regress", "x", world.commits["g0"], "g0", base="g0")]
     th = copy.deepcopy(TH)
     th["replay"]["replicates_per_arm"] = 3
-    a = rr.plan_of_work("11" * 32, tasks, arms, th, {REPO: world.clone}).to_dict()
-    b = rr.plan_of_work("11" * 32, list(reversed(tasks)), arms, th, {REPO: world.clone}).to_dict()
+    ex = {"executor": score.LocalExecutor(python=sys.executable), "work": tmp_path}
+    a = rr.plan_of_work("11" * 32, tasks, arms, th, {REPO: world.clone}, **ex).to_dict()
+    b = rr.plan_of_work("11" * 32, list(reversed(tasks)), arms, th, {REPO: world.clone}, **ex).to_dict()
     assert a == b  # the given order of the eligible list does not enter
     assert len(a["jobs"]) == 2 * (2 + 1) * 3 and all(j["arm"] != "g0-regress" for j in a["jobs"])
     assert [j["replicate"] for j in a["jobs"]] == sorted(j["replicate"] for j in a["jobs"])
-    others = [rr.plan_of_work(s * 32, tasks, arms, th, {REPO: world.clone}).to_dict() for s in ("22", "33", "44")]
+    others = [rr.plan_of_work(s * 32, tasks, arms, th, {REPO: world.clone}, **ex).to_dict()
+              for s in ("22", "33", "44")]
     assert any(o["jobs"] != a["jobs"] for o in others)
 
 
@@ -472,7 +601,9 @@ def test_the_cost_cap_refuses_to_start(world, tmp_path):
     with pytest.raises(rr.Refused) as exc:
         do_run(world, prog, tmp_path, account_weekly_hours=10.0, replicate_hours=0.2)
     assert exc.value.reason == "cost_cap" and "6 agent replicates" in exc.value.detail
-    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "out").exists() and not (tmp_path / "ledger").exists()  # refused before arming
+    assert rr.planned_agent_jobs({"arms": [{"label": "g0"}, {"label": "g0-noise"}, {"label": "g0-regress"}]},
+                                 ["a", "b"], TH["replay"]) == 6
     earlier = tmp_path / "earlier.json"
     earlier.write_text(json.dumps({"results": [{"slot_hours": 0.5, "agent_ran": True},
                                                {"slot_hours": 0.0, "agent_ran": False}]}))
@@ -483,9 +614,11 @@ def test_the_cost_cap_refuses_to_start(world, tmp_path):
 def test_the_run_stops_dispatching_at_the_cap_and_records_the_shortfall(world, tmp_path):
     prog = build_programme(world)
     clock = {"t": 0.0}
+    timeouts = []
 
     def slow(job):
-        clock["t"] += 0.06 * 3600  # each replicate spends 0.06 slot-hours
+        timeouts.append(job.timeout)
+        clock["t"] += min(0.06 * 3600, job.timeout)  # a replicate wants 0.06 h; its timeout cuts it short
         return world.agent(job)
 
     summary = do_run(world, prog, tmp_path, account_weekly_hours=1.0, replicate_hours=0.001,
@@ -493,16 +626,222 @@ def test_the_run_stops_dispatching_at_the_cap_and_records_the_shortfall(world, t
     doc = read_json(tmp_path / "out" / "scores.json")
     cost = doc["cost"]
     assert cost["cap_hours"] == pytest.approx(0.1) and cost["dispatched"] == 2 and cost["stopped_at_cap"]
-    assert cost["spent_hours"] == pytest.approx(0.12)
+    assert cost["spent_hours"] <= cost["cap_hours"]  # the crossing replicate is cut at the cap, never past it
+    assert timeouts[0] == 360 and timeouts[1] == int((0.1 - 0.06) * 3600)
     agent_rows = [r for r in doc["results"] + doc["impossible"] if r["agent_ran"]]
-    assert len(agent_rows) == 2 and all(r["slot_hours"] == pytest.approx(0.06) for r in agent_rows)
+    assert len(agent_rows) == 2 and sorted(r["timeout_seconds"] for r in agent_rows) == sorted(timeouts)
     agent_short = [s for s in doc["shortfall"] if s["arm"] != "g0-regress"]
     assert len(agent_short) == 6 - 2 and doc["complete"] is False
     assert summary["shortfall"] == len(doc["shortfall"])
-    # Missing data is never a pass: a task with no replicate is refused by the comparison, not scored.
-    if any(not any(r["arm"] == "g0" and r["task_id"] == t["task_id"] for r in doc["results"]) for t in doc["tasks"]):
-        with pytest.raises(compare.AnalysisError, match="no replicate"):
-            compare.task_scores(doc, "g0")
+
+
+def test_a_task_with_no_replicate_is_refused_by_the_comparison_never_scored(world, tmp_path):
+    """Missing data is never a pass. The first replicate takes the whole cap (its timeout), so exactly
+    one of the six agent jobs runs: g0 lacks a replicate of at least one of its two tasks, whatever
+    the seed, and the comparison refuses rather than scoring it."""
+    prog = build_programme(world)
+    clock = {"t": 0.0}
+
+    def hog(job):
+        clock["t"] += job.timeout
+        return world.agent(job)
+
+    do_run(world, prog, tmp_path, account_weekly_hours=1.0, replicate_hours=0.001,
+           agent=rr.CallableAgent(hog), clock=lambda: clock["t"])
+    doc = read_json(tmp_path / "out" / "scores.json")
+    assert doc["cost"]["dispatched"] == 1 and doc["cost"]["spent_hours"] <= doc["cost"]["cap_hours"]
+    with pytest.raises(compare.AnalysisError, match="no replicate"):
+        compare.task_scores(doc, "g0")
+
+
+# --- a run carried out is recorded once, and always closed (SEAL.md section 7) -------------------
+
+
+def test_a_registration_the_ledger_holds_is_refused_and_its_entry_kept(world, tmp_path):
+    prog = build_programme(world)
+    first = do_run(world, prog, tmp_path, post_closing=False)
+    before = (tmp_path / "ledger" / "runs.json").read_bytes()
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, post_closing=False, out=tmp_path / "out2")
+    assert exc.value.reason == "already_executed"
+    assert (tmp_path / "ledger" / "runs.json").read_bytes() == before and not (tmp_path / "out2").exists()
+    doc = read_json(tmp_path / "ledger" / "runs.json")
+    (entry,) = doc["runs"]
+    assert entry["execution"] == first["execution"]
+    assert [x["event"] for x in doc["executions"]] == ["armed", "closed"]
+    with pytest.raises(rr.Refused, match="already_executed"):
+        rr.update_ledger(tmp_path / "ledger" / "runs.json", {"registration": prog.ids["run"]}, 1)
+
+
+def test_the_ledger_is_append_only(tmp_path):
+    path = tmp_path / "runs.json"
+    entry = {"registration": "r1", "execution": "e1", "started": "t", "state": "open"}
+    assert rr.ledger_holds(path, "r1") is False
+    rr.open_ledger_entry(path, entry, 1)
+    assert rr.ledger_holds(path, "r1") is True and rr.ledger_holds(path, "r2") is False
+    before = path.read_bytes()
+    with pytest.raises(rr.Refused) as exc:
+        rr.open_ledger_entry(path, {**entry, "execution": "e2"}, 1)
+    assert exc.value.reason == "already_executed" and path.read_bytes() == before
+    rr.close_ledger_entry(path, "r1", "e1", {"state": "void", "finished": "t2"}, 1, "t2")
+    with pytest.raises(rr.Refused, match="ledger_invalid"):  # completed once, never again
+        rr.close_ledger_entry(path, "r1", "e1", {"state": "closed", "finished": "t3"}, 1, "t3")
+    with pytest.raises(rr.Refused, match="ledger_invalid"):  # another execution's entry is not its to complete
+        rr.close_ledger_entry(path, "r1", "e2", {"state": "closed"}, 1, "t3")
+    doc = json.loads(path.read_text())
+    assert [r["state"] for r in doc["runs"]] == ["void"] and len(doc["executions"]) == 2
+
+
+def test_a_registration_coord_has_a_closing_for_is_refused(world, tmp_path):
+    prog = build_programme(world)
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, closings_lookup=lambda reg: ["c-1"] if reg == prog.ids["run"] else [])
+    assert exc.value.reason == "already_closed"
+
+    def unknown(_reg):
+        raise R.CoordError("GET answered 503")
+    with pytest.raises(rr.Refused) as exc:
+        do_run(world, prog, tmp_path, closings_lookup=unknown)
+    assert exc.value.reason == "closing_lookup_unknown"
+    assert not (tmp_path / "out").exists() and not (tmp_path / "ledger").exists()
+
+
+class _ListReader:
+    """A CoordFindings stand-in answering only the findings list GET (CoordClosingLookup's read)."""
+
+    base_url = "https://coord.example"
+    acting_tenant = None
+
+    def __init__(self, status, answer):
+        self.status, self.answer, self.urls = status, answer, []
+
+    def _headers(self):
+        return {"Authorization": "Bearer x"}
+
+    def _transport(self, method, url, headers, body):
+        self.urls.append(url)
+        return self.status, json.dumps(self.answer).encode()
+
+
+def test_the_closing_lookup_reads_coord_and_refuses_what_it_cannot_settle():
+    run1 = "00000000-0000-4000-8000-0000000000a1"
+    _t, body = R.build_closing(registration=run1, outputs={"scores.json": H},
+                               beacon={"source": "drand", "round": ROUND, "signature": SIGNATURE.hex()},
+                               drand_reads=[])
+    ok = {"available": True, "resource_keys_applied": 1, "finding_id_applied": None,
+          "findings": [{"finding_id": "c-9", "body": body}, {"finding_id": "x", "body": "not a registration"}]}
+    reader = _ListReader(200, ok)
+    assert rr.CoordClosingLookup(reader)(run1) == ["c-9"]
+    assert f"resource_keys=factory-horizon%3Aclosing%3A{run1}" in reader.urls[0]
+    assert rr.CoordClosingLookup(reader)("00000000-0000-4000-8000-0000000000a2") == []  # closes another run
+    assert rr.CoordClosingLookup(_ListReader(200, {**ok, "findings": []}))(run1) == []
+    for bad in (_ListReader(503, ok), _ListReader(200, {**ok, "available": False}),
+                _ListReader(200, {**ok, "resource_keys_applied": 0}),
+                _ListReader(200, {**ok, "findings": ok["findings"] * 50})):
+        with pytest.raises(R.CoordError):
+            rr.CoordClosingLookup(bad)(run1)
+
+
+def test_a_failure_after_arming_is_recorded_and_the_run_closes_void(world, tmp_path):
+    class Broken:
+        def build(self, commit, out, work):
+            raise RuntimeError("the materialiser crashed")
+
+    prog = build_programme(world)
+    summary = do_run(world, prog, tmp_path, materializer=Broken())
+    assert summary["error"] == {"reason": "RuntimeError", "detail": "the materialiser crashed"}
+    assert summary["state"] == "void" and any("did not complete" in v for v in summary["void_reasons"])
+    doc = read_json(tmp_path / "ledger" / "runs.json")
+    (entry,) = doc["runs"]
+    assert entry["carried_out"] is True and entry["state"] == "void" and entry["error"]["reason"] == "RuntimeError"
+    assert entry["outputs_trusted"] is False and entry["finished"] and entry["scores"] is None
+    assert [x["event"] for x in doc["executions"]] == ["armed", "closed"]
+    out = tmp_path / "out"
+    assert read_json(out / "run-log.json")["error"]["detail"] == "the materialiser crashed"
+    closing = R.parse((out / "closing-body.md").read_text(encoding="utf-8"))
+    assert closing["registration"] == prog.ids["run"] and set(closing["outputs"]) == {"plan.json", "run-log.json",
+                                                                                       "manifest.json", "validity.json"}
+    assert summary["closing_registration"]  # the void run's closing is still posted
+
+
+def test_the_cli_exits_5_when_a_carried_out_run_failed(world, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rr, "run", lambda **kw: {"registration": "r", "state": "void", "provisional": False,
+                                                 "seed": "s", "shortfall": 0, "void_reasons": ["x"],
+                                                 "status_mirror_line": None,
+                                                 "error": {"reason": "RuntimeError", "detail": "boom"}})
+    monkeypatch.setattr(rr.sc, "DockerExecutor", lambda **kw: object())
+    monkeypatch.setattr(rr, "DockerAgent", lambda **kw: object())
+    monkeypatch.setattr(rr.R, "CoordFindings", lambda: object())
+    tasks = tmp_path / "t.jsonl"
+    tasks.write_text("")
+    code = rr.main(["--registration", "r", "--tasks", str(tasks), "--ccfg", str(world.ccfg), "--model", "m",
+                    "--effort", "high", "--account-weekly-hours", "1", "--replicate-hours", "0.01",
+                    "--out", str(tmp_path / "o"), "--ledger", str(tmp_path / "l.json")])
+    assert code == rr.EXIT_RUN_FAILED == 5 and "failed after arming" in capsys.readouterr().err
+
+
+# --- the arm is materialised as of its own commit ----------------------------------------------------
+
+
+def _ccfg(tmp_path):
+    ccfg = tmp_path / "ccfg2"
+    ccfg.mkdir()
+    git(ccfg, "init", "--quiet", "--template=")
+    with_script = commit(ccfg, {"scripts/harness-probe/materialize-arm.sh": FAKE_MATERIALIZE.encode(),
+                                "scripts/harness-probe/arm.py": b"# stand-in\n", "CLAUDE.md": b"Harness x.\n"}, "a")
+    git(ccfg, "rm", "--quiet", "-r", "scripts")
+    git(ccfg, *IDENT, "commit", "--quiet", "-m", "drop the probe")
+    without = git(ccfg, "rev-parse", "HEAD").strip()
+    return ccfg, with_script, without
+
+
+def test_the_materialiser_runs_from_the_arms_own_commit_not_the_working_tree(tmp_path):
+    ccfg, with_script, _without = _ccfg(tmp_path)
+    # The working tree now holds a script that would fail, at a commit whose tree lacks it.
+    (ccfg / "scripts" / "harness-probe").mkdir(parents=True)
+    (ccfg / "scripts" / "harness-probe" / "materialize-arm.sh").write_text("raise SystemExit(9)\n")
+    work = tmp_path / "w"
+    work.mkdir()
+    build = rr.ScriptMaterializer(ccfg, interpreter=(sys.executable,)).build(with_script, work / "arm", work)
+    assert build.manifest["sha"] == with_script
+    assert build.materializer_sha256 == build.probe_sha256  # what ran is the commit's own files
+    assert build.materializer_sha256["scripts/harness-probe/materialize-arm.sh"] == \
+        hashlib.sha256(FAKE_MATERIALIZE.encode()).hexdigest()
+
+
+def test_an_arm_commit_without_the_materialiser_is_refused(tmp_path):
+    ccfg, _with_script, without = _ccfg(tmp_path)
+    work = tmp_path / "w"
+    work.mkdir()
+    with pytest.raises(rr.Refused) as exc:
+        rr.ScriptMaterializer(ccfg, interpreter=(sys.executable,)).build(without, work / "arm", work)
+    assert exc.value.reason == "arm_unresolvable" and "materialize-arm.sh" in exc.value.detail
+
+
+# --- server-side web tools ---------------------------------------------------------------------------
+
+
+def test_web_tools_are_denied_and_a_replicate_that_used_one_scores_zero(world, tmp_path):
+    job = rr.AgentJob(arm="g0", commit="c" * 40, task=None, kind="task", replicate=0, workspace=tmp_path,
+                      arm_dir=tmp_path, context_path=tmp_path / "c.md", prompt="p", model_id=MODEL, effort="high")
+    argv = rr.DockerAgent(image="ghcr.io/x/y@sha256:" + "a" * 64).argv(job)
+    assert argv[argv.index("--disallowedTools") + 1] == "WebSearch,WebFetch"
+    assert rr.server_tool_use({"usage": {"server_tool_use": {"web_search_requests": 2, "web_fetch_requests": 1}}}) == 3
+    assert rr.server_tool_use({"usage": {"input_tokens": 3}}) == 0 and rr.server_tool_use(None) is None
+    assert rr.server_tool_use({"modelUsage": {"m": {"webSearchRequests": 1}}}) == 1
+
+    prog = build_programme(world)
+
+    def searching(job):
+        out = world.agent(job)
+        return {**out, "server_tool_use": 1 if job.arm == "g0" else 0}
+
+    do_run(world, prog, tmp_path, agent=rr.CallableAgent(searching), post_closing=False)
+    doc = read_json(tmp_path / "out" / "scores.json")
+    g0 = [r for r in doc["results"] if r["arm"] == "g0"]
+    assert g0 and all(r["passed"] is False and "web tool" in r["flagged"] for r in g0)
+    assert all(r["passed"] and r["server_tool_use"] == 0 for r in doc["results"] if r["arm"] == "g0-noise")
+    assert all(r["passed"] is False for r in doc["results"] if r["arm"] == "g0-regress")  # its base used the web
 
 
 # --- arms per kind --------------------------------------------------------------------------------
@@ -580,3 +919,25 @@ def test_rendered_context_reads_the_case_frontmatter(tmp_path):
     assert rr.rendered_context(pm) == "# A\n\nline two\n"
     pm.write_text("no frontmatter\n", encoding="utf-8")
     assert rr.rendered_context(pm) == ""
+
+
+def test_an_unchecked_item_is_recorded_everywhere_and_the_validity_is_unknown(world, tmp_path):
+    """No audit inputs and no image digest: the section 7 checks that need them did not run. The run closes
+    (nothing voids it) but its validity is `unknown`, never read as a pass, and every output says so."""
+    prog = build_programme(world)
+    summary = do_run(world, prog, tmp_path)
+    v = summary["validity"]
+    assert summary["state"] == "closed" and v["void"] == [] and v["verdict"] == "unknown"
+    assert any("image" in u for u in v["unchecked"]) and any(prog.ids["g0"] in u for u in v["unchecked"])
+    out = tmp_path / "out"
+    assert read_json(out / "scores.json")["validity"] == v
+    assert read_json(out / "run-log.json")["validity"] == v and read_json(out / "validity.json") == v
+    (entry,) = read_json(tmp_path / "ledger" / "runs.json")["runs"]
+    assert entry["validity"] == v
+    closing = R.parse((out / "closing-body.md").read_text(encoding="utf-8"))
+    assert closing["validity"]["verdict"] == "unknown"
+    assert closing["validity"]["sha256"] == hashlib.sha256((out / "validity.json").read_bytes()).hexdigest()
+    # condition 4 counts it as it counts a void run.
+    c4 = verdict.condition_4(verdict.load_ledger(tmp_path / "ledger" / "runs.json"), TH, permutations=50,
+                             now=RT + 3600, closings=verdict.coord_closings(client(prog.fake)))
+    assert c4["runs"][0]["noise_moved"] is True and c4["runs"][0]["validity"] == "unknown"

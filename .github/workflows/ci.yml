@@ -74,7 +74,7 @@ jobs:
         # test (tests/test_replay_task.py) needs REPLAY_TEST_IMAGE and is skipped
         # here; every other test runs.
         env:
-          MIN_TESTS: "644"
+          MIN_TESTS: "719"
           SNAPTEST_PINNED_READ: ${{ github.workspace }}/ci/pinned-read.sh
         run: |
           "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml

@@ -366,7 +366,7 @@ def agent_marked(event: dict) -> bool:
 
 
 def github_source(login: str | None, login_source: str, since: dt.datetime, until: dt.datetime,
-                  as_of: dt.datetime, run: Runner) -> dict:  # noqa: PLR0914 - one read, one record
+                  run: Runner) -> dict:  # noqa: PLR0914 - one read, one record
     if login is None:
         return {"state": "unread", "why": login_source}
     events: list[dict] = []
@@ -390,7 +390,7 @@ def github_source(login: str | None, login_source: str, since: dt.datetime, unti
     capped = len(events) >= GITHUB_EVENT_CAP
     # The API serves 300 events or 30 days, whichever ends first, paged by event id (its ingestion order), not by
     # created_at: a straggler created long ago can sit among the newest ids. So a read cut short (by the cap or by
-    # a failed page) reaches back to the created_at of its LOWEST-id event, and a whole read to 30 days before the READ (not before as_of).
+    # a failed page) reaches back to the created_at of its LOWEST-id event, and a whole read to 30 days before the READ (not before the week's end).
     ids = [(int(e["id"]), t) for e in events if str(e.get("id", "")).isdigit() and (t := ts(e.get("created_at")))]
     if (capped or short) and not ids and times:
         short = (short or "") + "; no event carries a numeric id, so the oldest created_at bounds the reach"
@@ -550,7 +550,7 @@ def run(snapshot: Path, out: Path, inputs_out: Path, as_of: dt.datetime, coord, 
             "operator_inputs": source,
             "review_feed_undo": review_feed_source(rows, doc_why, since, until, shown),
             "agent_write_tier": tier_source(rows, doc_why, prev, prev_why),
-            "github": github_source(login, login_source, since, until, as_of, gh),
+            "github": github_source(login, login_source, since, until, gh),
         },
         "cross_checks": "review_feed_undo, agent_write_tier and github are never added to the headline: coord "
                         "projects /admin/coord writes into operator_inputs as admin_edit inputs already",

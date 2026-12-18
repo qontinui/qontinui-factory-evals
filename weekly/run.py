@@ -1059,7 +1059,7 @@ class Run:
             return
         oc_args, _ = self.operator_caught(self.scratch / "operator-caught.touch.json")
         # The week ends at the snapshot's taken.started, as the gates' since does, so a resumed run reads the same
-        # week as an uninterrupted one and the next week's file starts where this one ends.
+        # week as an uninterrupted one (consecutive files abut only when the snapshots are 7 days apart).
         as_of, rep["touch_as_of_source"] = self.gate_since()
         p = self.run("labels-touch", [self.py, "-s", "-E", "-m", "labels.touch", str(self.snap_dir), "--out",
                                       str(series), "--inputs-out", str(inputs), "--as-of", as_of,

@@ -35,7 +35,7 @@ reported `unread` with the reason, never as zero:
                     its access fields (null) is UNKNOWN and not counted. WEEK-OVER-WEEK ONLY: two changes that cancel
                     inside one week are not seen; with no previous file the count is UNKNOWN.
   github            GET /users/<login>/events (gh api). The API serves 300 events at most (a 4th page of 100 answers
-                    422 "pagination is limited for this resource", measured 2026-12-18) and 90 days at most
+                    422 "pagination is limited for this resource", measured 2026-12-18) and 30 days at most
                     (docs.github.com/en/rest/activity/events). gh missing or hung is `unread`. The operator's login is
                     also the login the fleet's agents push and comment under, so EVERY event is unknown-actor: none is
                     counted as human. Events carrying an agent marker (a `Co-Authored-By: Claude` trailer, a
@@ -94,7 +94,7 @@ WEEK = dt.timedelta(days=7)
 VALIDATION_SLACK = dt.timedelta(minutes=5)
 GITHUB_PAGES = 3  # the events API serves at most 300 events: 3 pages of 100
 GITHUB_EVENT_CAP = 300
-GITHUB_MAX_AGE = dt.timedelta(days=90)
+GITHUB_MAX_AGE = dt.timedelta(days=30)  # docs.github.com/en/rest/activity/events, read 2026-12-18
 SUMMARY_TOOL = "coord_query_operator_input_summary"
 QUESTIONS_TOOL = "coord_pending_agent_questions"
 DOCUMENTS_PATH = "/coord/agent-prompt-documents"
@@ -268,13 +268,18 @@ def tier_map(rows: list[dict]) -> dict[str, list]:
             for r in rows}
 
 
+TIER_SOURCES = ("operator", "operator_kind", "default")  # coord prompt_documents effective_agent_write
+
+
 def tier_action(doc: str, before: list, after: list) -> tuple[str, str]:
     """(class, key) of one changed pair: ("unknown", doc) when either side lacks a field, ("document", doc) when the
     document's own tier decided either side, ("kind", <kind>) when only the kind's did, ("default", doc) when the
     compiled-in answer decided both (a coord deploy moved it)."""
-    if None in before or None in after or len(before) != 2 or len(after) != 2:
+    if len(before) != 2 or len(after) != 2 or None in before or None in after:
         return "unknown", doc
-    sources = {before[1], after[1]}
+    sources = [str(before[1]), str(after[1])]
+    if any(x not in TIER_SOURCES for x in sources):  # a source coord does not serve today decides nothing here
+        return "unknown", doc
     if "operator" in sources:
         return "document", doc
     if "operator_kind" in sources:
@@ -298,13 +303,21 @@ def tier_source(rows: list[dict] | None, why: str | None, prev: dict | None, pre
     changed = []
     by_class: dict[str, set] = {"document": set(), "kind": set(), "default": set(), "unknown": set()}
     for d, t in sorted(tiers.items()):
-        if d not in base or not isinstance(base[d], list) or list(base[d]) == list(t):
+        if d not in base:
             continue
-        cls, key = tier_action(d, list(base[d]), list(t))
+        before = base[d] if isinstance(base[d], list) else [None, None]
+        if list(before) == list(t) and None not in t:
+            continue
+        cls, key = tier_action(d, list(before), list(t))
         by_class[cls].add(key)
         changed.append({"document": d, "from": base[d], "to": t, "action": cls})
     unreadable = sum(1 for t in tiers.values() if None in t)
-    return {"state": "read", "changes": len(by_class["document"]) + len(by_class["kind"]),
+    if tiers and unreadable == len(tiers):
+        return {"state": "unread", "changes": None, "tiers": tiers, "baseline": prev.get("date"),
+                "why": "coord served no access fields on any document this week"}
+    # An unknown pair may hide a write, so the count is UNKNOWN, never the count of the pairs that were read.
+    counted = len(by_class["document"]) + len(by_class["kind"])
+    return {"state": "read", "changes": None if by_class["unknown"] else counted, "changes_read": counted,
             "document_actions": len(by_class["document"]), "kind_actions": sorted(by_class["kind"]),
             "default_moves": len(by_class["default"]), "unknown_pairs": len(by_class["unknown"]),
             "unreadable_pairs_this_week": unreadable, "changed": changed, "tiers": tiers,
@@ -375,13 +388,13 @@ def github_source(login: str | None, login_source: str, since: dt.datetime, unti
         events += [e for e in batch if isinstance(e, dict)]
     times = [t for t in (ts(e.get("created_at")) for e in events) if t is not None]
     capped = len(events) >= GITHUB_EVENT_CAP
-    # The API serves 300 events or 90 days, whichever ends first, paged by event id (its ingestion order), not by
+    # The API serves 300 events or 30 days, whichever ends first, paged by event id (its ingestion order), not by
     # created_at: a straggler created long ago can sit among the newest ids. So a read cut short (by the cap or by
-    # a failed page) reaches back to the created_at of its LOWEST-id event, and a whole read to the 90 days.
+    # a failed page) reaches back to the created_at of its LOWEST-id event, and a whole read to 30 days before the READ (not before as_of).
     ids = [(int(e["id"]), t) for e in events if str(e.get("id", "")).isdigit() and (t := ts(e.get("created_at")))]
     if (capped or short) and not ids and times:
         short = (short or "") + "; no event carries a numeric id, so the oldest created_at bounds the reach"
-    reach = (min(ids)[1] if ids else min(times)) if (capped or short) and times else as_of - GITHUB_MAX_AGE
+    reach = (min(ids)[1] if ids else min(times)) if (capped or short) and times else dt.datetime.now(dt.timezone.utc) - GITHUB_MAX_AGE
     span = (until - since).total_seconds()
     covered = max(0.0, min(1.0, (until - max(since, reach)).total_seconds() / span)) if span > 0 else 0.0
     inside = [e for e in events if (t := ts(e.get("created_at"))) is not None and since <= t < until]

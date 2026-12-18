@@ -397,8 +397,9 @@ def test_tier_writes_count_per_document_or_per_kind_and_never_deploys_or_unread_
                               "sources": {"agent_write_tier": {"tiers": base}}})
     _, doc = run(p, FakeCoord(docs=docs))
     tier = doc["sources"]["agent_write_tier"]
-    assert (tier["changes"], tier["document_actions"], tier["kind_actions"]) == (2, 1, ["policy"])
+    assert (tier["changes_read"], tier["document_actions"], tier["kind_actions"]) == (2, 1, ["policy"])
     assert (tier["default_moves"], tier["unknown_pairs"]) == (1, 1)
+    assert tier["changes"] is None  # an unknown pair may hide a write: the count is UNKNOWN, never 2
 
 
 def test_a_week_served_without_access_fields_counts_no_tier_change(tmp_path):
@@ -409,7 +410,18 @@ def test_a_week_served_without_access_fields_counts_no_tier_change(tmp_path):
                               "sources": {"agent_write_tier": {"tiers": base}}})
     _, doc = run(p, FakeCoord(docs=docs))
     tier = doc["sources"]["agent_write_tier"]
-    assert tier["changes"] == 0 and tier["unknown_pairs"] == 2 and tier["unreadable_pairs_this_week"] == 2
+    assert tier["state"] == "unread" and tier["changes"] is None
+
+
+def test_an_unrecognised_source_or_a_malformed_baseline_is_unknown_never_a_deploy(tmp_path):
+    docs = [doc_row("policy", "a", tier="allow", source="operator_tenant"), doc_row("policy", "b", tier="allow",
+                                                                                   source="default")]
+    base = {"policy/a": ["deny", "default"], "policy/b": "garbage"}
+    p = setup(tmp_path, prev={"schema": touch.SCHEMA, "date": "2026-12-11",
+                              "sources": {"agent_write_tier": {"tiers": base}}})
+    _, doc = run(p, FakeCoord(docs=docs))
+    tier = doc["sources"]["agent_write_tier"]
+    assert (tier["unknown_pairs"], tier["default_moves"], tier["changes"]) == (2, 0, None)
 
 
 def test_a_previous_file_of_another_schema_is_no_baseline(tmp_path):

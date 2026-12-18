@@ -413,8 +413,11 @@ published as of its reading.
   the median and quartiles of lines changed per land (additions plus deletions
   of the land's pull request at its landed head). A shift here means lands
   were split or merged, which the ratified text names as misleading case 4.
-- **Operator touch.** A separate series, never a denominator. Until it has
-  coverage, the level is published as "task horizon, touch UNKNOWN".
+- **Operator touch.** A separate series, never a denominator. The level is
+  published as "task horizon, touch UNKNOWN" until `horizon/compute.py` reads
+  the series. Coverage alone does not lift the title: the touch files are
+  written after the table, so a week whose series is measured and validated is
+  only reported, on the monthly page, as one that could lift it.
 - **Provenance.** Every reading names this repository's commit, the snapshot
   manifest sha256, and the pin state (section 2).
 

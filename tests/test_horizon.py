@@ -334,6 +334,22 @@ def test_table_reproduces_byte_for_byte(tmp_path):
     assert a == b and a.endswith("\n")
 
 
+def test_the_table_keeps_the_touch_unknown_title_that_the_definition_names(tmp_path):
+    """DEFINITIONS section 7 says the level is published under this title until compute reads the operator-touch
+    series, and nothing in compute reads it, so the title is a constant. A table that names another is a change that
+    section's Operator touch bullet must follow, and this is the test that says so. The monthly page's sentence
+    (publish.touch_summary) names the same title and is pinned by tests/test_touch.py, against its own text."""
+    title = "task horizon, touch UNKNOWN"
+    t = build(tmp_path, base_units())
+    assert t["title"] == title
+    assert f"**{title}.**" in compute.render_md(t)
+    definitions = (compute.ROOT / "DEFINITIONS.md").read_text(encoding="utf-8")
+    start, end = definitions.find("**Operator touch.**"), definitions.find("**Provenance.**")
+    assert 0 <= start < end, "DEFINITIONS.md lost or reordered its Operator touch and Provenance bullets"
+    bullet = " ".join(definitions[start:end].split())
+    assert f'"{title}"' in bullet and "`horizon/compute.py`" in bullet
+
+
 def test_cli_writes_both_files(tmp_path):
     us = base_units()
     snaps = tmp_path / "snaps"

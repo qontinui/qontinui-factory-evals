@@ -556,3 +556,12 @@ def test_an_unread_summary_reads_unknown_on_the_page(tmp_path):
     body = publish.page_body(page_tree(tmp_path, doc))
     assert "**Operator inputs (served summary):** UNKNOWN, unread:" in body
     assert "not run (none in test); the series is unvalidated." in body
+
+
+def test_the_page_says_unread_rows_could_still_lift_an_unvalidated_series(tmp_path):
+    p = setup(tmp_path, rows=caught_rows())
+    _, doc = run(p, FakeCoord(windows=windows(["seen", "seen", "seen", "fails", "not_seen", "not_seen", "not_seen"])))
+    body = publish.page_body(page_tree(tmp_path, doc))
+    assert doc["label"] == "unvalidated" and "## Operator touch 2026-12-18 (unvalidated)" in body
+    assert "The unread rows could still reach it, so the series is unvalidated." in body
+    assert "**The series is a floor.**" not in body and body.endswith("This week the series is unvalidated.\n")

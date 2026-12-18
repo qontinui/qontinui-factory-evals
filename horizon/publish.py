@@ -197,8 +197,12 @@ def touch_summary(table_md: Path) -> str | None:
         and bool(oi.get("verdicts"))
     state = ("measured and validated" if measured and label == "series" else "a floor" if label == "floor"
              else "unvalidated" if label != "series" else "validated but not measured")
-    lines += ["", "The table keeps its title \"task horizon, touch UNKNOWN\": this series sits beside the level and "
-                  f"never inside it. This week the series is {state}."]
+    tail = (f"This week the series is {state}. It is the first kind of week that could lift the title, but the "
+            "level does not read the series yet, so the title still stands." if state == "measured and validated"
+            else f"This week the series is {state}, so the title stands.")
+    lines += ["", "The table keeps its title \"task horizon, touch UNKNOWN\" until the series has coverage "
+                  "(DEFINITIONS.md section 7, Operator touch); the series sits beside the level and is never its "
+                  "denominator. " + tail]
     return "\n".join(lines) + "\n"
 
 

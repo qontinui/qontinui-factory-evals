@@ -530,15 +530,18 @@ def test_the_page_carries_the_series_with_its_coverage_per_source(tmp_path):
     assert "1 of 7 operator-caught errors seen" in body and "**The series is a floor.**" in body
     assert "73 pending operator questions" in body and "the previous touch file (UNKNOWN)" in body
     assert "Tenant-wide: a seen row" in body
-    assert body.endswith('keeps its title "task horizon, touch UNKNOWN": this series sits beside the level and never '
-                         "inside it. This week the series is a floor.\n")
+    assert body.endswith('keeps its title "task horizon, touch UNKNOWN" until the series has coverage (DEFINITIONS.md '
+                         "section 7, Operator touch); the series sits beside the level and is never its denominator. "
+                         "This week the series is a floor, so the title stands.\n")
 
 
 def test_a_measured_validated_series_is_said_so_beside_the_unchanged_title(tmp_path):
     p = setup(tmp_path, rows=caught_rows())
     _, doc = run(p, FakeCoord(week=summary_answer(verdict="measured"), windows=windows(["seen"] * 7)))
     body = publish.page_body(page_tree(tmp_path, doc))
-    assert body.endswith("This week the series is measured and validated.\n") and "no longer" not in body
+    assert "This week the series is measured and validated. It is the first kind of week that could lift the " \
+           "title, but the level does not read the series yet, so the title still stands.\n" in body
+    assert body.endswith("so the title still stands.\n") and "no longer" not in body
 
 
 def test_an_unreadable_touch_file_is_unknown_on_the_page(tmp_path):
@@ -564,4 +567,4 @@ def test_the_page_says_unread_rows_could_still_lift_an_unvalidated_series(tmp_pa
     body = publish.page_body(page_tree(tmp_path, doc))
     assert doc["label"] == "unvalidated" and "## Operator touch 2026-12-18 (unvalidated)" in body
     assert "The unread rows could still reach it, so the series is unvalidated." in body
-    assert "**The series is a floor.**" not in body and body.endswith("This week the series is unvalidated.\n")
+    assert "**The series is a floor.**" not in body and body.endswith("This week the series is unvalidated, so the title stands.\n")

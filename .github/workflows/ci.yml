@@ -60,7 +60,8 @@ jobs:
 
       - name: Run the tests
         # Fails unless each test file that guards a registered file (and the
-        # labels' two suites, tests/test_recall.py and tests/test_owed.py) ran tests,
+        # labels' three suites, tests/test_recall.py, tests/test_owed.py and
+        # tests/test_touch.py) ran tests,
         # and at least MIN_TESTS ran in all, so a file that silently stops
         # being collected fails here instead of passing green.
         # tests/test_snapshot_suites.py (weekly/snapshot.py's two offline
@@ -74,7 +75,7 @@ jobs:
         # test (tests/test_replay_task.py) needs REPLAY_TEST_IMAGE and is skipped
         # here; every other test runs.
         env:
-          MIN_TESTS: "846"
+          MIN_TESTS: "896"
           SNAPTEST_PINNED_READ: ${{ github.workspace }}/ci/pinned-read.sh
         run: |
           "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml
@@ -83,7 +84,7 @@ jobs:
           import xml.etree.ElementTree as ET
           REQUIRED = ("tests.test_definitions", "tests.test_thresholds", "tests.test_seal",
                       "tests.test_snapshot_sources", "tests.test_snapshot_suites",
-                      "tests.test_recall", "tests.test_owed", "tests.test_replay_census",
+                      "tests.test_recall", "tests.test_owed", "tests.test_touch", "tests.test_replay_census",
                       "tests.test_seal_client", "tests.test_registrations", "tests.test_settle",
                       "tests.test_replay_task", "tests.test_replay_analysis", "tests.test_replay_run")
           ran, failed = {}, 0

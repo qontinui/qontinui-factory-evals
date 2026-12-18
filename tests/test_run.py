@@ -941,3 +941,13 @@ def test_a_missing_operator_caught_file_runs_touch_unvalidated(world):
     argv = json.loads((world["log"] / "argv-touch.json").read_text())
     assert "--operator-caught" not in argv
     assert argv[argv.index("--operator-caught-unavailable") + 1].startswith("MISSING_AT_REF: ")
+
+
+def test_a_manifest_without_taken_started_ends_the_touch_week_at_the_run_start_and_says_so(world):
+    p = run(world, FAKE_TAKEN_STARTED="not a time")
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["touch"] == "ok"
+    touch_argv = json.loads((world["log"] / "argv-touch.json").read_text())
+    assert report["labels"]["touch_as_of_source"].startswith("run.started (the manifest's taken.started is unreadable")
+    assert touch_argv[touch_argv.index("--as-of") + 1] == report["started_at"]
+    assert p.returncode == 0

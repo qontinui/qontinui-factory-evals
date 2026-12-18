@@ -366,7 +366,7 @@ def agent_marked(event: dict) -> bool:
 
 
 def github_source(login: str | None, login_source: str, since: dt.datetime, until: dt.datetime,
-                  run: Runner) -> dict:  # noqa: PLR0914 - one read, one record
+                  run: Runner) -> dict:
     if login is None:
         return {"state": "unread", "why": login_source}
     events: list[dict] = []

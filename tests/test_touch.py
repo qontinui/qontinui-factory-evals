@@ -530,7 +530,7 @@ def test_the_page_carries_the_series_with_its_coverage_per_source(tmp_path):
     assert "1 of 7 operator-caught errors seen" in body and "**The series is a floor.**" in body
     assert "73 pending operator questions" in body and "the previous touch file (UNKNOWN)" in body
     assert "Tenant-wide: a seen row" in body
-    assert body.endswith('keeps its title "task horizon, touch UNKNOWN" until the series has coverage (DEFINITIONS.md '
+    assert body.endswith('keeps its title "task horizon, touch UNKNOWN" until the level reads the series (DEFINITIONS.md '
                          "section 7, Operator touch); the series sits beside the level and is never its denominator. "
                          "This week the series is a floor, so the title stands.\n")
 

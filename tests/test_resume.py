@@ -277,9 +277,12 @@ def test_a_snapshot_published_without_its_table_gets_a_table_only_plan(world):
         f"ledgers/horizon/tables/{DATE}/{n}" for n in ("pins.json", "recall.json", "recall.md", "table.json",
                                                          "table.md")]
     assert rep["labels"]["owed_already_published"] is True and rep["publish"]["owed_line"] is None
-    # so did the touch series (plan Phase 8): neither its files nor its STATUS line again, and no scratch copy left
+    # so did the touch series (plan Phase 8): neither its files nor its STATUS line again; the scratch pair IS the
+    # published one, so it stays for a month page printed from scratch, as the owed file does
     assert rep["labels"]["touch_already_published"] is True and rep["publish"]["touch_line"] is None
-    assert not (world["scratch"] / "touch" / f"{DATE}.json").exists()
+    assert "touch_published_differs" not in rep["labels"]
+    assert (git("hash-object", str(world["scratch"] / "touch" / f"{DATE}.json"), cwd=world["origin"])
+            == git("rev-parse", f"{head}:ledgers/horizon/touch/{DATE}.json", cwd=world["origin"]))
     assert all(files[p]["based_on"] == "new" for p in files if "/tables/" in p)
     published = git("show", f"{head}:ledgers/horizon/STATUS.md", cwd=world["origin"])
     status = (world["scratch"] / "publish" / "STATUS.md").read_text()
@@ -692,3 +695,20 @@ def test_a_resume_reads_coord_again_for_a_touch_series_that_is_not_whole(world):
     assert (world["log"] / "argv-touch.json").exists() and (world["log"] / "ctc_called").exists()
     sha = json.loads(series.read_text())["operator_inputs_sha256"]
     assert sha == hashlib.sha256((series.parent / f"{DATE}.operator-inputs.json").read_bytes()).hexdigest()
+    # the resumed read covers the same week as the uninterrupted one: it ends at the manifest's taken.started
+    argv = json.loads((world["log"] / "argv-touch.json").read_text())
+    assert argv[argv.index("--as-of") + 1] == "2027-01-04T06:00:01Z"
+
+
+def test_a_table_only_resume_drops_a_scratch_touch_pair_that_is_not_the_published_one(world):
+    assert run(world).returncode == 0
+    publish_into_origin(world, world["scratch"], lambda path: "/tables/" not in path)
+    series = world["scratch"] / "touch" / f"{DATE}.json"
+    doc = json.loads(series.read_text())
+    doc["operator_inputs_sha256"] = "0" * 64  # not whole, so the resume reads coord again and gets another answer
+    series.write_text(json.dumps(doc))
+    r = resume(world, FAKE_TOUCH_UNREAD="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    rep = report_of(world["scratch"])
+    assert rep["labels"]["touch_already_published"] is True and rep["labels"]["touch_published_differs"] is True
+    assert rep["publish"]["touch_line"] is None and not series.exists()

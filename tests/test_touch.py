@@ -259,20 +259,48 @@ def windows(states: list[str]) -> dict:
                "no_device": summary_answer(human=0, emitting=0, live=2),
                "before_store": summary_answer(human=0, emitting=0, live=1, first="2026-12-30T00:00:00Z"),
                "empty_store": summary_answer(human=0, emitting=0, live=1, first=None),
+               "could_not_look": {"acting_tenant": {"tenant_id": TENANT}, "coverage": {
+                   "first_input_at": None, "outbox_dropped": None, "store": "could_not_look"}},
+               "no_device_count": summary_answer(human=0, emitting=None, live=None),
                "fails": None}
     return {f"2026-12-0{i}T10:00:00Z": answers[s] for i, s in enumerate(states, start=1)}
 
 
 def test_fewer_than_four_seen_labels_the_series_a_floor(tmp_path):
     p = setup(tmp_path, rows=caught_rows())
-    states = ["seen", "seen", "seen", "not_seen", "no_device", "before_store", "fails"]
+    states = ["seen", "seen", "seen", "not_seen", "no_device", "before_store", "not_seen"]
     _, doc = run(p, FakeCoord(windows=windows(states)))
     v = doc["validation"]
     assert [r["state"] for r in v["rows"]] == ["seen", "seen", "seen", "not_seen", "not_covered", "not_covered",
-                                               "unread"]
-    assert (v["seen"], v["not_seen"], v["not_covered"], v["unread"]) == (3, 1, 2, 1)
+                                               "not_seen"]
+    assert (v["seen"], v["not_seen"], v["not_covered"], v["unread"]) == (3, 2, 2, 0)
     assert (v["reference"], v["min_seen"], v["reference_matches"]) == (7, 4, True)
-    assert doc["label"] == "floor"
+    assert doc["label"] == "floor" and v["scope"].startswith("tenant-wide")
+
+
+@pytest.mark.parametrize("states, label", [
+    (["seen", "seen", "seen", "fails", "not_seen", "not_seen", "not_seen"], "unvalidated"),
+    (["fails"] * 7, "unvalidated"),
+    (["seen", "fails", "not_seen", "not_seen", "not_seen", "not_seen", "not_seen"], "floor"),
+])
+def test_a_floor_is_called_only_when_the_unread_rows_could_not_lift_it(tmp_path, states, label):
+    p = setup(tmp_path, rows=caught_rows())
+    _, doc = run(p, FakeCoord(windows=windows(states)))
+    assert doc["label"] == label
+
+
+def test_a_window_coord_could_not_look_at_is_unread_not_uncovered(tmp_path):
+    p = setup(tmp_path, rows=caught_rows())
+    _, doc = run(p, FakeCoord(windows=windows(["could_not_look"] + ["seen"] * 6)))
+    row = doc["validation"]["rows"][0]
+    assert row["state"] == "unread" and "could not look" in row["why"]
+
+
+def test_a_window_with_no_device_count_is_unread_not_unseen(tmp_path):
+    p = setup(tmp_path, rows=caught_rows())
+    _, doc = run(p, FakeCoord(windows=windows(["no_device_count"] + ["seen"] * 6)))
+    row = doc["validation"]["rows"][0]
+    assert row["state"] == "unread" and "emitting-device count" in row["why"]
 
 
 def test_four_seen_makes_a_series(tmp_path):
@@ -348,13 +376,40 @@ def test_tier_changes_are_counted_against_the_previous_file(tmp_path):
     p = setup(tmp_path, prev=prev)
     _, doc = run(p)
     tier = doc["sources"]["agent_write_tier"]
-    assert tier["changes"] == 1 and tier["baseline"] == "2026-12-11"
+    assert tier["changes"] == 1 and tier["baseline"] == "2026-12-11" and tier["kind_actions"] == ["policy"]
     assert tier["changed"] == [{"document": "policy/a", "from": ["allow", "default"],
-                                "to": ["allow_with_notification", "operator_kind"]}]
+                                "to": ["allow_with_notification", "operator_kind"], "action": "kind"}]
     assert tier["removed"] == ["policy/gone"] and "decision_record/d" in tier["added"]
     tr = doc["trend"]
     assert (tr["previous_human_inputs"], tr["change"], tr["fall"], tr["pending_operator_questions"]) == (20, -8, True,
                                                                                                          73)
+
+
+def test_tier_writes_count_per_document_or_per_kind_and_never_deploys_or_unread_pairs(tmp_path):
+    docs = [doc_row("policy", n, tier="allow", source="operator_kind") for n in ("a", "b", "c")]  # one kind write
+    docs += [doc_row("rule", "own", tier="deny", source="operator"),        # the document's own tier: one action
+             doc_row("rule", "moved", tier="allow", source="default"),      # a compiled default moved: no action
+             doc_row("rule", "was_null", tier="allow", source="default")]   # last week served no access fields
+    base = {f"policy/{n}": ["deny", "operator_kind"] for n in ("a", "b", "c")}
+    base.update({"rule/own": ["allow", "operator_kind"], "rule/moved": ["deny", "default"],
+                 "rule/was_null": [None, None]})
+    p = setup(tmp_path, prev={"schema": touch.SCHEMA, "date": "2026-12-11",
+                              "sources": {"agent_write_tier": {"tiers": base}}})
+    _, doc = run(p, FakeCoord(docs=docs))
+    tier = doc["sources"]["agent_write_tier"]
+    assert (tier["changes"], tier["document_actions"], tier["kind_actions"]) == (2, 1, ["policy"])
+    assert (tier["default_moves"], tier["unknown_pairs"]) == (1, 1)
+
+
+def test_a_week_served_without_access_fields_counts_no_tier_change(tmp_path):
+    docs = [{**doc_row("policy", n), "agent_write_effective_tier": None, "agent_write_source": None}
+            for n in ("a", "b")]
+    base = {"policy/a": ["allow", "default"], "policy/b": ["deny", "operator"]}
+    p = setup(tmp_path, prev={"schema": touch.SCHEMA, "date": "2026-12-11",
+                              "sources": {"agent_write_tier": {"tiers": base}}})
+    _, doc = run(p, FakeCoord(docs=docs))
+    tier = doc["sources"]["agent_write_tier"]
+    assert tier["changes"] == 0 and tier["unknown_pairs"] == 2 and tier["unreadable_pairs_this_week"] == 2
 
 
 def test_a_previous_file_of_another_schema_is_no_baseline(tmp_path):
@@ -402,6 +457,24 @@ def test_an_unreadable_github_is_unread(tmp_path, fake, why):
     assert doc["sources"]["github"]["state"] == "unread" and why in doc["sources"]["github"]["why"]
 
 
+def test_a_missing_or_hung_gh_is_a_failed_read_not_a_lost_week(tmp_path, monkeypatch):
+    assert touch.gh_runner(["/nonexistent/gh-for-test", "api", "user"])[0] == 127
+    monkeypatch.setattr(touch, "GH_TIMEOUT_SECS", 0.2)
+    rc, _, why = touch.gh_runner(["sleep", "5"])
+    assert rc == 124 and "did not answer" in why
+    p = setup(tmp_path)
+    code, doc = run(p, None, lambda a: touch.gh_runner(["/nonexistent/gh-for-test", *a[1:]]))
+    assert code == 0 and doc["sources"]["github"]["state"] == "unread"
+    assert doc["headline"]["human_inputs"] == 12  # the week's series stands without its cross-check
+
+
+def test_gh_runs_without_the_coord_bearer(monkeypatch):
+    import sys
+    monkeypatch.setenv("COORD_DEVICE_JWT", "secret-bearer")
+    rc, out, _ = touch.gh_runner([sys.executable, "-c", "import os; print(os.environ.get('COORD_DEVICE_JWT', 'absent'))"])
+    assert rc == 0 and out.strip() == "absent"
+
+
 def test_a_named_login_skips_the_gh_user_read(tmp_path):
     p = setup(tmp_path)
     gh = FakeGh()
@@ -439,18 +512,21 @@ def test_the_page_carries_the_series_with_its_coverage_per_source(tmp_path):
     assert body.startswith("# table\n\n## Operator touch 2026-12-18 (floor)\n")
     assert "12 human, 5 unknown-actor (never added)" in body and "4 of 6 devices emitting" in body
     assert "outbox_dropped UNKNOWN" in body
-    assert "1 document heads operator-edited" in body and "UNKNOWN since UNKNOWN" in body
+    assert "1 document heads operator-edited" in body
+    assert "UNKNOWN operator tier writes since the touch file of UNKNOWN" in body
     assert "3 in the window (2 agent-marked), covering 1.0 of the week" in body
     assert "1 of 7 operator-caught errors seen" in body and "**The series is a floor.**" in body
-    assert "73 pending operator questions" in body
-    assert 'stays titled "task horizon, touch UNKNOWN" this week: the series is a floor.' in body
+    assert "73 pending operator questions" in body and "the previous touch file (UNKNOWN)" in body
+    assert "Tenant-wide: a seen row" in body
+    assert body.endswith('keeps its title "task horizon, touch UNKNOWN": this series sits beside the level and never '
+                         "inside it. This week the series is a floor.\n")
 
 
-def test_a_measured_validated_series_lifts_the_title(tmp_path):
+def test_a_measured_validated_series_is_said_so_beside_the_unchanged_title(tmp_path):
     p = setup(tmp_path, rows=caught_rows())
     _, doc = run(p, FakeCoord(week=summary_answer(verdict="measured"), windows=windows(["seen"] * 7)))
     body = publish.page_body(page_tree(tmp_path, doc))
-    assert "no longer: this week the series is measured and validated." in body
+    assert body.endswith("This week the series is measured and validated.\n") and "no longer" not in body
 
 
 def test_an_unreadable_touch_file_is_unknown_on_the_page(tmp_path):

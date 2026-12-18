@@ -286,7 +286,7 @@ if os.environ.get("FAKE_TOUCH_EXIT"):
 sha = "0" * 64 if os.environ.get("FAKE_TOUCH_BADSHA") else hashlib.sha256(inputs.read_bytes()).hexdigest()
 doc = {"schema": "horizon-touch/1", "label": "floor", "operator_inputs_sha256": sha,
        "headline": {"human_inputs": 1219, "emitting_devices": 4, "devices_with_live_sessions": 6},
-       "validation": {"seen": 0, "reference": 7}, "trend": {"pending_operator_questions": 73},
+       "validation": {"seen": 0, "unread": 0, "reference": 7}, "trend": {"pending_operator_questions": 73},
        "reads": {"answered": 10, "failed": {}}}
 if os.environ.get("FAKE_TOUCH_UNREAD"):
     doc["headline"]["human_inputs"] = None
@@ -534,7 +534,7 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     inputs_sha = files["ledgers/horizon/touch/2027-01-04.operator-inputs.json"]["sha256"]
     touch_line = report["publish"]["touch_line"]
     assert touch_line == (f"touch: 2027-01-04 sha256={touch_sha} inputs={inputs_sha} manifest={manifest_sha} "
-                          f"script={evals_head} label=floor human=1219 emitting=4/6 seen=0/7")
+                          f"script={evals_head} label=floor human=1219 emitting=4/6 seen=0/7 unread=0")
     assert status.endswith(line + "\n" + owed_line + "\n" + touch_line + "\n")
     assert f"snapshot: 2027-01-04 manifest={manifest_sha}" in status
     assert "plumbing-push.sh" in p.stdout
@@ -556,7 +556,9 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     assert json.loads((world["log"] / "touch-env.json").read_text()) == {
         "jwt_is_run_bearer": True, "tenant": TENANT, "coord_http_url": world["stub"].url}
     touch_argv = json.loads((world["log"] / "argv-touch.json").read_text())
-    assert touch_argv[touch_argv.index("--as-of") + 1] == report["started_at"]
+    # the week ends at the manifest's taken.started (whole seconds), as the gates' since does, not at this run's start
+    assert touch_argv[touch_argv.index("--as-of") + 1] == "2027-01-04T06:00:01Z" != report["started_at"]
+    assert report["labels"]["touch_as_of_source"] == "manifest.taken.started"
     assert touch_argv[touch_argv.index("--script-commit") + 1] == evals_head
     assert touch_argv[touch_argv.index("--out") + 1] == str(world["scratch"] / "touch" / "2027-01-04.json")
     assert touch_argv[touch_argv.index("--inputs-out") + 1] == str(

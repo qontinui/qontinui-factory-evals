@@ -9,7 +9,8 @@ E3). It is a separate series beside the horizon table and NEVER a denominator.
 
 Credential: weekly/snapshot.py's Credential ($COORD_DEVICE_JWT, else ~/.qontinui/coord-device-jwt), sent only to
 --coord over snapshot.py's Coord. The token must name the tenant $QONTINUI_TENANT_ID names (labels.owed's rule).
-Every read is a read; nothing is written to coord or to GitHub.
+Nothing is written to GitHub. No coord read writes, except the prompt-document list: coord records one
+coord.session_policy_reads row per call and seeds any built-in document the tenant lacks (ensure_prompt_document_seeds).
 
 THE WEEK is [as_of - 7 days, as_of). Every source is UNKNOWN until it is read, and a source that could not be read is
 reported `unread` with the reason, never as zero:
@@ -26,10 +27,16 @@ reported `unread` with the reason, never as zero:
                     version, so an undo lands as such a head. HEAD ONLY: an operator edit a later write overwrote,
                     inside or after the week, is not seen, so this counts at least the documents edited.
   agent_write_tier  the same read: each document's (agent_write_effective_tier, agent_write_source), compared with
-                    the previous touch file's map. Tier writes are served on operator routes only, so a changed pair
-                    on a document present in both is an operator action. WEEK-OVER-WEEK ONLY: two changes that
-                    cancel inside one week are not seen; with no previous file the count is UNKNOWN.
-  github            GET /users/<login>/events (gh api; 300 events at most, 90 days at most). The operator's login is
+                    the previous touch file's map. Tier writes are served on operator routes only, and coord names the
+                    level that decided (operator = the document's own tier, operator_kind = its kind's, default = the
+                    compiled-in answer). A change with `operator` on either side is one document action; a change
+                    decided by `operator_kind` is one action per KIND, however many documents it moves; a change
+                    between two `default` pairs is a coord deploy, not an operator action; a pair coord served without
+                    its access fields (null) is UNKNOWN and not counted. WEEK-OVER-WEEK ONLY: two changes that cancel
+                    inside one week are not seen; with no previous file the count is UNKNOWN.
+  github            GET /users/<login>/events (gh api). The API serves 300 events at most (a 4th page of 100 answers
+                    422 "pagination is limited for this resource", measured 2026-12-18) and 90 days at most
+                    (docs.github.com/en/rest/activity/events). gh missing or hung is `unread`. The operator's login is
                     also the login the fleet's agents push and comment under, so EVERY event is unknown-actor: none is
                     counted as human. Events carrying an agent marker (a `Co-Authored-By: Claude` trailer, a
                     `Generated with [Claude Code]` body) are counted apart. covered_share is the part of the week the
@@ -43,9 +50,13 @@ VALIDATION (report section 6.1 E3; THRESHOLDS.toml touch_errors_reference, touch
 frozen operator-caught list (ledgers/horizon/recall/operator-caught.json) is an error the operator caught between
 the intervention's observed_at and the tip that recorded it, so the operator acted in that window. The summary is
 read over [min(observed_at, tip_created_at), max(...) + 5 minutes] for each row: `seen` when it holds at least one
-human input, `not_covered` when no device emitted in the window or the window ends before the store's first input,
-`not_seen` when devices emitted and no human input is there, `unread` when the read failed. Fewer than
-touch_errors_min_seen `seen` rows: the series is labelled `floor`. No list to check against: `unvalidated`.
+human input; `not_covered` when the window ends before the store's first input or no device emitted in it;
+`not_seen` when devices emitted and no human input is there; `unread` when the read failed, coord could not look at
+its store (coverage.store could_not_look), or it served no human count or no emitting-device count. Fewer than
+touch_errors_min_seen `seen` rows: the series is labelled `floor`, unless the `unread` rows could still reach that
+count, which leaves it `unvalidated`. No list to check against: `unvalidated`. The check is TENANT-WIDE: the summary
+takes no session filter, so `seen` shows the store recorded a human input in the window, not that it recorded the
+input that caught that error; a series label is evidence the emitter ran then, and is published as no more.
 
 NEVER A DENOMINATOR. The count of pending operator-audience questions (coord_pending_agent_questions audience
 operator, its `total`; an absent total is UNKNOWN) is published beside the series, with the previous week's headline
@@ -216,6 +227,7 @@ def documents(reads: Reads) -> tuple[list[dict] | None, str | None, dict]:
     if not isinstance(rows, list):
         return None, "the answer carries no documents list", {}
     shown = {"count": doc.get("count"), "total": doc.get("total")}
+    # coord's list route serves the whole corpus with total == the rows served; this guards a later paged route.
     if isinstance(doc.get("total"), int) and doc["total"] != len(rows):
         return None, f"the list is truncated: {len(rows)} of {doc['total']} documents served", shown
     return [r for r in rows if isinstance(r, dict) and r.get("kind") and r.get("name")], None, shown
@@ -256,6 +268,20 @@ def tier_map(rows: list[dict]) -> dict[str, list]:
             for r in rows}
 
 
+def tier_action(doc: str, before: list, after: list) -> tuple[str, str]:
+    """(class, key) of one changed pair: ("unknown", doc) when either side lacks a field, ("document", doc) when the
+    document's own tier decided either side, ("kind", <kind>) when only the kind's did, ("default", doc) when the
+    compiled-in answer decided both (a coord deploy moved it)."""
+    if None in before or None in after or len(before) != 2 or len(after) != 2:
+        return "unknown", doc
+    sources = {before[1], after[1]}
+    if "operator" in sources:
+        return "document", doc
+    if "operator_kind" in sources:
+        return "kind", doc.split("/", 1)[0]
+    return "default", doc
+
+
 def tier_source(rows: list[dict] | None, why: str | None, prev: dict | None, prev_why: str | None) -> dict:
     if rows is None:
         return {"state": "unread", "why": why, "changes": None, "tiers": None}
@@ -269,18 +295,42 @@ def tier_source(rows: list[dict] | None, why: str | None, prev: dict | None, pre
         return {"state": "read", "changes": None, "changed": [], "tiers": tiers, "baseline": None,
                 "why": prev_why or "the previous touch file carries no tier map",
                 "coverage": "week-over-week: with no earlier map the changes are UNKNOWN"}
-    changed = sorted(({"document": d, "from": base[d], "to": t} for d, t in tiers.items()
-                      if d in base and list(base[d]) != list(t)), key=lambda c: c["document"])
-    return {"state": "read", "changes": len(changed), "changed": changed, "tiers": tiers,
+    changed = []
+    by_class: dict[str, set] = {"document": set(), "kind": set(), "default": set(), "unknown": set()}
+    for d, t in sorted(tiers.items()):
+        if d not in base or not isinstance(base[d], list) or list(base[d]) == list(t):
+            continue
+        cls, key = tier_action(d, list(base[d]), list(t))
+        by_class[cls].add(key)
+        changed.append({"document": d, "from": base[d], "to": t, "action": cls})
+    unreadable = sum(1 for t in tiers.values() if None in t)
+    return {"state": "read", "changes": len(by_class["document"]) + len(by_class["kind"]),
+            "document_actions": len(by_class["document"]), "kind_actions": sorted(by_class["kind"]),
+            "default_moves": len(by_class["default"]), "unknown_pairs": len(by_class["unknown"]),
+            "unreadable_pairs_this_week": unreadable, "changed": changed, "tiers": tiers,
             "baseline": prev.get("date") if isinstance(prev, dict) else None,
             "added": sorted(set(tiers) - set(base)), "removed": sorted(set(base) - set(tiers)),
-            "coverage": "week-over-week: changes that cancel inside one week are not seen; a floor"}
+            "coverage": "week-over-week operator tier writes: one per document whose own tier decided either "
+                        "side, one per kind whose tier did; compiled-default moves and pairs served without "
+                        "access fields are not counted, and changes that cancel inside one week are not seen; "
+                        "a floor"}
 
 
 # --- GitHub ---------------------------------------------------------------------------------------------------
 
+GH_TIMEOUT_SECS = 120
+
+
 def gh_runner(argv: list[str]) -> tuple[int, str, str]:
-    p = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=120)
+    """Run gh without this process's coord bearer (gh needs none of it). A gh that is missing or hangs is a failed
+    read (exit 127 / 124 with the reason), never an exception: one unreadable cross-check must not end the series."""
+    env = {k: v for k, v in os.environ.items() if k != "COORD_DEVICE_JWT"}
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=GH_TIMEOUT_SECS, env=env)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]} did not answer in {GH_TIMEOUT_SECS}s"
+    except OSError as exc:
+        return 127, "", f"{argv[0]} could not be run ({type(exc).__name__})"
     return p.returncode, p.stdout, p.stderr
 
 
@@ -384,12 +434,16 @@ def check_row(reads: Reads, row: dict) -> dict:
                devices_with_live_sessions=cov.get("devices_with_live_sessions"), first_input_at=cov.get("first_input_at"))
     if isinstance(human, int) and human > 0:
         return {**out, "state": "seen"}
-    if first is None or until <= first or emitting == 0:
-        return {**out, "state": "not_covered",
-                "why": "no device emitted operator inputs in the window" if first is not None and until > first
-                else "the window ends before coord.operator_inputs holds its first input"}
+    if cov.get("store") == "could_not_look":
+        return {**out, "state": "unread", "why": "coord could not look at coord.operator_inputs for the window"}
     if not isinstance(human, int):
         return {**out, "state": "unread", "why": "the summary served no human_inputs_in_window"}
+    if first is None or until <= first:
+        return {**out, "state": "not_covered", "why": "the window ends before coord.operator_inputs holds its first input"}
+    if not isinstance(emitting, int):
+        return {**out, "state": "unread", "why": "the summary served no emitting-device count for the window"}
+    if emitting == 0:
+        return {**out, "state": "not_covered", "why": "no device emitted operator inputs in the window"}
     return {**out, "state": "not_seen"}
 
 
@@ -402,13 +456,20 @@ def validate(reads: Reads, rows: list[dict] | None, unavailable: str | None) -> 
     counts = {k: sum(1 for c in checked if c["state"] == k) for k in ("seen", "not_seen", "not_covered", "unread")}
     return {"state": "checked", "reference": reference, "min_seen": min_seen, "rows_checked": len(checked),
             "reference_matches": len(checked) == reference, **counts, "rows": checked,
-            "falsifier": f"fewer than {min_seen} of {reference} seen: the series is a floor"}
+            "falsifier": f"fewer than {min_seen} of {reference} seen: the series is a floor",
+            "scope": "tenant-wide: a row is seen when coord.operator_inputs holds any human input in its window; "
+                     "the summary takes no session filter, so this shows the emitter ran then, not that it "
+                     "recorded the input that caught the error"}
 
 
 def label_of(validation: dict) -> str:
+    """floor only when the unread rows could not lift the count to min_seen: an unknown row is never a miss."""
     if validation["state"] != "checked":
         return "unvalidated"
-    return "floor" if validation["seen"] < validation["min_seen"] else "series"
+    seen, unread, min_seen = validation["seen"], validation["unread"], validation["min_seen"]
+    if seen >= min_seen:
+        return "series"
+    return "unvalidated" if seen + unread >= min_seen else "floor"
 
 
 # --- the run ---------------------------------------------------------------------------------------------------
@@ -492,7 +553,7 @@ def run(snapshot: Path, out: Path, inputs_out: Path, as_of: dt.datetime, coord, 
     h = doc["headline"]
     print(f"touch: {doc['label']}; human inputs {h['human_inputs']} (emitting devices {h['emitting_devices']} of "
           f"{h['devices_with_live_sessions']}); "
-          f"validation {v.get('seen')}/{v['reference']} seen; {reads.answered} reads answered, "
+          f"validation {v.get('seen')}/{v['reference']} seen ({v.get('unread')} unread); {reads.answered} reads answered, "
           f"{sum(reads.failed.values())} failed")
     return 3 if not reads.answered else 0
 

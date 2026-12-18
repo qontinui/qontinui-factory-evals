@@ -92,7 +92,8 @@ are used where they are, never vendored). The run:
     first, posting nothing.
     Then the operator-touch series (plan Phase 8): `python -m labels.touch
     <snapshot> --out <scratch>/touch/<date>.json --inputs-out
-    <scratch>/touch/<date>.operator-inputs.json --as-of <run start> --coord
+    <scratch>/touch/<date>.operator-inputs.json --as-of <the manifest's
+    taken.started, as the gates' since> --coord
     <coord> --script-commit P --operator-caught <it> --prev-touch <the newest
     ledgers/horizon/touch/<d>.json at R dated before this run>` under the
     owner's bearer (reads only; see the audit below), with
@@ -102,7 +103,8 @@ are used where they are, never vendored). The run:
     left out of the publish plan and deleted from the scratch dir. It is
     killed after --touch-timeout seconds (default 10 minutes). A --resume
     reuses a whole pair (the series names operator-inputs.json's sha256)
-    rather than reading coord again.
+    rather than reading coord again; a table-only resume whose pair is already
+    at origin/main keeps the scratch pair when it is the published one.
  5. prints, without running them, the plumbing-push.sh command that publishes
     STATUS.md (based on the blob read at R, with the `table:` line appended as
     `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`, and
@@ -111,7 +113,8 @@ are used where they are, never vendored). The run:
     clear=<c> unknown=<u>`, and after that, when the touch series ran, `touch:
     <date> sha256=<series sha256> inputs=<operator-inputs.json sha256>
     manifest=<snapshot manifest sha256> script=<P> label=<floor|series|
-    unvalidated> human=<n|UNKNOWN> emitting=<a>/<b> seen=<k>/<7>`), the
+    unvalidated> human=<n|UNKNOWN> emitting=<a>/<b> seen=<k>/<7>
+    unread=<u>`), the
     snapshot's files, tables/<date>/{table.md,table.json,pins.json} (and
     recall.json and recall.md when recall ran),
     ledgers/horizon/owed/<date>.jsonl with its .meta.json and
@@ -298,7 +301,9 @@ Per call (who makes it) -- handler -- write on read:
       found.
     - GET /coord/agent-prompt-documents (+obs) -- prompt_documents get_agent_list -> record_agent_door_read ->
       record_policy_read -- WRITES, ONCE PER CALL: one append-only coord.session_policy_reads row (kind the
-      all-kinds sentinel, claude_session_id NULL, as this run sends no X-Coord-Caller-Session). Best-effort.
+      all-kinds sentinel, claude_session_id NULL, as this run sends no X-Coord-Caller-Session). Best-effort. The
+      route also runs ensure_prompt_document_seeds, which inserts any built-in document the tenant lacks (as
+      coord_get_prompt_document does under take).
     - GET /health -- as under take.
     It also reads GitHub (gh api user, gh api /users/<login>/events): reads only.
 
@@ -1053,8 +1058,11 @@ class Run:
                             "read coord for the touch series")
             return
         oc_args, _ = self.operator_caught(self.scratch / "operator-caught.touch.json")
+        # The week ends at the snapshot's taken.started, as the gates' since does, so a resumed run reads the same
+        # week as an uninterrupted one and the next week's file starts where this one ends.
+        as_of, rep["touch_as_of_source"] = self.gate_since()
         p = self.run("labels-touch", [self.py, "-s", "-E", "-m", "labels.touch", str(self.snap_dir), "--out",
-                                      str(series), "--inputs-out", str(inputs), "--as-of", self.report["started_at"],
+                                      str(series), "--inputs-out", str(inputs), "--as-of", as_of,
                                       "--coord", self.report["coord"], "--script-commit", self.commit, *oc_args,
                                       *self.prev_touch()],
                      cwd=self.evals, credential=True, capture=True, timeout=self.args.touch_timeout)
@@ -1085,7 +1093,7 @@ class Run:
         rep["touch_detail"] = {"path": str(series), "sha256": sha256_file(series), "inputs_sha256": sha256_file(inputs),
                                "label": doc.get("label"), "human": head.get("human_inputs"),
                                "emitting": head.get("emitting_devices"), "live": head.get("devices_with_live_sessions"),
-                               "seen": val.get("seen"), "reference": val.get("reference"),
+                               "seen": val.get("seen"), "unread": val.get("unread"), "reference": val.get("reference"),
                                "pending_operator_questions": (doc.get("trend") or {}).get("pending_operator_questions"),
                                "reads": doc.get("reads")}
         self.touch_paths = (series, inputs)
@@ -1101,7 +1109,8 @@ class Run:
             return "UNKNOWN" if v is None else str(v)
         return (f"touch: {self.date} sha256={d['sha256']} inputs={d['inputs_sha256']} manifest={self.manifest_sha} "
                 f"script={self.commit} label={d['label']} human={word(d['human'])} "
-                f"emitting={word(d['emitting'])}/{word(d['live'])} seen={word(d['seen'])}/{word(d['reference'])}")
+                f"emitting={word(d['emitting'])}/{word(d['live'])} seen={word(d['seen'])}/{word(d['reference'])} "
+                f"unread={word(d.get('unread'))}")
 
     def drop_owed(self) -> None:
         """Delete the scratch owed file and its meta, whatever they are: an owed file that is not published must not
@@ -1166,10 +1175,16 @@ class Run:
             text = (text if text.endswith("\n") else text + "\n") + owed_line + "\n"
         touch_line = self.touch_line() if table_dir is not None else None
         touch_rel = f"{TOUCH_REL}/{self.date}.json"
-        if touch_line and not snapshot and self.blob_at(self.report["resume"]["fresh_ref"], touch_rel) is not None:
+        touch_published = (self.blob_at(self.report["resume"]["fresh_ref"], touch_rel)
+                           if touch_line and not snapshot else None)
+        if touch_published is not None:
             touch_line = None  # published beside the snapshot already: neither the files nor the line again
             self.report["labels"]["touch_already_published"] = True
-            self.drop_touch()
+            if self.touch_paths is None or self.blob_of(self.touch_paths[0]) != touch_published:
+                # Not the published pair (re-read from coord on this resume): a month page printed from scratch
+                # must not show a week nobody can read. The published pair itself stays, as owed's does.
+                self.report["labels"]["touch_published_differs"] = True
+                self.drop_touch()
         if touch_line:
             text = (text if text.endswith("\n") else text + "\n") + touch_line + "\n"
         status_out.write_text(text, encoding="utf-8", newline="\n")

@@ -126,8 +126,9 @@ def _word(value: object) -> str:
 
 def touch_summary(table_md: Path) -> str | None:
     """The week's operator-touch section, from `touch/<date>.json` beside `tables/` (plan Phase 8): the series with
-    the coverage of each source, the 7-error check, the pending operator questions beside it, and what the level's
-    title reads. None when there is no such file; an unreadable one is UNKNOWN, never zero."""
+    the coverage of each source, the 7-error check, the pending operator questions beside it, and how the series
+    stands beside the table's title (which it never changes). None when there is no such file; an unreadable one is
+    UNKNOWN, never zero."""
     date = table_md.parent.name
     path = table_md.parent.parent.parent / "touch" / f"{date}.json"
     if not path.is_file():
@@ -166,7 +167,9 @@ def touch_summary(table_md: Path) -> str | None:
         f"{_word(rf.get('operator_edited_heads'))} document heads operator-edited in the week ({rf.get('coverage')})."
         if rf.get("state") == "read" else f"UNKNOWN, unread: {_word(rf.get('why'))}."))
     lines.append("- **agent_write_tier changes (cross-check):** " + (
-        f"{_word(tier.get('changes'))} since {_word(tier.get('baseline'))} ({tier.get('coverage')})."
+        f"{_word(tier.get('changes'))} operator tier writes since the touch file of {_word(tier.get('baseline'))}"
+        f" ({_word(tier.get('default_moves'))} compiled-default moves and {_word(tier.get('unknown_pairs'))} "
+        f"unreadable pairs not counted; {tier.get('coverage')})."
         if tier.get("state") == "read" else f"UNKNOWN, unread: {_word(tier.get('why'))}."))
     lines.append("- **GitHub events under the operator's login (cross-check):** " + (
         f"{_word(gh.get('in_window'))} in the window ({_word(gh.get('agent_marked'))} agent-marked), covering "
@@ -177,20 +180,25 @@ def touch_summary(table_md: Path) -> str | None:
         lines.append(f"- **7-error check:** {_word(val.get('seen'))} of {_word(val.get('rows_checked'))} operator-"
                      f"caught errors seen as a touch in their window (need {_word(val.get('min_seen'))}); not covered "
                      f"{_word(val.get('not_covered'))}, not seen {_word(val.get('not_seen'))}, unread "
-                     f"{_word(val.get('unread'))}." + (" **The series is a floor.**" if label == "floor" else ""))
+                     f"{_word(val.get('unread'))}." + (" **The series is a floor.**" if label == "floor" else
+                                                       " The unread rows could still reach it, so the series is "
+                                                       "unvalidated." if label == "unvalidated" else "")
+                     + " Tenant-wide: a seen row shows the store recorded a human input in that window, not the "
+                       "input that caught the error.")
     else:
         lines.append(f"- **7-error check:** not run ({_word(val.get('why'))}); the series is unvalidated.")
     tr = doc.get("trend") or {}
     lines.append(f"- **Beside it:** {_word(tr.get('pending_operator_questions'))} pending operator questions; "
-                 f"previous week {_word(tr.get('previous_human_inputs'))} human inputs, change "
+                 f"the previous touch file ({_word(tr.get('previous_date'))}) "
+                 f"{_word(tr.get('previous_human_inputs'))} human inputs, change "
                  f"{_word(tr.get('change'))}. A fall is read beside the questions: an absent operator and a capable "
                  "factory look the same here.")
     measured = all((v or {}).get("verdict") == "measured" for v in (oi.get("verdicts") or {}).values()) \
         and bool(oi.get("verdicts"))
-    lines += ["", "The level stays titled \"task horizon, touch UNKNOWN\" " + (
-        "no longer: this week the series is measured and validated." if measured and label == "series" else
-        "this week: the series is " + ("a floor" if label == "floor" else "unvalidated" if label != "series"
-                                         else "not measured") + ".")]
+    state = ("measured and validated" if measured and label == "series" else "a floor" if label == "floor"
+             else "unvalidated" if label != "series" else "validated but not measured")
+    lines += ["", "The table keeps its title \"task horizon, touch UNKNOWN\": this series sits beside the level and "
+                  f"never inside it. This week the series is {state}."]
     return "\n".join(lines) + "\n"
 
 

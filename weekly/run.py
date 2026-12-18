@@ -16,7 +16,7 @@ RECIPE (a Phase 4 session)
     cd E   # a clean qontinui-factory-evals checkout at the commit to run (origin's main, fetched)
     python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
         [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--api https://api.qontinui.io] \\
-        [--week <n>] [--owed-timeout <seconds>] \\
+        [--week <n>] [--owed-timeout <seconds>] [--touch-timeout <seconds>] \\
         [--work-unit-id <this plan's coord work unit>] [--finding-tenant <uuid>] [--until owner|pins | --resume]
 
 D is a qontinui-dev-notes checkout and C a qontinui-claude-config checkout
@@ -90,15 +90,33 @@ are used where they are, never vendored). The run:
     reuses a whole owed file (its .meta.json names its sha256) rather than
     reading coord again; a resume that reused pins.json resolves the owner
     first, posting nothing.
+    Then the operator-touch series (plan Phase 8): `python -m labels.touch
+    <snapshot> --out <scratch>/touch/<date>.json --inputs-out
+    <scratch>/touch/<date>.operator-inputs.json --as-of <run start> --coord
+    <coord> --script-commit P --operator-caught <it> --prev-touch <the newest
+    ledgers/horizon/touch/<d>.json at R dated before this run>` under the
+    owner's bearer (reads only; see the audit below), with
+    --operator-caught-unavailable / --prev-touch-unavailable <why> when either
+    is not at R. Not fatal either: an error is recorded in run.json `labels`
+    `touch` and named in the RUN line's `touch=` word, and its two files are
+    left out of the publish plan and deleted from the scratch dir. It is
+    killed after --touch-timeout seconds (default 10 minutes). A --resume
+    reuses a whole pair (the series names operator-inputs.json's sha256)
+    rather than reading coord again.
  5. prints, without running them, the plumbing-push.sh command that publishes
     STATUS.md (based on the blob read at R, with the `table:` line appended as
     `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`, and
     after it, when the owed check ran, `owed: <date> sha256=<owed file sha256>
     manifest=<snapshot manifest sha256> script=<P> rows=<n> stranded=<k>
-    clear=<c> unknown=<u>`), the snapshot's files,
-    tables/<date>/{table.md,table.json,pins.json} (and recall.json and
-    recall.md when recall ran) and ledgers/horizon/owed/<date>.jsonl with its
-    .meta.json, all `new`; the horizon.publish command for the month's page when no `table:`
+    clear=<c> unknown=<u>`, and after that, when the touch series ran, `touch:
+    <date> sha256=<series sha256> inputs=<operator-inputs.json sha256>
+    manifest=<snapshot manifest sha256> script=<P> label=<floor|series|
+    unvalidated> human=<n|UNKNOWN> emitting=<a>/<b> seen=<k>/<7>`), the
+    snapshot's files, tables/<date>/{table.md,table.json,pins.json} (and
+    recall.json and recall.md when recall ran),
+    ledgers/horizon/owed/<date>.jsonl with its .meta.json and
+    ledgers/horizon/touch/<date>.json with <date>.operator-inputs.json, all
+    `new`; the horizon.publish command for the month's page when no `table:`
     line at R is dated in this month; and the next week's gate pair (plan
     Phase 4 step 7). Then the Phase 4 session pushes (trusting only the
     PUSHED line), runs `weekly/snapshot.py verify --root D --date <date>
@@ -112,6 +130,13 @@ after the take, from a later coord, and putting them in the manifest would bump
 horizon-snapshot/10 and the recount rules of `status` and `verify`. A table-only
 resume whose owed file is already at origin/main publishes neither it nor its
 line again.
+
+DECISION (plan Phase 8, the same reason): the touch series and its
+operator-inputs.json are bound to their week by the STATUS.md `touch:` line
+(the series file's sha256, operator-inputs.json's sha256 and the snapshot
+manifest's sha256), not hashed into the snapshot manifest as the plan's first
+text said: they too are read after the take, from a later coord. A table-only
+resume whose touch file is already at origin/main publishes neither again.
 
 The week number n is the count of `snapshot:` lines in STATUS.md at R (the
 Phase 1 baseline is one, so the first weekly run is week 1 and registers the
@@ -265,6 +290,17 @@ Per call (who makes it) -- handler -- write on read:
   * POST /mcp coord_pr_status and coord_gate_inspect, GET /health (labels.owed, added with plan Phase 7 and not
     part of the delegated audit): coord_pr_status as under take above; coord_gate_inspect is a read of one gate
     row. Re-read both handlers before relying on either being write-free.
+  * labels.touch (plan Phase 8; read against qontinui-coord origin/main 60b3d9e13016 on 2026-12-18, not part of the
+    delegated audit):
+    - POST /mcp coord_query_operator_input_summary -- operator_input_summary summary_core -- none found (its
+      INSERTs are in its test module).
+    - POST /mcp coord_pending_agent_questions audience operator -- agent_questions pending_agent_page -- none
+      found.
+    - GET /coord/agent-prompt-documents (+obs) -- prompt_documents get_agent_list -> record_agent_door_read ->
+      record_policy_read -- WRITES, ONCE PER CALL: one append-only coord.session_policy_reads row (kind the
+      all-kinds sentinel, claude_session_id NULL, as this run sends no X-Coord-Caller-Session). Best-effort.
+    - GET /health -- as under take.
+    It also reads GitHub (gh api user, gh api /users/<login>/events): reads only.
 
 This audit was delegated to a fresh-context reader, given the call list and not this file. Its three conditional
 writes were then checked against the lines cited.
@@ -319,6 +355,8 @@ STATUS_REL = "ledgers/horizon/STATUS.md"
 SNAP_REL = "ledgers/horizon/snapshots"
 TABLE_REL = "ledgers/horizon/tables"
 OWED_REL = "ledgers/horizon/owed"
+TOUCH_REL = "ledgers/horizon/touch"
+TOUCH_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.json$")
 OPERATOR_CAUGHT_REL = "ledgers/horizon/recall/operator-caught.json"
 FINDING_TOPIC = "factory-horizon"
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -331,6 +369,8 @@ WEEK_SECS = 7 * 86400
 # labels.owed reads coord once per distinct reference (a few hundred reads a week): far longer than that is a hung
 # door, and the stranded-owed check is not worth holding the run's publish plan for. Default for --owed-timeout.
 OWED_TIMEOUT_SECS = 20 * 60
+# labels.touch makes about a dozen coord reads and four gh api reads. Default for --touch-timeout.
+TOUCH_TIMEOUT_SECS = 10 * 60
 CHECK_SECS = 9 * 86400
 
 EXIT_OK, EXIT_UNKNOWN, EXIT_REFUSED = 0, 1, 2
@@ -470,6 +510,7 @@ class Run:
         self.date = args.date or self.started.date().isoformat()
         self.ctc_tmp: Path | None = None
         self.owed_path: Path | None = None
+        self.touch_paths: tuple[Path, Path] | None = None
         self._token: str | None = None
         self.tenant: str | None = None
         self.report: dict = {
@@ -858,6 +899,19 @@ class Run:
                 for name in ("recall.json", "recall.md"):
                     (table_dir / name).unlink(missing_ok=True)
             self.log(f"run: labels faulted (not fatal): {why}")
+        try:
+            self.run_touch()
+        except Exception as exc:  # noqa: BLE001 - the touch series never ends the run either
+            rep = self.report.get("labels") or {}
+            self.report["labels"] = rep
+            rep["touch"] = f"error: internal fault {type(exc).__name__}: {self.scrub(str(exc))[:200]}"
+            rep.pop("touch_detail", None)
+            try:
+                self.drop_touch()
+            except OSError as drop:
+                self.log(f"run: the scratch touch files could not be removed ({type(drop).__name__}); they are not "
+                         "in the publish plan, but horizon.publish would read them: delete them before a page")
+            self.log(f"run: the touch series faulted (not fatal): {rep['touch']}")
 
     def run_labels(self, table_dir: Path) -> None:
         """The stranded-owed check (labels.owed, live coord reads under the owner's bearer) into
@@ -907,19 +961,7 @@ class Run:
                                       "unknown": verdicts.get("unknown"), "reads": info.get("reads")}
                 self.owed_path = owed
         # The frozen operator-caught list, read at R.
-        oc = self.scratch / "operator-caught.json"
-        oc.unlink(missing_ok=True)
-        c = self.run("read-operator-caught", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat",
-                                              self.ref, OPERATOR_CAUGHT_REL, "--save", str(oc)])
-        if c.returncode == 0 and oc.is_file():
-            oc_args = ["--operator-caught", str(oc)]
-            rep["operator_caught"] = {"state": "FOUND", "ref": self.ref, "sha256": sha256_file(oc)}
-        else:
-            why = (f"MISSING_AT_REF: {OPERATOR_CAUGHT_REL} is not at qontinui-dev-notes {self.ref}"
-                   if c.returncode == 1 else
-                   f"UNKNOWN: pinned-read.sh could not read {OPERATOR_CAUGHT_REL} at {self.ref} (exit {c.returncode})")
-            oc_args = ["--operator-caught-unavailable", why]
-            rep["operator_caught"] = {"state": why.split(":")[0], "why": why}
+        oc_args, rep["operator_caught"] = self.operator_caught(self.scratch / "operator-caught.json")
         for name in ("recall.json", "recall.md"):
             (table_dir / name).unlink(missing_ok=True)
         p = self.run("labels-recall", [self.py, "-s", "-E", "-m", "labels.recall", str(self.snap_dir), "--out",
@@ -934,6 +976,132 @@ class Run:
             for name in ("recall.json", "recall.md"):
                 (table_dir / name).unlink(missing_ok=True)
         self.log(f"run: labels owed={rep['owed']} recall={rep['recall']}")
+
+    def operator_caught(self, dest: Path) -> tuple[list[str], dict]:
+        """The frozen operator-caught list read at R into `dest`: (the args recall and touch take, its record)."""
+        dest.unlink(missing_ok=True)
+        c = self.run(f"read-{dest.stem}", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat",
+                                           self.ref, OPERATOR_CAUGHT_REL, "--save", str(dest)])
+        if c.returncode == 0 and dest.is_file():
+            return ["--operator-caught", str(dest)], {"state": "FOUND", "ref": self.ref, "sha256": sha256_file(dest)}
+        why = (f"MISSING_AT_REF: {OPERATOR_CAUGHT_REL} is not at qontinui-dev-notes {self.ref}"
+               if c.returncode == 1 else
+               f"UNKNOWN: pinned-read.sh could not read {OPERATOR_CAUGHT_REL} at {self.ref} (exit {c.returncode})")
+        return ["--operator-caught-unavailable", why], {"state": why.split(":")[0], "why": why}
+
+    # --- the operator-touch series (plan Phase 8) ---------------------------------------------------------------
+
+    def touch_files(self) -> tuple[Path, Path]:
+        d = self.scratch / "touch"
+        return d / f"{self.date}.json", d / f"{self.date}.operator-inputs.json"
+
+    def drop_touch(self) -> None:
+        """Delete the scratch touch files, whatever they are: a series that is not published must not sit where
+        horizon.publish's touch_summary would put it on the month's page."""
+        self.touch_paths = None
+        for path in self.touch_files():
+            for p in (path, path.with_name(path.name + ".tmp")):
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink(missing_ok=True)
+
+    def prev_touch(self) -> list[str]:
+        """The newest touch/<d>.json at R dated before this run, read into the scratch dir: the args touch takes."""
+        ls = self.run("ls-touch", ["git", "-C", str(self.dev_notes), "ls-tree", "--name-only", f"{self.ref}:{TOUCH_REL}"],
+                      capture=True)
+        if ls.returncode != 0:
+            # ls-tree of a tree the ref does not hold exits 128: no touch file was ever published
+            return ["--prev-touch-unavailable", f"no {TOUCH_REL}/ at qontinui-dev-notes {self.ref}"]
+        dates = sorted(m.group(1) for n in str(ls.stdout).split() if (m := TOUCH_FILE.match(n)) and m.group(1) < self.date)
+        if not dates:
+            return ["--prev-touch-unavailable", f"no touch file dated before {self.date} at {self.ref}"]
+        dest = self.scratch / "touch-prev.json"
+        dest.unlink(missing_ok=True)
+        c = self.run("read-touch-prev", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat", self.ref,
+                                         f"{TOUCH_REL}/{dates[-1]}.json", "--save", str(dest)])
+        if c.returncode == 0 and dest.is_file():
+            return ["--prev-touch", str(dest)]
+        return ["--prev-touch-unavailable", f"{TOUCH_REL}/{dates[-1]}.json could not be read at {self.ref} "
+                                            f"(pinned-read.sh exit {c.returncode})"]
+
+    def run_touch(self) -> None:
+        """labels.touch under the owner's bearer into <scratch>/touch/: the week's series and the served summary.
+        Not fatal: an error is recorded in report["labels"]["touch"] and its files are not published."""
+        rep = self.report.get("labels") or {}
+        self.report["labels"] = rep
+        rep["touch"] = None
+        rep.pop("touch_detail", None)
+        self.touch_paths = None
+        series, inputs = self.touch_files()
+        if self.args.resume and series.is_file() and inputs.is_file():
+            doc = resume.read_json(series)
+            # labels.touch writes operator-inputs.json first and the series last, each whole: a series naming the
+            # inputs file's sha256 is a whole pair, so a resume publishes what the interrupted run read
+            if isinstance(doc, dict) and doc.get("operator_inputs_sha256") == sha256_file(inputs):
+                rep["touch_source"] = "reused"
+                self.log(f"run: resume: {series} reused (it names its operator-inputs.json's sha256)")
+                self.accept_touch(doc, series, inputs)
+                return
+        self.drop_touch()
+        rep["touch_source"] = "ran"
+        series.parent.mkdir(exist_ok=True)
+        if self._token is None:  # a resume that reused pins.json resolved no owner: resolve it, posting nothing
+            self.owner_fields(post=False)
+        if self._token is None:
+            rep["touch"] = (f"error: the owner of {OWNER_REPO} is {self.report['owner']['state']}, so no bearer may "
+                            "read coord for the touch series")
+            return
+        oc_args, _ = self.operator_caught(self.scratch / "operator-caught.touch.json")
+        p = self.run("labels-touch", [self.py, "-s", "-E", "-m", "labels.touch", str(self.snap_dir), "--out",
+                                      str(series), "--inputs-out", str(inputs), "--as-of", self.report["started_at"],
+                                      "--coord", self.report["coord"], "--script-commit", self.commit, *oc_args,
+                                      *self.prev_touch()],
+                     cwd=self.evals, credential=True, capture=True, timeout=self.args.touch_timeout)
+        if getattr(p, "timed_out", False):
+            rep["touch"] = "error: labels.touch timed out"
+            self.log(f"run: labels.touch ran past {self.args.touch_timeout} s and was killed (not fatal)")
+            self.drop_touch()
+            return
+        if p.returncode != 0:
+            rep["touch"] = f"error: labels.touch exited {p.returncode}"
+            self.log("run: labels.touch failed (not fatal)\n" + self.tail(p))
+            self.drop_touch()
+            return
+        doc = resume.read_json(series)
+        if (not isinstance(doc, dict) or not inputs.is_file()
+                or doc.get("operator_inputs_sha256") != sha256_file(inputs)):
+            rep["touch"] = "error: the touch series does not name its operator-inputs.json's sha256"
+            self.drop_touch()
+            return
+        self.accept_touch(doc, series, inputs)
+
+    def accept_touch(self, doc: dict, series: Path, inputs: Path) -> None:
+        """Record a whole touch pair as this run's: run.json's detail, and the two files the publish plan carries."""
+        rep = self.report["labels"]
+        head = doc.get("headline") or {}
+        val = doc.get("validation") or {}
+        rep["touch"] = "ok"
+        rep["touch_detail"] = {"path": str(series), "sha256": sha256_file(series), "inputs_sha256": sha256_file(inputs),
+                               "label": doc.get("label"), "human": head.get("human_inputs"),
+                               "emitting": head.get("emitting_devices"), "live": head.get("devices_with_live_sessions"),
+                               "seen": val.get("seen"), "reference": val.get("reference"),
+                               "pending_operator_questions": (doc.get("trend") or {}).get("pending_operator_questions"),
+                               "reads": doc.get("reads")}
+        self.touch_paths = (series, inputs)
+        self.log(f"run: touch {doc.get('label')}: human {head.get('human_inputs')}, seen {val.get('seen')}/"
+                 f"{val.get('reference')}")
+
+    def touch_line(self) -> str | None:
+        d = (self.report.get("labels") or {}).get("touch_detail")
+        if not d or self.touch_paths is None:
+            return None
+
+        def word(v: object) -> str:
+            return "UNKNOWN" if v is None else str(v)
+        return (f"touch: {self.date} sha256={d['sha256']} inputs={d['inputs_sha256']} manifest={self.manifest_sha} "
+                f"script={self.commit} label={d['label']} human={word(d['human'])} "
+                f"emitting={word(d['emitting'])}/{word(d['live'])} seen={word(d['seen'])}/{word(d['reference'])}")
 
     def drop_owed(self) -> None:
         """Delete the scratch owed file and its meta, whatever they are: an owed file that is not published must not
@@ -950,9 +1118,9 @@ class Run:
         rep = self.report.get("labels")
         if not rep:
             return ""
-        failed = any(str(rep.get(k)).startswith("error") for k in ("owed", "recall"))
-        return (f"; labels owed={'ok' if rep['owed'] == 'ok' else 'error'} "
-                f"recall={'ok' if rep['recall'] == 'ok' else 'error'}"
+        keys = [k for k in ("owed", "recall", "touch") if k in rep]
+        failed = any(str(rep.get(k)).startswith("error") for k in keys)
+        return ("; labels " + " ".join(f"{k}={'ok' if rep.get(k) == 'ok' else 'error'}" for k in keys)
                 + (" (not fatal; run.json labels says why)" if failed else ""))
 
     def owed_line(self) -> str | None:
@@ -996,6 +1164,14 @@ class Run:
                 self.drop_owed()
         if owed_line:
             text = (text if text.endswith("\n") else text + "\n") + owed_line + "\n"
+        touch_line = self.touch_line() if table_dir is not None else None
+        touch_rel = f"{TOUCH_REL}/{self.date}.json"
+        if touch_line and not snapshot and self.blob_at(self.report["resume"]["fresh_ref"], touch_rel) is not None:
+            touch_line = None  # published beside the snapshot already: neither the files nor the line again
+            self.report["labels"]["touch_already_published"] = True
+            self.drop_touch()
+        if touch_line:
+            text = (text if text.endswith("\n") else text + "\n") + touch_line + "\n"
         status_out.write_text(text, encoding="utf-8", newline="\n")
         puts = [(STATUS_REL, status_out, self.status_blob)]
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1012,6 +1188,10 @@ class Run:
         if owed_line and self.owed_path is not None:
             puts.append((owed_rel, self.owed_path, "new"))
             puts.append((owed_rel + ".meta.json", Path(str(self.owed_path) + ".meta.json"), "new"))
+        if touch_line and self.touch_paths is not None:
+            series, inputs = self.touch_paths
+            puts.append((touch_rel, series, "new"))
+            puts.append((f"{TOUCH_REL}/{inputs.name}", inputs, "new"))
         msg = self.scratch / "commit-msg.txt"
         msg.write_text((f"chore: horizon weekly snapshot {self.date}"
                         f"{' and table' if table_dir is not None else ''}" if snapshot
@@ -1025,7 +1205,7 @@ class Run:
             argv += ["--put", f"{rel}={src}", "--based-on", f"{rel}={base}"]
         files = [{"path": rel, "source": str(src), "based_on": base, "sha256": sha256_file(src)} for rel, src, base in puts]
         self.report["publish"] = {"command": argv, "files": files, "table_line": table_line, "owed_line": owed_line,
-                                  "table_withheld": table_dir is None}
+                                  "touch_line": touch_line, "table_withheld": table_dir is None}
         self.log("\nPUBLISH (not done; run it through gitr, trust only its PUSHED line):")
         head = argv[:argv.index("--put")] if "--put" in argv else argv
         rows = [" ".join(_quote(a) for a in head)]
@@ -1035,11 +1215,13 @@ class Run:
             self.log(f"  STATUS.md gains: {table_line}")
         if owed_line:
             self.log(f"  STATUS.md gains: {owed_line}")
+        if touch_line:
+            self.log(f"  STATUS.md gains: {touch_line}")
         month = self.date[:7]
         if table_dir is not None and not any(d.startswith(month) for d in self.table_dates):
-            # The page body is table.md plus its directory's NOTES.md and recall.md, if any, and the week's owed
-            # verdict counts (publish.py page_body): publish from the pushed copy when a NOTES.md is added beside it
-            # before the push.
+            # The page body is table.md plus its directory's NOTES.md and recall.md, if any, the week's owed
+            # verdict counts and its operator-touch section (publish.py page_body): publish from the pushed copy when
+            # a NOTES.md is added beside it before the push.
             cmd = [self.py, "-m", "horizon.publish", str(table_dir / "table.md"), "--month", month, "--door", "api",
                    "--bearer-file", "<a header file staged by ctc_owner_tenant qontinui/qontinui-dev-notes>"]
             self.report["monthly_page"] = {"first_run_of_month": True, "command": cmd, "cwd": str(self.evals)}
@@ -1389,6 +1571,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
                     help="stop after the owner resolution, or after the pin check (no suite, no take)")
     ap.add_argument("--owed-timeout", type=float, default=OWED_TIMEOUT_SECS,
                     help=f"seconds labels.owed may run before it is killed (default {OWED_TIMEOUT_SECS}); a timeout "
+                    "is reported as the labels' error, never the run's")
+    ap.add_argument("--touch-timeout", type=float, default=TOUCH_TIMEOUT_SECS,
+                    help=f"seconds labels.touch may run before it is killed (default {TOUCH_TIMEOUT_SECS}); a timeout "
                     "is reported as the labels' error, never the run's")
     ap.add_argument("--resume", action="store_true",
                     help="resume an interrupted run on its own --scratch: reuse its snapshot, re-check every "

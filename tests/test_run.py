@@ -257,6 +257,41 @@ if os.environ.get("FAKE_RECALL_EXIT"):
 (Path(a.out) / "recall.json").write_text(json.dumps({"owed": a.owed is not None}) + "\n")
 (Path(a.out) / "recall.md").write_text("## recall\n")
 '''
+TOUCH = r'''
+import argparse, hashlib, json, os, sys
+from pathlib import Path
+log = Path(os.environ["FAKE_LOG"])
+(log / "argv-touch.json").write_text(json.dumps(sys.argv[1:]))
+(log / "touch-env.json").write_text(json.dumps({
+    "jwt_is_run_bearer": os.environ.get("COORD_DEVICE_JWT") == os.environ["FAKE_TOKEN"],
+    "tenant": os.environ.get("QONTINUI_TENANT_ID"), "coord_http_url": os.environ.get("COORD_HTTP_URL")}))
+ap = argparse.ArgumentParser()
+ap.add_argument("snapshot_dir")
+for a in ("--out", "--inputs-out", "--as-of", "--coord", "--script-commit", "--operator-caught",
+          "--operator-caught-unavailable", "--prev-touch", "--prev-touch-unavailable", "--github-login"):
+    ap.add_argument(a)
+a = ap.parse_args()
+assert (Path(a.snapshot_dir) / "manifest.json").is_file()
+if a.prev_touch:
+    (log / "touch-prev.json").write_bytes(Path(a.prev_touch).read_bytes())
+if os.environ.get("FAKE_TOUCH_SLEEP"):
+    (log / "touch-pid").write_text(str(os.getpid()))
+    import time
+    time.sleep(float(os.environ["FAKE_TOUCH_SLEEP"]))
+inputs, out = Path(a.inputs_out), Path(a.out)
+inputs.write_text('{"schema": "horizon-operator-inputs/1"}\n')
+if os.environ.get("FAKE_TOUCH_EXIT"):
+    out.write_text("partial")
+    sys.exit(int(os.environ["FAKE_TOUCH_EXIT"]))
+sha = "0" * 64 if os.environ.get("FAKE_TOUCH_BADSHA") else hashlib.sha256(inputs.read_bytes()).hexdigest()
+doc = {"schema": "horizon-touch/1", "label": "floor", "operator_inputs_sha256": sha,
+       "headline": {"human_inputs": 1219, "emitting_devices": 4, "devices_with_live_sessions": 6},
+       "validation": {"seen": 0, "reference": 7}, "trend": {"pending_operator_questions": 73},
+       "reads": {"answered": 10, "failed": {}}}
+if os.environ.get("FAKE_TOUCH_UNREAD"):
+    doc["headline"]["human_inputs"] = None
+out.write_text(json.dumps(doc, sort_keys=True) + "\n")
+'''
 OPERATOR_CAUGHT = '{"schema": "horizon-operator-caught/1", "rows": []}\n'
 
 
@@ -309,6 +344,7 @@ def world(tmp_path):
     write(e / "labels" / "__init__.py", "")
     write(e / "labels" / "owed.py", OWED)
     write(e / "labels" / "recall.py", RECALL)
+    write(e / "labels" / "touch.py", TOUCH)
     git("init", "-q", cwd=e)
     git("add", "-A", cwd=e)
     git("commit", "-qm", "fake evals", cwd=e)
@@ -482,9 +518,9 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     for rel in ("snapshots/2027-01-04/manifest.json", "snapshots/2027-01-04/work-units.jsonl.gz",
                 "tables/2027-01-04/table.md", "tables/2027-01-04/table.json", "tables/2027-01-04/pins.json",
                 "tables/2027-01-04/recall.json", "tables/2027-01-04/recall.md", "owed/2027-01-04.jsonl",
-                "owed/2027-01-04.jsonl.meta.json"):
+                "owed/2027-01-04.jsonl.meta.json", "touch/2027-01-04.json", "touch/2027-01-04.operator-inputs.json"):
         assert files[f"ledgers/horizon/{rel}"]["based_on"] == "new"
-    assert len(files) == 10
+    assert len(files) == 12
     manifest_sha = report["publish"]["table_line"].split("manifest=")[1].split()[0]
     line = report["publish"]["table_line"]
     assert re.fullmatch(rf'table: 2027-01-04 script={evals_head} manifest=[0-9a-f]{{64}} '
@@ -494,7 +530,12 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     owed_line = report["publish"]["owed_line"]
     assert owed_line == (f"owed: 2027-01-04 sha256={owed_sha} manifest={manifest_sha} script={evals_head} rows=2 "
                          "stranded=1 clear=1 unknown=0")
-    assert status.endswith(line + "\n" + owed_line + "\n")
+    touch_sha = files["ledgers/horizon/touch/2027-01-04.json"]["sha256"]
+    inputs_sha = files["ledgers/horizon/touch/2027-01-04.operator-inputs.json"]["sha256"]
+    touch_line = report["publish"]["touch_line"]
+    assert touch_line == (f"touch: 2027-01-04 sha256={touch_sha} inputs={inputs_sha} manifest={manifest_sha} "
+                          f"script={evals_head} label=floor human=1219 emitting=4/6 seen=0/7")
+    assert status.endswith(line + "\n" + owed_line + "\n" + touch_line + "\n")
     assert f"snapshot: 2027-01-04 manifest={manifest_sha}" in status
     assert "plumbing-push.sh" in p.stdout
 
@@ -510,7 +551,21 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     recall_argv = json.loads((world["log"] / "argv-recall.json").read_text())
     assert recall_argv[recall_argv.index("--owed") + 1] == str(world["scratch"] / "owed" / "2027-01-04.jsonl")
     assert recall_argv[recall_argv.index("--operator-caught") + 1] == str(world["scratch"] / "operator-caught.json")
-    assert last_line(p).endswith("; labels owed=ok recall=ok")
+    # the touch series: under the run's bearer, the frozen list read at R, no earlier touch file at R
+    assert report["labels"]["touch"] == "ok" and report["labels"]["touch_detail"]["label"] == "floor"
+    assert json.loads((world["log"] / "touch-env.json").read_text()) == {
+        "jwt_is_run_bearer": True, "tenant": TENANT, "coord_http_url": world["stub"].url}
+    touch_argv = json.loads((world["log"] / "argv-touch.json").read_text())
+    assert touch_argv[touch_argv.index("--as-of") + 1] == report["started_at"]
+    assert touch_argv[touch_argv.index("--script-commit") + 1] == evals_head
+    assert touch_argv[touch_argv.index("--out") + 1] == str(world["scratch"] / "touch" / "2027-01-04.json")
+    assert touch_argv[touch_argv.index("--inputs-out") + 1] == str(
+        world["scratch"] / "touch" / "2027-01-04.operator-inputs.json")
+    assert touch_argv[touch_argv.index("--operator-caught") + 1] == str(
+        world["scratch"] / "operator-caught.touch.json")
+    assert touch_argv[touch_argv.index("--prev-touch-unavailable") + 1].startswith(
+        "no ledgers/horizon/touch/ at qontinui-dev-notes ")
+    assert last_line(p).endswith("; labels owed=ok recall=ok touch=ok")
 
     gates = report["gates"]["register"]
     assert [g["phase_name"] for g in gates] == ["Phase 4 weekly work 2", "Phase 4 weekly check 2"]
@@ -678,6 +733,7 @@ def test_every_child_argv_parses_under_the_real_parser(world, monkeypatch):
         "compute": ("horizon.compute", json.loads((world["log"] / "argv-compute.json").read_text())),
         "owed": ("labels.owed", json.loads((world["log"] / "argv-owed.json").read_text())),
         "recall": ("labels.recall", json.loads((world["log"] / "argv-recall.json").read_text())),
+        "touch": ("labels.touch", json.loads((world["log"] / "argv-touch.json").read_text())),
         "publish": ("horizon.publish", publish[3:]),
     }
     original = argparse.ArgumentParser.parse_args
@@ -710,7 +766,7 @@ def test_a_failing_owed_check_is_not_fatal_and_is_not_published(world):
     p = run(world, FAKE_OWED_EXIT="1")
     assert p.returncode == 0, p.stdout + p.stderr
     assert last_line(p).startswith("RUN: ok 2027-01-04 snapshot manifest=")
-    assert last_line(p).endswith("; labels owed=error recall=ok (not fatal; run.json labels says why)")
+    assert last_line(p).endswith("; labels owed=error recall=ok touch=ok (not fatal; run.json labels says why)")
     report = json.loads((world["scratch"] / "run.json").read_text())
     assert report["labels"]["owed"] == "error: labels.owed exited 1" and report["labels"]["recall"] == "ok"
     paths = [f["path"] for f in report["publish"]["files"]]
@@ -752,6 +808,7 @@ def test_no_labels_run_when_the_table_is_withheld(world):
     assert p.returncode == 9
     report = json.loads((world["scratch"] / "run.json").read_text())
     assert report["labels"] is None and not (world["log"] / "argv-owed.json").exists()
+    assert not (world["log"] / "argv-touch.json").exists()
     assert "labels" not in last_line(p)
 
 
@@ -776,7 +833,7 @@ def test_an_owed_meta_that_does_not_name_the_files_sha256_drops_the_file(world):
 def test_a_fault_in_the_labels_step_drops_the_owed_file_and_is_not_fatal(world):
     p = run(world, FAKE_OWED_DIR="1")
     assert p.returncode == 0, p.stdout + p.stderr
-    assert "; labels owed=error recall=error (not fatal" in last_line(p)
+    assert "; labels owed=error recall=error touch=ok (not fatal" in last_line(p)
     report = json.loads((world["scratch"] / "run.json").read_text())
     assert report["labels"]["owed"].startswith("error: internal fault IsADirectoryError")
     assert not any("/owed/" in f["path"] or "recall" in f["path"] for f in report["publish"]["files"])
@@ -798,3 +855,87 @@ def test_a_hung_owed_check_is_killed_at_its_timeout(world):
         os.kill(pid, 0)
     assert report["labels"]["recall"] == "ok"
     _owed_gone(world)
+
+
+# --- the operator-touch series (plan Phase 8) ---------------------------------------------------------------------
+
+def _touch_gone(world):
+    """No touch file is left in the scratch dir, so horizon.publish's page cannot show an unpublished series."""
+    from horizon import publish
+    d = world["scratch"] / "touch"
+    assert not (d / "2027-01-04.json").exists() and not (d / "2027-01-04.operator-inputs.json").exists()
+    assert publish.touch_summary(world["scratch"] / "tables" / "2027-01-04" / "table.md") is None
+
+
+def _no_touch_published(report):
+    assert not any("/touch/" in f["path"] for f in report["publish"]["files"]) and report["publish"]["touch_line"] is None
+
+
+@pytest.mark.parametrize("env,error", [
+    ({"FAKE_TOUCH_EXIT": "3"}, "error: labels.touch exited 3"),
+    ({"FAKE_TOUCH_BADSHA": "1"}, "error: the touch series does not name its operator-inputs.json's sha256"),
+])
+def test_a_failing_touch_series_is_not_fatal_and_is_not_published(world, env, error):
+    p = run(world, **env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert last_line(p).endswith("; labels owed=ok recall=ok touch=error (not fatal; run.json labels says why)")
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["touch"] == error and "touch_detail" not in report["labels"]
+    assert report["labels"]["owed"] == "ok" and report["labels"]["recall"] == "ok"
+    _no_touch_published(report)
+    assert "touch:" not in (world["scratch"] / "publish" / "STATUS.md").read_text()
+    assert any("/owed/" in f["path"] for f in report["publish"]["files"])
+    _touch_gone(world)
+
+
+def test_an_unread_headline_is_unknown_on_the_status_line(world):
+    p = run(world, FAKE_TOUCH_UNREAD="1")
+    assert p.returncode == 0, p.stdout + p.stderr
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert " human=UNKNOWN " in report["publish"]["touch_line"]
+
+
+def test_a_hung_touch_series_is_killed_at_its_timeout(world):
+    import time
+    started = time.monotonic()
+    p = run(world, "--touch-timeout", "2", FAKE_TOUCH_SLEEP="120")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert time.monotonic() - started < 60
+    report = json.loads((world["scratch"] / "run.json").read_text())
+    assert report["labels"]["touch"] == "error: labels.touch timed out"
+    assert [s["exit"] for s in report["steps"] if s["step"] == "labels-touch"] == ["timeout"]
+    pid = int((world["log"] / "touch-pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    _no_touch_published(report)
+    _touch_gone(world)
+
+
+def test_the_newest_earlier_touch_file_at_r_is_the_baseline(world):
+    clone = world["tmp"] / "pusher"
+    git("clone", "-q", str(world["origin"]), str(clone), cwd=world["tmp"])
+    for date, n in (("2026-12-21", 1), ("2026-12-28", 2), ("2027-01-11", 3)):  # the last is after the run: ignored
+        write(clone / "ledgers" / "horizon" / "touch" / f"{date}.json", json.dumps({"n": n}) + "\n")
+    write(clone / "ledgers" / "horizon" / "touch" / "2026-12-28.operator-inputs.json", "{}\n")
+    git("add", "-A", cwd=clone)
+    git("commit", "-qm", "touch", cwd=clone)
+    git("push", "-q", "origin", "main", cwd=clone)
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    argv = json.loads((world["log"] / "argv-touch.json").read_text())
+    assert argv[argv.index("--prev-touch") + 1] == str(world["scratch"] / "touch-prev.json")
+    assert json.loads((world["log"] / "touch-prev.json").read_text()) == {"n": 2}
+    assert "--prev-touch-unavailable" not in argv
+
+
+def test_a_missing_operator_caught_file_runs_touch_unvalidated(world):
+    clone = world["tmp"] / "pusher"
+    git("clone", "-q", str(world["origin"]), str(clone), cwd=world["tmp"])
+    git("rm", "-q", "ledgers/horizon/recall/operator-caught.json", cwd=clone)
+    git("commit", "-qm", "drop", cwd=clone)
+    git("push", "-q", "origin", "main", cwd=clone)
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    argv = json.loads((world["log"] / "argv-touch.json").read_text())
+    assert "--operator-caught" not in argv
+    assert argv[argv.index("--operator-caught-unavailable") + 1].startswith("MISSING_AT_REF: ")

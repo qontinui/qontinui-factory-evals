@@ -12,9 +12,10 @@ The page is a plan-library `investigation_report` with slug
 `factory-horizon-<YYYY-MM>`. Its body is `table.md`, followed by the table
 directory's `NOTES.md` when one exists, separated by one blank line
 (`page_body`; the 2026-12-09 page, export sha256 10366170..., is that join).
-A table directory's `recall.md` (plan Phase 7) follows, and a line counting
+A table directory's `recall.md` (plan Phase 7) follows, a line counting
 the week's stranded-owed verdicts when `owed/<date>.jsonl` sits beside
-`tables/`. A row's identity is `(organization, kind, slug, source_repo)`, so
+`tables/`, and the week's operator-touch section (plan Phase 8) when
+`touch/<date>.json` sits beside `tables/`. A row's identity is `(organization, kind, slug, source_repo)`, so
 `SOURCE_REPO` is a constant: a changed `source_repo` would create a second row
 instead of updating the first. Every field is sent, because the write door
 defaults an omitted one to empty and rewrites the stored row with it.
@@ -119,16 +120,91 @@ def owed_summary(table_md: Path) -> str | None:
             f"{count['clear']} clear, {count['unknown']} unknown.\n")
 
 
+def _word(value: object) -> str:
+    return "UNKNOWN" if value is None else str(value)
+
+
+def touch_summary(table_md: Path) -> str | None:
+    """The week's operator-touch section, from `touch/<date>.json` beside `tables/` (plan Phase 8): the series with
+    the coverage of each source, the 7-error check, the pending operator questions beside it, and what the level's
+    title reads. None when there is no such file; an unreadable one is UNKNOWN, never zero."""
+    date = table_md.parent.name
+    path = table_md.parent.parent.parent / "touch" / f"{date}.json"
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_bytes().decode("utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        return f"## Operator touch {date}\n\nUNKNOWN: {path.name} does not parse.\n"
+    src = doc.get("sources") or {}
+    head = doc.get("headline") or {}
+    oi = src.get("operator_inputs") or {}
+    label = doc.get("label")
+    lines = [f"## Operator touch {date} ({_word(label)})", "",
+             "A separate series, never a denominator (report section 6.1 E3). Window "
+             f"{_word((doc.get('window') or {}).get('since'))} to {_word((doc.get('window') or {}).get('until'))}.", ""]
+    if oi.get("state") == "read":
+        verdicts = ", ".join(f"{k} {_word((v or {}).get('verdict'))}" for k, v in sorted((oi.get("verdicts") or {}).items()))
+        cov = oi.get("coverage") or {}
+        pu = oi.get("per_shipped_unit") or {}
+        hi = pu.get("human_inputs") or {}
+        lines += [f"- **Operator inputs (served summary):** {_word(head.get('human_inputs'))} human, "
+                  f"{_word(head.get('unknown_actor_inputs'))} unknown-actor (never added). Coverage: "
+                  f"{_word(cov.get('emitting_devices'))} of {_word(cov.get('devices_with_live_sessions'))} devices "
+                  f"emitting, unknown-actor share {_word(cov.get('unknown_actor_share'))}, first input "
+                  f"{_word(cov.get('first_input_at'))}, outbox_dropped {_word(cov.get('outbox_dropped'))}. "
+                  f"Verdicts: {verdicts}.",
+                  f"- **Per shipped unit:** human inputs mean {_word(hi.get('mean'))}, p50 {_word(hi.get('p50'))}, "
+                  f"p90 {_word(hi.get('p90'))} over {_word(pu.get('covered_units'))} covered of "
+                  f"{_word(pu.get('shipped_units'))} shipped units ({_word(pu.get('verdict'))})."]
+    else:
+        lines.append(f"- **Operator inputs (served summary):** UNKNOWN, unread: {_word(oi.get('why'))}.")
+    rf, tier, gh = src.get("review_feed_undo") or {}, src.get("agent_write_tier") or {}, src.get("github") or {}
+    lines.append("- **Review-feed undo (cross-check):** " + (
+        f"{_word(rf.get('operator_edited_heads'))} document heads operator-edited in the week ({rf.get('coverage')})."
+        if rf.get("state") == "read" else f"UNKNOWN, unread: {_word(rf.get('why'))}."))
+    lines.append("- **agent_write_tier changes (cross-check):** " + (
+        f"{_word(tier.get('changes'))} since {_word(tier.get('baseline'))} ({tier.get('coverage')})."
+        if tier.get("state") == "read" else f"UNKNOWN, unread: {_word(tier.get('why'))}."))
+    lines.append("- **GitHub events under the operator's login (cross-check):** " + (
+        f"{_word(gh.get('in_window'))} in the window ({_word(gh.get('agent_marked'))} agent-marked), covering "
+        f"{_word(gh.get('covered_share'))} of the week; all unknown-actor, none counted as human."
+        if gh.get("state") == "read" else f"UNKNOWN, unread: {_word(gh.get('why'))}."))
+    val = doc.get("validation") or {}
+    if val.get("state") == "checked":
+        lines.append(f"- **7-error check:** {_word(val.get('seen'))} of {_word(val.get('rows_checked'))} operator-"
+                     f"caught errors seen as a touch in their window (need {_word(val.get('min_seen'))}); not covered "
+                     f"{_word(val.get('not_covered'))}, not seen {_word(val.get('not_seen'))}, unread "
+                     f"{_word(val.get('unread'))}." + (" **The series is a floor.**" if label == "floor" else ""))
+    else:
+        lines.append(f"- **7-error check:** not run ({_word(val.get('why'))}); the series is unvalidated.")
+    tr = doc.get("trend") or {}
+    lines.append(f"- **Beside it:** {_word(tr.get('pending_operator_questions'))} pending operator questions; "
+                 f"previous week {_word(tr.get('previous_human_inputs'))} human inputs, change "
+                 f"{_word(tr.get('change'))}. A fall is read beside the questions: an absent operator and a capable "
+                 "factory look the same here.")
+    measured = all((v or {}).get("verdict") == "measured" for v in (oi.get("verdicts") or {}).values()) \
+        and bool(oi.get("verdicts"))
+    lines += ["", "The level stays titled \"task horizon, touch UNKNOWN\" " + (
+        "no longer: this week the series is measured and validated." if measured and label == "series" else
+        "this week: the series is " + ("a floor" if label == "floor" else "unvalidated" if label != "series"
+                                         else "not measured") + ".")]
+    return "\n".join(lines) + "\n"
+
+
 def page_body(table_md: Path) -> str:
     """`table.md`, then the directory's `NOTES.md`, then its `recall.md`, then the week's owed verdict counts
-    (owed_summary), each after one blank line and only when it exists; bytes kept as committed."""
+    (owed_summary), then its operator-touch section (touch_summary), each after one blank line and only when it
+    exists; bytes kept as committed."""
     body = table_md.read_bytes().decode("utf-8")
     for extra in (table_md.parent / "NOTES.md", table_md.parent / "recall.md"):
         if extra.is_file():
             body = body.rstrip("\n") + "\n\n" + extra.read_bytes().decode("utf-8")
-    summary = owed_summary(table_md)
-    if summary is not None:
-        body = body.rstrip("\n") + "\n\n" + summary
+    for summary in (owed_summary(table_md), touch_summary(table_md)):
+        if summary is not None:
+            body = body.rstrip("\n") + "\n\n" + summary
     return body
 
 

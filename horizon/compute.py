@@ -1114,7 +1114,8 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
         "strata": {"by_repository": strata_repo, "multi_repository_units": multi,
                    "by_intake_class": strata_intake},
         "h_build": "UNKNOWN (the snapshot's h-build source reads UNKNOWN)",
-        "operator_touch": "UNKNOWN until plan Phase 8",
+        "operator_touch": ("a separate series, never a denominator (plan Phase 8): ledgers/horizon/touch/"
+                           f"{cur.date}.json, with its coverage per source and the 7-error check"),
         "guards": guards,
         "validation": {"e2_success_vs_survival": e2},
         "out_lists": {k: v for k, v in out.items()},

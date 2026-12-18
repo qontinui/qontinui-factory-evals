@@ -108,8 +108,10 @@ def test_a_run_killed_mid_compute_resumes_to_the_uninterrupted_plan(world):
     assert (b / "STATUS.new.md").read_bytes() == original_new
     table_line = report_of(b)["publish"]["table_line"]
     owed_line = report_of(b)["publish"]["owed_line"]
+    touch_line = report_of(b)["publish"]["touch_line"]
     assert (b / "publish" / "STATUS.md").read_bytes() == (original_new + table_line.encode() + b"\n"
-                                                          + owed_line.encode() + b"\n")
+                                                          + owed_line.encode() + b"\n" + touch_line.encode()
+                                                          + b"\n")
     assert not (b / "run.pid").exists(), "the resumed run removes its pidfile when it finishes"
     assert last_line(pb).startswith(f"RUN: ok {DATE} snapshot manifest=")
     assert last_line(pb).endswith("resumed (take skipped; compute ran)")
@@ -223,6 +225,8 @@ def test_a_resume_reuses_a_whole_owed_file_and_reads_no_coord(world):
     assert r.returncode == 0, r.stdout + r.stderr
     rep = report_of(world["scratch"])
     assert rep["labels"]["owed_source"] == "reused" and rep["labels"]["owed"] == "ok"
+    # the touch pair is reused the same way (plan Phase 8), so the resume reads no coord at all
+    assert rep["labels"]["touch_source"] == "reused" and rep["labels"]["touch"] == "ok"
     assert not (world["log"] / "owed-runs").exists() and not (world["log"] / "ctc_called").exists()
     assert (world["scratch"] / "owed" / f"{DATE}.jsonl").read_bytes() == first
     assert rep["publish"]["owed_line"] is not None
@@ -273,6 +277,9 @@ def test_a_snapshot_published_without_its_table_gets_a_table_only_plan(world):
         f"ledgers/horizon/tables/{DATE}/{n}" for n in ("pins.json", "recall.json", "recall.md", "table.json",
                                                          "table.md")]
     assert rep["labels"]["owed_already_published"] is True and rep["publish"]["owed_line"] is None
+    # so did the touch series (plan Phase 8): neither its files nor its STATUS line again, and no scratch copy left
+    assert rep["labels"]["touch_already_published"] is True and rep["publish"]["touch_line"] is None
+    assert not (world["scratch"] / "touch" / f"{DATE}.json").exists()
     assert all(files[p]["based_on"] == "new" for p in files if "/tables/" in p)
     published = git("show", f"{head}:ledgers/horizon/STATUS.md", cwd=world["origin"])
     status = (world["scratch"] / "publish" / "STATUS.md").read_text()
@@ -668,3 +675,20 @@ def test_an_unreadable_pidfile_refuses_with_its_own_message(world):
     line = last_line(r)
     assert line.startswith(f"RUN: REFUSED --resume: {pidfile} exists and cannot be read (PermissionError")
     assert "raced" not in line and "claimed its run.pid first" not in line
+
+
+def test_a_resume_reads_coord_again_for_a_touch_series_that_is_not_whole(world):
+    assert run(world).returncode == 0
+    series = world["scratch"] / "touch" / f"{DATE}.json"
+    doc = json.loads(series.read_text())
+    doc["operator_inputs_sha256"] = "0" * 64  # an interrupted write: the series does not name its inputs file
+    series.write_text(json.dumps(doc))
+    (world["log"] / "argv-touch.json").unlink()
+    reset_markers(world)
+    r = resume(world)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rep = report_of(world["scratch"])
+    assert rep["labels"]["touch_source"] == "ran" and rep["labels"]["touch"] == "ok"
+    assert (world["log"] / "argv-touch.json").exists() and (world["log"] / "ctc_called").exists()
+    sha = json.loads(series.read_text())["operator_inputs_sha256"]
+    assert sha == hashlib.sha256((series.parent / f"{DATE}.operator-inputs.json").read_bytes()).hexdigest()

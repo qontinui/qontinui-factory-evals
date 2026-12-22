@@ -274,7 +274,7 @@ the 10 are out before any read fails and at least 5 of the other 8 must read. In
 horizon-snapshot/9 snapshot queue was also UNKNOWN by structure whenever coord's
 selected_total (with recheck_total) exceeded the door's 100-row limit, since that read
 took no cursor; from horizon-snapshot/10 the queue read walks every page, so it is out
-only when a page fails or the walk breaks. queue counts in the denominator all the same; edges holds exactly one row per
+only when a page fails, the walk breaks or coord's selection moves in every walk. queue counts in the denominator all the same; edges holds exactly one row per
 walked unit whose status is archived, obsolete or superseded; and tips holds at least 5 distinct ok finding ids and work-units 5
 slugs, the pool verify samples. A stamp coord serves
 with confidence withheld (`merged_at_state` `uncorroborated`) is counted apart
@@ -457,8 +457,12 @@ through the MCP tools (Phase 3's weekly/run.py) reads those three over HTTP:
                     not judge on every page, so that sum is a ceiling; whole needs it 0). The list is whole only when every
                     page answered 200 under page 1's selection_digest and totals, the last page
                     said walk_complete true, no claim was unreadable, and the rows match the
-                    totals once the not-a-claim units are out; a failed page, a digest or
-                    total that changes mid-walk, a degraded answer or an early stop is UNKNOWN,
+                    totals once the not-a-claim units are out. When coord's selection moves
+                    mid-walk (its selection_changed refusal, or a digest or total that is not
+                    page 1's) the rows read so far are dropped and the walk restarts from page
+                    1, at most QUEUE_MAX_WALKS walks; the entry records how many (walks). A
+                    selection that moves in every walk, a failed page, a degraded answer or an
+                    early stop is UNKNOWN,
                     never partial, and DEFINITIONS section 6.2's requested-first draws and
                     completion then read UNKNOWN from it.
     edges           for every walked unit whose status is archived, obsolete or superseded: its
@@ -585,6 +589,7 @@ PROCEDURE_PATH = "weekly/snapshot.py"
 LEGACY_PROCEDURE_PATH = "ledgers/horizon/snapshot.py"
 QUEUE_WINDOW = "365d"  # coord_verification_queue's window: a year, so every candidate a weekly run can see is in it
 QUEUE_LIMIT = 100  # the door's per-page maximum (MAX_QUEUE_LIMIT); the walk pages with next_cursor until it is null
+QUEUE_MAX_WALKS = 4  # walks from page 1 when coord's selection moves mid-walk; the rows of an abandoned walk are dropped
 ENDED_STATUSES = ("archived", "obsolete", "superseded")  # the unit statuses whose successor DEFINITIONS 6.1 reads
 JWT_FILE = os.path.expanduser("~/.qontinui/coord-device-jwt")
 # The five patterns that follow, like SNAPSHOT_LINE_RE, TS_RE and verify's chain-line pattern, are matched (re.match)
@@ -2504,10 +2509,12 @@ def read_queue(coord: Coord) -> Source:
     served with `list` naming the array it came in.
 
     The walk is whole only when every page answers 200, not degraded, under the selection_digest and totals of the
-    first page, and the last page says walk_complete true: a page that fails, a digest or total that changes
-    mid-walk (coord's selection moved, and joining the pages would mix two selections), a cursor coord refuses, or
-    a walk longer than the totals allow stops it, and the entry records walk_complete false and the source is
-    UNKNOWN, never partial: DEFINITIONS section 6.2 needs the whole draw or nothing."""
+    first page, and the last page says walk_complete true: a page that fails, a cursor coord refuses, or a walk
+    longer than the totals allow stops it, and the entry records walk_complete false and the source is UNKNOWN,
+    never partial: DEFINITIONS section 6.2 needs the whole draw or nothing. When coord's selection moves mid-walk (a
+    400 selection_changed, or a digest or total that is not page 1's) joining the pages would mix two selections, so
+    every row read is dropped and the walk restarts from page 1, as that refusal says to; after QUEUE_MAX_WALKS
+    walks that all moved, the source is UNKNOWN too."""
     src = Source("queue", f"GET /coord/verification/queue (coord_verification_queue) window={QUEUE_WINDOW} "
                           f"limit={QUEUE_LIMIT} a page, next_cursor passed back verbatim until null")
     src.query = {"window": QUEUE_WINDOW, "limit": QUEUE_LIMIT, "paged": "cursor"}
@@ -2524,14 +2531,28 @@ def read_queue(coord: Coord) -> Source:
     cursor: str | None = None
     complete = False
     stop: str | None = None
+    moved: str | None = None  # why coord's selection is no longer page 1's: this walk is dropped
     unreadable_sum: int | None = 0
     not_claim_sum: int | None = 0
     max_pages: int | None = None
+    walks = 1
     while True:
+        if moved is not None:
+            if walks >= QUEUE_MAX_WALKS:
+                stop = f"{moved} (walk {walks} of at most {QUEUE_MAX_WALKS}, each from page 1)"
+                break
+            log(f"queue: {moved}; walk {walks} dropped, restarting from page 1")
+            walks += 1
+            src.rows.clear()
+            first, cursor, max_pages, moved = None, None, None, None
+            pages, unreadable_sum, not_claim_sum = 0, 0, 0
         params = {"window": QUEUE_WINDOW, "limit": str(QUEUE_LIMIT)}
         if cursor is not None:
             params["cursor"] = cursor
         status, doc = coord.get("/coord/verification/queue", params, door="verification-queue")
+        if cursor is not None and status == 400 and isinstance(doc, dict) and doc.get("error") == "selection_changed":
+            moved = f"page {pages + 1}: http {status}: {str(doc)[:300]}"
+            continue
         if status != 200 or not isinstance(doc, dict):
             stop = f"page {pages + 1}: http {status}: {str(doc)[:300]}"
             break
@@ -2551,11 +2572,11 @@ def read_queue(coord: Coord) -> Source:
         else:
             for key in ("selection_digest", "selected_total", "recheck_total"):
                 if doc.get(key) != first.get(key):
-                    stop = (f"page {pages + 1}: {key} {str(doc.get(key))[:70]} is not page 1's "
-                            f"{str(first.get(key))[:70]}: coord's selection moved mid-walk")
+                    moved = (f"page {pages + 1}: {key} {str(doc.get(key))[:70]} is not page 1's "
+                             f"{str(first.get(key))[:70]}: coord's selection moved mid-walk")
                     break
-            if stop is not None:
-                break
+            if moved is not None:
+                continue
         if not isinstance(doc.get("selection_digest"), str) or not doc.get("selection_digest"):
             stop = f"page {pages + 1}: the answer carries no selection_digest, so the pages cannot be joined"
             break
@@ -2584,7 +2605,8 @@ def read_queue(coord: Coord) -> Source:
         cursor = nxt
 
     if first is None:
-        src.unknown(stop or "no page was read")
+        src.extra = {"walks": walks}
+        src.unknown(f"walk {walks}: {stop or 'no page was read'}")
         return src.finish()
     ids = [str(r.get("work_unit_id")) for r in src.rows]
     if stop is None and len(set(ids)) != len(ids):
@@ -2600,14 +2622,15 @@ def read_queue(coord: Coord) -> Source:
                  "selected_total": count(first.get("selected_total")),
                  "recheck_total": count(first.get("recheck_total")),
                  "limit": count(first.get("limit")), "truncated": False if complete else True,
-                 "pages": pages, "walk_complete": complete, "selection_digest": first.get("selection_digest"),
+                 "pages": pages, "walks": walks, "walk_complete": complete,
+                 "selection_digest": first.get("selection_digest"),
                  "claims_unreadable": unreadable_sum, "not_a_claim": not_claim_sum,
                  **queue_counts(src.rows)}
     why = stop if stop is not None else queue_problem({f"detail_{k}": v for k, v in src.extra.items()})
     if why is not None:
         src.unknown(f"{why}: the candidate list is not whole, so DEFINITIONS section 6.2's requested-first draws "
                     "and completion read UNKNOWN from it")
-    log(f"queue: {len(src.rows)} candidates listed over {pages} page(s); selected_total "
+    log(f"queue: {len(src.rows)} candidates listed over {pages} page(s), walk {walks}; selected_total "
         f"{src.extra['selected_total']}, recheck_total {src.extra['recheck_total']}, walk_complete {complete}")
     return src.finish()
 
@@ -2953,8 +2976,8 @@ def load_prev(dirs: list[str]) -> Prev:
 
 # The S0 stop rule's other snapshot sources: every source plan Phase 1 lists but the core, and the two plan Phase 3b
 # added (the verification queue and the supersedes edges of the ended units). queue walks every page from
-# horizon-snapshot/10, so it is out only when the walk breaks; with reverts and h-build never read, 5 of the remaining
-# 8 must read. The margin arithmetic is in the module docstring's completeness rule.
+# horizon-snapshot/10, so it is out only when the walk breaks or coord's selection moves in every walk; with reverts and
+# h-build never read, 5 of the remaining 8 must read. The margin arithmetic is in the module docstring's completeness rule.
 LEGACY_OTHER_SOURCES = ("tips", "interventions", "reverts", "red-main", "intake", "slot-hours", "h-build", "held-rows")
 OTHER_SOURCES = (*LEGACY_OTHER_SOURCES, "queue", "edges")
 SOURCES = (*CORE_ENTRIES, *OTHER_SOURCES)  # the entries a manifest's files holds: each one, and no other

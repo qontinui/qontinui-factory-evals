@@ -177,6 +177,84 @@ def test_digest_change_mid_walk_is_unknown_never_partial():
     assert any("at least UNKNOWN" in p for p in snap.recount("queue", forged, src.rows))
 
 
+SELECTION_CHANGED = (400, {"error": "selection_changed", "message": "restart the walk from page 1"})
+
+
+def moving_queue(moves: int, *, on_page: int, how: str):
+    """A coord whose selection moves during each of the first `moves` walks, at page `on_page`: it refuses the
+    cursor with 400 selection_changed, or serves the page under another digest or selected_total. Every walk lists
+    other units and a dropped walk's pages count claims, so a row or count kept from a dropped walk shows."""
+    walk = {"n": 0}
+
+    def answer(params):
+        if "cursor" not in params:
+            walk["n"] += 1
+        page_no = int(params["cursor"].split(":")[1]) + 1 if "cursor" in params else 1
+        if walk["n"] <= moves and page_no == on_page and how == "refusal":
+            return SELECTION_CHANGED
+        dropped = walk["n"] <= moves
+        moved = {f"{how}_at": on_page} if dropped and how != "refusal" else {}
+        status, doc = paged_queue(250, 3, **moved).answers["/coord/verification/queue"](params)
+        if dropped:
+            doc.update(claims_unreadable={"count": 2, "first": ["x"]}, not_a_claim={"count": 1, "first": ["y"]})
+        for row in doc["recheck"] + doc["selected"]:
+            row["work_unit_id"] = f"{walk['n']:08x}" + row["work_unit_id"][8:]
+        return status, doc
+
+    return FakeCoord({"/coord/verification/queue": answer})
+
+
+@pytest.mark.parametrize("how", ["refusal", "digest", "total"])
+@pytest.mark.parametrize("moves", [1, snap.QUEUE_MAX_WALKS - 1])
+def test_a_selection_that_moves_restarts_the_walk_and_drops_its_rows(how, moves):
+    coord = moving_queue(moves, on_page=3, how=how)
+    src = snap.read_queue(coord)
+    assert src.state == "ok" and src.reasons == [], src.reasons
+    assert [p.get("cursor") for _, p in coord.asked] == [None, "vq:1", "vq:2"] * (moves + 1)
+    assert src.extra["walks"] == moves + 1 and src.extra["pages"] == 3 and src.extra["walk_complete"] is True
+    assert src.extra["claims_unreadable"] == 0 and src.extra["not_a_claim"] == 0
+    # Only the last walk's rows are kept: no row of a dropped walk is joined to it.
+    assert len(src.rows) == 253 and {r["work_unit_id"][:8] for r in src.rows} == {f"{moves + 1:08x}"}
+    entry = entry_of(src)
+    assert snap.queue_problem(entry) is None and snap.recount("queue", entry, src.rows) == []
+
+
+@pytest.mark.parametrize("how, needle", [("refusal", "selection_changed"), ("digest", "moved mid-walk")])
+def test_a_selection_that_moves_in_every_walk_is_unknown_after_the_bound(how, needle):
+    coord = moving_queue(10 ** 6, on_page=2, how=how)
+    src = snap.read_queue(coord)
+    assert len(coord.asked) == 2 * snap.QUEUE_MAX_WALKS and src.extra["walks"] == snap.QUEUE_MAX_WALKS
+    assert src.state == "UNKNOWN" and any(needle in r for r in src.reasons), src.reasons
+    assert src.extra["walk_complete"] is False and len(src.rows) == 100
+    assert snap.recount("queue", entry_of(src), src.rows) == []
+
+
+def test_a_failed_first_page_after_a_restart_records_the_walk():
+    inner = moving_queue(1, on_page=2, how="refusal")
+    seen = {"first_pages": 0}
+
+    def answer(params):
+        seen["first_pages"] += "cursor" not in params
+        if seen["first_pages"] == 2:
+            return 503, {"error": "store_unavailable"}
+        return inner.answers["/coord/verification/queue"](params)
+
+    src = snap.read_queue(FakeCoord({"/coord/verification/queue": answer}))
+    assert src.state == "UNKNOWN" and src.rows == [] and src.extra == {"walks": 2}
+    assert any("walk 2: page 1: http 503" in r for r in src.reasons), src.reasons
+
+
+def test_another_refusal_or_a_selection_changed_on_page_1_does_not_restart():
+    # Page 1 sends no cursor, so there is no walk for a selection to move under: restarting it could only loop.
+    coord = FakeCoord({"/coord/verification/queue": SELECTION_CHANGED})
+    assert snap.read_queue(coord).state == "UNKNOWN" and len(coord.asked) == 1
+    inner = paged_queue(250)
+    bad = FakeCoord({"/coord/verification/queue": lambda params: (400, {"error": "bad_cursor"})
+                     if "cursor" in params else inner.answers["/coord/verification/queue"](params)})
+    src = snap.read_queue(bad)
+    assert src.state == "UNKNOWN" and len(bad.asked) == 2 and src.extra["walks"] == 1
+
+
 def test_total_change_mid_walk_is_unknown():
     src = snap.read_queue(paged_queue(250, total_at=3))
     assert src.state == "UNKNOWN" and any("selected_total" in r for r in src.reasons), src.reasons

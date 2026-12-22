@@ -1,0 +1,306 @@
+{
+ "schema": "horizon-retrospective-prediction/1",
+ "plan": "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve, Phase 9",
+ "question": "Do the later-state outcomes of /next-move rows move with the days its brief changed, more than with fake change days?",
+ "instrument": {
+  "script": "retrospective/brief.py",
+  "signals": [
+   "regrade-class-flip",
+   "repeat-nudge",
+   "stranded-owed"
+  ],
+  "definitions": "retrospective/brief.py, module docstring, THE UNIVERSE to THE MINIMUM EFFECT",
+  "excluded": "tip rate, by the plan"
+ },
+ "analysis_window": {
+  "first_day": "2026-10-09",
+  "last_day": "2026-12-14",
+  "why": "The first day from which the ledger's session join works; the last UTC day every row of which has its whole 7-day later window before the snapshot was read (2026-12-22T01:47Z)."
+ },
+ "baseline_window": {
+  "first_day": "2026-10-09",
+  "last_day": "2026-12-14",
+  "horizon_days": 7,
+  "horizons": 9.57,
+  "why": "The test asks whether any segment departs from one pooled rate, so the baseline is the pooled rate of the whole window, above THRESHOLDS.toml registrations.baseline_window_min_horizons."
+ },
+ "changes_source": {
+  "repo": "qontinui/qontinui-claude-config",
+  "head": "6faae7764ef60e52efeb9de7bda3d50c3d726bc5",
+  "path": ".claude/commands/next-move.md",
+  "rule": "Every first-parent commit of main, landed on a UTC day of the window, that changed the next-move/ brief_version string of the record template. Read from git, so no change is chosen by the rows it has."
+ },
+ "changes": [
+  {
+   "version": "next-move/pr1725 2026-10-10",
+   "commit": "3e132edbf93ceda9693987e3a3ae38e7519e7e28",
+   "landed_day": "2026-10-14"
+  },
+  {
+   "version": "next-move/pr1748 2026-10-11",
+   "commit": "67cc26a539c013b0405bf1afbc336a5673eb514a",
+   "landed_day": "2026-10-15"
+  },
+  {
+   "version": "next-move/pr1864 2026-10-16",
+   "commit": "13b29dae3b18c83184047ffaeb2eaabd8677fab9",
+   "landed_day": "2026-10-16"
+  },
+  {
+   "version": "next-move/pr1890 2026-10-17",
+   "commit": "0c4f392d1d2aeefa740f1d4756b90316a1f33bad",
+   "landed_day": "2026-10-18"
+  },
+  {
+   "version": "next-move/pr2042 2026-10-23",
+   "commit": "7a50b548298ead97cb704a3bba580135bac048da",
+   "landed_day": "2026-10-29"
+  },
+  {
+   "version": "next-move/pr2130 2026-10-29",
+   "commit": "8101f5605b1beafa40a6cf903d421f6ecd6f07f2",
+   "landed_day": "2026-10-30"
+  },
+  {
+   "version": "next-move/pr2205 2026-11-02",
+   "commit": "acec14c72e1e763abe3bbc8b95b51468d0f99f51",
+   "landed_day": "2026-11-03"
+  },
+  {
+   "version": "next-move/pr2311 2026-11-04",
+   "commit": "b56ef0d5dfac378f2eff2d40913c9b8af6e333ff",
+   "landed_day": "2026-11-05"
+  },
+  {
+   "version": "next-move/pr2288 2026-11-04",
+   "commit": "6c4cbf2ec317ab3001bdf854e8fb5fa2e2f293e0",
+   "landed_day": "2026-11-05"
+  },
+  {
+   "version": "next-move/pr2372 2026-11-05",
+   "commit": "cf6a65c56ba7a31ff8372b52a17d05da7eca40b1",
+   "landed_day": "2026-11-06"
+  },
+  {
+   "version": "next-move/pr2366 2026-11-05",
+   "commit": "2b1698591436c593f53d7fe25bee2fa32ddb24f2",
+   "landed_day": "2026-11-06"
+  },
+  {
+   "version": "next-move/pr2367 2026-11-05",
+   "commit": "987fe433e3f8a6d9861f3a4d94ad1ba4ef9f84a4",
+   "landed_day": "2026-11-07"
+  },
+  {
+   "version": "next-move/pr2555 2026-11-09",
+   "commit": "58b928c8d9415d4c57b6dfcc93a52be118b8643c",
+   "landed_day": "2026-11-09"
+  },
+  {
+   "version": "next-move/pr2290 2026-11-10",
+   "commit": "b79ff908db37e9e8989a99f314a52d839384011a",
+   "landed_day": "2026-11-10"
+  },
+  {
+   "version": "next-move/pr2446 2026-11-14",
+   "commit": "dbe4b2967d176a0433f9e66d81441ecb207d5f30",
+   "landed_day": "2026-11-14"
+  },
+  {
+   "version": "next-move/pr2846 2026-11-16",
+   "commit": "37ed9b12b137904b0dd246038c22d2e6cbe4eed0",
+   "landed_day": "2026-11-16"
+  },
+  {
+   "version": "next-move/pr2892 2026-11-18",
+   "commit": "ab3b9a06ff0467f82afa8b5db605ef5d8090a944",
+   "landed_day": "2026-11-18"
+  },
+  {
+   "version": "next-move/pr2896 2026-11-18",
+   "commit": "d38b0aefb64bbdf6829ad4a610df64aaaa709e6c",
+   "landed_day": "2026-11-18"
+  },
+  {
+   "version": "next-move/pr2927 2026-11-19",
+   "commit": "adfb91a7b6480fdb5ba850cc870a28f966ce31be",
+   "landed_day": "2026-11-19"
+  },
+  {
+   "version": "next-move/pr2936 2026-11-20",
+   "commit": "0aa1c4318c6e95d679f015c508a812c3a80e556f",
+   "landed_day": "2026-11-20"
+  },
+  {
+   "version": "next-move/pr2934 2026-11-20",
+   "commit": "12582abfbe69bd58487a1c99218524fe5b754204",
+   "landed_day": "2026-11-21"
+  },
+  {
+   "version": "next-move/pr3036 2026-11-22",
+   "commit": "165f2b96b712add7e58a377e76037157e2558056",
+   "landed_day": "2026-11-22"
+  },
+  {
+   "version": "next-move/pr3080 2026-11-22",
+   "commit": "0ba533749a8d7215fa01898876c0434b3695ab3a",
+   "landed_day": "2026-11-22"
+  },
+  {
+   "version": "next-move/pr3083 2026-11-23",
+   "commit": "fbdf4d70e2a884392e1a44ddc063d26e2e302061",
+   "landed_day": "2026-11-23"
+  },
+  {
+   "version": "next-move/pr3063 2026-11-22",
+   "commit": "fe0a8fa2a9563256c0d1dd0baf094674a45aecc6",
+   "landed_day": "2026-11-23"
+  },
+  {
+   "version": "next-move/pr3191 2026-11-24",
+   "commit": "cc2fba82cca687e9837c4d01dcbd8b0919fd40a0",
+   "landed_day": "2026-11-24"
+  },
+  {
+   "version": "next-move/pr3236 2026-11-26",
+   "commit": "b89f241de20e328cf44e12ae0a7e04d7cd424df7",
+   "landed_day": "2026-11-26"
+  },
+  {
+   "version": "next-move/pr3382 2026-11-29",
+   "commit": "b4017620e9236b3d5fb1dca3a57cc0931ee883d0",
+   "landed_day": "2026-11-29"
+  },
+  {
+   "version": "next-move/pr3587 2026-12-03",
+   "commit": "5d0afb9024b95bec417bb1eceb9b821642974c13",
+   "landed_day": "2026-12-04"
+  },
+  {
+   "version": "next-move/pr3534 2026-12-03",
+   "commit": "993761d5adbc5cc2bb67e3bff00af9c4acedbc7d",
+   "landed_day": "2026-12-07"
+  }
+ ],
+ "direction": "either: a segment above or below the pooled rate counts alike. A brief can make an outcome better or worse, and both are effects the question asks about.",
+ "minimum_effect": {
+  "value": 0.05,
+  "measure": "excess between-segment standard deviation of a signal's flag rate over the placebo median, in at least one signal"
+ },
+ "test": {
+  "name": "placebo_rank",
+  "source": "THRESHOLDS.toml [placebo]",
+  "rule": "p = (1 + draws with T >= the real T) / (1 + draws); the placebo passes when p <= nominal_rate",
+  "fake_days": "The 30 versions landed on 25 distinct UTC days. A second version on one day cuts nothing more, so each fake set holds 25 days, as many cuts as the real one."
+ },
+ "registration": "Exactly one counts: the earliest retrospective registration of this file mirrored to qontinui-dev-notes, after `confirm` accepted it. Any later one is void, whatever its seed gives.",
+ "calibration": {
+  "shifts": 999,
+  "rule": "calibrated p = (1 + shifts with G >= the real G) / (1 + shifts), at most nominal_rate; G is the real T's distance above the draws' mean in their standard deviations, re-read on outcomes rotated in time",
+  "why": "The fake sets overlap one another and never the real days, so the rank alone exceeds its nominal rate when nothing happened (design.power, null, rank). This condition only withholds an effect; THRESHOLDS.toml is unchanged."
+ },
+ "decision": {
+  "effect": "p <= nominal_rate, the calibrated p <= nominal_rate, and the minimum effect is met: field credit assignment may be proposed in stage S4.",
+  "calibration-failed": "p <= nominal_rate and the calibrated p above it: the rank's pass is not told apart from its own false-pass rate, so field credit assignment is not built.",
+  "below-minimum-effect": "both p values <= nominal_rate, minimum effect not met: field credit assignment is not built.",
+  "placebo-failed": "p > nominal_rate: field credit assignment is never built on this fleet's data, and S4's selection mechanisms are struck.",
+  "unknown": "no signal's pooled rate lies strictly between 0 and 1: nothing is built."
+ },
+ "prediction": "No effect: placebo-failed or calibration-failed. Expected before the join: the changes are dense and small, and two of the three signals have few evaluated rows.",
+ "known_before_registration": [
+  "Pooled over all versions and dates, from the published 2026-12-22 recall and owed tables: 31 of 1191 rows flagged by LS-repeat-nudge, 38 of 151 owed rows stranded, 147 rows flagged by LS-later-reclass.",
+  "Row counts per version, per day and per verb, and each signal's number of evaluated rows.",
+  "The first draft of this analysis was corrected before registration, on review, from the brief's text and from counts of rows, chains and keys: it had read each chain's newest row, and only re-grades that carry evidence.regrade_of, which misses every one that agreed.",
+  "The code computes flags in memory to count evaluated rows. It printed no flag count and no rate.",
+  "No outcome was read by version, by date or by segment."
+ ],
+ "limits": [
+  "Later rows are written by the briefs being judged, so a brief that re-grades or nudges more also changes what can be flagged. An effect shows that the outcomes move with the brief, not that work got better.",
+  "A re-reading is found by its blocker key, a phrase the brief writes. A run that words the same blocker differently is missed, and the --regrade form that pins the key is itself a brief change inside the window.",
+  "Obligation re-grades (from pr3036) are left out, and few class E rows carry a blocker key. So nearly every row judged for a flip is an A or a B, and a blocker later read as done (class E) counts only when the later row names the key: flips to E are undercounted.",
+  "The stranded-owed file lists what each chain's newest row owed, not its opening row. The two differ on a handful of chains.",
+  "The mirror commit's date is its committer's claim, not proof of when it was pushed.",
+  "A class change can be progress the session made between the two readings, not an error.",
+  "Land days, not the hour a session first read a new brief: a checkout may lag the land.",
+  "The stranded-owed file was read once, on 2026-12-22, so older rows had longer to clear.",
+  "A row's session can hold other rows, so rows are not independent. The rank against fake days on the same rows does not need them to be."
+ ],
+ "design": {
+  "assumed_rates": {
+   "regrade-class-flip": 0.3,
+   "repeat-nudge": 0.085,
+   "stranded-owed": 0.69
+  },
+  "nominal_rate": 0.05,
+  "simulated_draws": 99,
+  "simulated_shifts": 99,
+  "seed": 20261222,
+  "note": "python -m retrospective.design --trials 1000. Flags are made up over the evaluated rows' days; no real flag is used. The rates are assumptions, two of them taken from the published pooled tables.",
+  "power": {
+   "drift 0.15": {
+    "rank": 0.185,
+    "calibrated": 0.053,
+    "effect": 0.01
+   },
+   "drift 0.3": {
+    "rank": 0.282,
+    "calibrated": 0.076,
+    "effect": 0.017
+   },
+   "null": {
+    "rank": 0.175,
+    "calibrated": 0.058,
+    "effect": 0.014
+   },
+   "shift 0.5": {
+    "rank": 0.303,
+    "calibrated": 0.107,
+    "effect": 0.026
+   },
+   "shift 1.0": {
+    "rank": 0.714,
+    "calibrated": 0.33,
+    "effect": 0.158
+   },
+   "shift 1.5": {
+    "rank": 0.92,
+    "calibrated": 0.534,
+    "effect": 0.387
+   },
+   "shift 2.0": {
+    "rank": 0.985,
+    "calibrated": 0.669,
+    "effect": 0.578
+   }
+  }
+ },
+ "pins": {
+  "files": {
+   "THRESHOLDS.toml": "bd9e56bd30628169740f1c7b762ab85b1a679533940f032901ce075b77519d74",
+   "SEAL.md": "0181fc1a26ab032432f4d6cca9afba68f5127c105bfb3941acd66b134dade9e4",
+   "retrospective/brief.py": "74adc17bd99280fad710da43341950f989267b6cd259c57dd577b115f7c28e2e",
+   "retrospective/design.py": "10885cef795ac2871ac3a18403388c37171c168cd52fdd925805acd63d9a7435",
+   "labels/recall.py": "314ab49698d68ed8951475d9ac90892fb87f49235636f380d7fd34bb1b7b06e0",
+   "horizon/stats.py": "31620c12c1dbd8253dd49b5403925bc2706aeca4b81c335a645a7319b35bece2",
+   "seal/seed.py": "39775516ce39d2261ca4d599ef4523f1e515a7a4b317060cbce599a319703867",
+   "seal/drand.py": "5c6e89fcb80fc4dc131ed3ec5a004b2ed37f7610a5da45c5342ebcef65c5ba4c",
+   "seal/params.py": "93f4baed19afc55de29dfb95702c487c265096858695332580a9da2f4cfcdb4f",
+   "seal/registrations.py": "d09df8ad2ff9040368a0d39b8f98c07602efbb4d4fa7610144a30f46f6dcd498",
+   "seal/errors.py": "3ced0c06ac3b3858750438740202a4c68a47f4de02c29aa1bbbb9bef271cc223",
+   "seal/__init__.py": "ae8ca3166255173ff4d05d4d438f76036e7549f3142812b51b78eec0ea8afd55",
+   "labels/__init__.py": "a1af4216a46a67881a51b60031f11787dd0d3221d847033c6c98d49c3e637a54",
+   "horizon/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "retrospective/__init__.py": "258a3da3c3c6a7bafb57473e35ac698a962e9aaf78d5c5848c3e50aa4f3394e1",
+   "poetry.lock": "5608149ff6d6f0e7a899fa8e9b665350ba15ddbaa22554748626ea1b9855127f"
+  },
+  "snapshot": {
+   "date": "2026-12-22",
+   "repo": "qontinui/qontinui-dev-notes",
+   "path": "ledgers/horizon/snapshots/2026-12-22",
+   "manifest_sha256": "9668c456b125d0c68fb57236456f426222b874045cdf908c91dbc59c5b916dcb",
+   "interventions_gz_sha256": "369a6afdf15de2b25decf2e0bc6685175dcb6f36d87e01894bd0317f8808f882"
+  },
+  "owed_path": "ledgers/horizon/owed/2026-12-22.jsonl",
+  "owed_sha256": "140a14a17ea1231ff449e4cdac7d3e8128d40695e878d505d31b6bd5fdde1c23"
+ }
+}

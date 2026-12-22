@@ -14,8 +14,10 @@ import datetime as dt
 import hashlib
 import json
 import subprocess
+import threading
 import urllib.parse
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -1230,3 +1232,28 @@ def test_coord_findings_refuses_a_base_that_is_not_https_host(base, monkeypatch)
 def test_coord_findings_accepts_https_host_and_port():
     assert R.CoordFindings(base_url="https://coord.example:8443/", token=lambda: "t",
                            transport=lambda *a, **k: None).base_url == "https://coord.example:8443"
+
+
+def test_the_default_transport_names_its_client():
+    """coord's edge answers urllib's default `Python-urllib/3.x` 403 (error 1010) on every route."""
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append((self.headers.get("User-Agent"), self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        assert R._urllib_transport("GET", url, {"Authorization": "Bearer t"}, None) == (200, b"{}")
+    finally:
+        server.shutdown()
+    assert seen == [("qontinui-factory-evals-seal/1", "Bearer t")]

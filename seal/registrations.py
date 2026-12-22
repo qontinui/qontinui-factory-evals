@@ -1565,7 +1565,9 @@ Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, bytes]
 
 
 def _urllib_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    # A client name of our own: coord's edge (Cloudflare) answers urllib's default `Python-urllib/3.x` 403, error 1010.
+    request = urllib.request.Request(url, data=body, method=method,
+                                     headers={"User-Agent": "qontinui-factory-evals-seal/1", **headers})
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             return response.status, response.read()

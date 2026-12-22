@@ -239,6 +239,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # No proxy, whatever the environment names (a loopback-http door would otherwise hand the bearer to an http_proxy in
 # cleartext), and no redirect.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+# A client name of our own: coord's edge (Cloudflare) answers urllib's default `Python-urllib/3.x` 403, error 1010.
+_OPENER.addheaders = [("User-Agent", "qontinui-factory-evals-pins/1")]
 
 
 def coord_base(url: str) -> str:

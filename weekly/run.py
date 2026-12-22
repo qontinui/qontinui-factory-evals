@@ -13,6 +13,10 @@ written to <scratch>/run.json, for the Phase 4 session to carry out.
 RECIPE (a Phase 4 session)
 ==========================
 
+Linux only (on a Windows box: inside WSL, with E, D and C cloned in WSL's own
+filesystem and $QONTINUI_MACHINE_ID and $COORD_DEVICE_JWT set). Native Windows
+is refused (exit 2): `bash` there resolves to WSL's.
+
     cd E   # a clean qontinui-factory-evals checkout at the commit to run (origin's main, fetched)
     python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
         [--date YYYY-MM-DD] [--phase 4] [--coord https://coord.qontinui.io] [--api https://api.qontinui.io] \\
@@ -202,8 +206,8 @@ EXIT CODES (every exit path ends with one `RUN: ...` line)
     1  RUN: UNKNOWN        an internal fault (an exception, scrubbed of the bearer), SIGINT or SIGTERM. Nothing
                            to publish, unless the line says the snapshot is publishable: a fault after status
                            wrote STATUS.new.md prints the snapshot's publish plan with the table withheld
-    2  RUN: REFUSED        usage, a dirty evaluator tree, a scratch dir not empty; under --resume a scratch dir
-                           with no snapshot manifest or no STATUS.md.pin, its owning run (run.pid) still alive
+    2  RUN: REFUSED        usage, native Windows, a dirty evaluator tree, a scratch dir not empty; under --resume a
+                           scratch dir with no snapshot manifest or no STATUS.md.pin, its owning run (run.pid) still alive
                            or not provably gone, an unreadable run.pid, a lost race for run.pid,
                            E's HEAD not the procedure commit, or origin/main holding a DIFFERENT manifest for the date
     3  RUN: STOPPED owner-tenant <refuted|unknown>   finding posted (its id printed)
@@ -493,6 +497,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # No proxy, whatever the environment names: a loopback-http coord would otherwise hand the bearer's header to an
 # http_proxy in cleartext. And no redirect: following one would carry the bearer elsewhere.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+# A client name of our own: coord's edge (Cloudflare) answers urllib's default `Python-urllib/3.x` 403, error 1010.
+_OPENER.addheaders = [("User-Agent", "qontinui-factory-evals-weekly-run/1")]
 
 
 def sha256_file(path: Path) -> str:
@@ -582,6 +588,13 @@ class Run:
         return "\n".join("    " + ln for ln in lines[-n:])
 
     # --- steps ------------------------------------------------------------------------------------------------
+
+    def check_platform(self) -> None:
+        """Every bash child is found by name. On Windows CreateProcess searches System32 before PATH, so `bash` is
+        WSL's, which cannot read a D:\\ path: the owner then reads `unknown` for a reason that is not about the owner."""
+        if sys.platform == "win32":
+            raise Stop(EXIT_REFUSED, "RUN: REFUSED native Windows is not supported (`bash` resolves to WSL's); run "
+                                     "it inside WSL or on Linux, on checkouts in that filesystem")
 
     def check_evals(self) -> None:
         g = ["git", "-C", str(self.evals)]
@@ -1289,6 +1302,7 @@ class Run:
     def execute(self) -> tuple[int, str]:
         if self.args.resume:
             return self.execute_resume()
+        self.check_platform()
         self.check_evals()
         self.resolve_owner()
         if self.args.until == "owner":
@@ -1363,6 +1377,7 @@ class Run:
         artifacts["STATUS.md"] = "verified"
         self.log(f"run: resume {self.date}: R={self.ref} (from STATUS.md.pin); STATUS.md blob {self.status_blob}")
         # 1. P must be the commit the snapshot was taken at.
+        self.check_platform()
         self.check_evals()
         taken_at = (st.manifest.get("procedure") or {}).get("commit") if isinstance(st.manifest, dict) else None
         if self.commit != taken_at:

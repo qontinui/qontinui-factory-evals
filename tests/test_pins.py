@@ -155,6 +155,15 @@ class StubCoord:
             def log_message(self, *a):
                 pass
 
+            def parse_request(self):
+                # coord's edge (Cloudflare) answers urllib's default client name 403, error 1010, on every route.
+                if not super().parse_request():
+                    return False
+                if self.headers.get("User-Agent", "").startswith("Python-urllib"):
+                    self.send_error(403, "error code: 1010")
+                    return False
+                return True
+
             def do_POST(self):
                 msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 stub.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "msg": msg})

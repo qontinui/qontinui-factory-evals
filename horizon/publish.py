@@ -101,6 +101,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # No proxy, whatever the environment names (a bearer header must not reach an http_proxy), and no redirect.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+# A client name of our own: coord's edge (Cloudflare) answers urllib's default `Python-urllib/3.x` 403, error 1010.
+_OPENER.addheaders = [("User-Agent", "qontinui-factory-evals-publish/1")]
 
 
 def owed_summary(table_md: Path) -> str | None:

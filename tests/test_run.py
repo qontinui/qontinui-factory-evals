@@ -9,6 +9,7 @@ loopback HTTP server. Nothing reaches the network.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -303,6 +304,15 @@ class McpStub:
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
+            def parse_request(self):
+                # coord's edge (Cloudflare) answers urllib's default client name 403, error 1010, on every route.
+                if not super().parse_request():
+                    return False
+                if self.headers.get("User-Agent", "").startswith("Python-urllib"):
+                    self.send_error(403, "error code: 1010")
+                    return False
+                return True
+
             def do_POST(self):  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 stub.calls.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
@@ -458,6 +468,20 @@ def test_owner_refuted_and_a_failing_door_prints_the_finding(world):
     assert "answered HTTP 500" in p.stdout and "FINDING (not posted" in p.stdout
     assert not (world["log"] / "took").exists()
     assert_bearer_nowhere(world, p)
+
+
+def test_native_windows_is_refused_by_name_before_the_owner_is_read(monkeypatch):
+    """`bash` on native Windows is WSL's: the credential library cannot be sourced, which read as an unknown owner."""
+    spec = importlib.util.spec_from_file_location("horizon_weekly_run", ROOT / "weekly" / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.sys, "platform", "win32")
+    with pytest.raises(module.Stop) as stop:
+        module.Run.check_platform(None)
+    assert stop.value.code == 2 and stop.value.line.startswith("RUN: REFUSED native Windows")
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    module.Run.check_platform(None)
 
 
 def test_dirty_evaluator_tree_is_refused_before_any_read(world):

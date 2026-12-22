@@ -8,6 +8,7 @@ loopback HTTP server. Nothing reaches the network.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import importlib.util
 import json
@@ -470,18 +471,31 @@ def test_owner_refuted_and_a_failing_door_prints_the_finding(world):
     assert_bearer_nowhere(world, p)
 
 
-def test_native_windows_is_refused_by_name_before_the_owner_is_read(monkeypatch):
+@pytest.mark.parametrize("resume", [False, True])
+def test_native_windows_is_refused_by_name_before_anything_is_read(monkeypatch, resume):
     """`bash` on native Windows is WSL's: the credential library cannot be sourced, which read as an unknown owner."""
     spec = importlib.util.spec_from_file_location("horizon_weekly_run", ROOT / "weekly" / "run.py")
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    run = object.__new__(module.Run)  # no __init__: a refusal that comes first needs no other state
+    run.args = argparse.Namespace(resume=resume)
+
+    class Reached(Exception):
+        pass
+
+    def reached(self):
+        raise Reached
+
+    monkeypatch.setattr(module.Run, "check_evals", reached)
+    monkeypatch.setattr(module.Run, "execute_resume", reached)
     monkeypatch.setattr(module.sys, "platform", "win32")
     with pytest.raises(module.Stop) as stop:
-        module.Run.check_platform(None)
+        run.execute()
     assert stop.value.code == 2 and stop.value.line.startswith("RUN: REFUSED native Windows")
     monkeypatch.setattr(module.sys, "platform", "linux")
-    module.Run.check_platform(None)
+    with pytest.raises(Reached):
+        run.execute()
 
 
 def test_dirty_evaluator_tree_is_refused_before_any_read(world):

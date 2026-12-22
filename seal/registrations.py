@@ -1564,12 +1564,23 @@ def github_settle_run(api_run: Mapping[str, Any]) -> dict:
 Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, bytes]]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, not a hop: following one would carry the bearer elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# No proxy, whatever the environment names (the bearer must not reach an http_proxy), and no redirect.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+# A client name of our own: coord's edge (Cloudflare) answers urllib's default `Python-urllib/3.x` 403, error 1010.
+_OPENER.addheaders = [("User-Agent", "qontinui-factory-evals-seal/1")]
+
+
 def _urllib_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
-    # A client name of our own: coord's edge (Cloudflare) answers urllib's default `Python-urllib/3.x` 403, error 1010.
-    request = urllib.request.Request(url, data=body, method=method,
-                                     headers={"User-Agent": "qontinui-factory-evals-seal/1", **headers})
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with _OPENER.open(request, timeout=60) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()

@@ -1234,14 +1234,17 @@ def test_coord_findings_accepts_https_host_and_port():
                            transport=lambda *a, **k: None).base_url == "https://coord.example:8443"
 
 
-def test_the_default_transport_names_its_client():
-    """coord's edge answers urllib's default `Python-urllib/3.x` 403 (error 1010) on every route."""
+def test_the_default_transport_names_its_client_and_follows_no_redirect():
+    """coord's edge answers urllib's default `Python-urllib/3.x` 403 (error 1010) on every route; and a redirect
+    would carry the bearer to another url."""
     seen = []
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
-            seen.append((self.headers.get("User-Agent"), self.headers.get("Authorization")))
-            self.send_response(200)
+            seen.append((self.path, self.headers.get("User-Agent"), self.headers.get("Authorization")))
+            self.send_response(302 if self.path == "/moved" else 200)
+            if self.path == "/moved":
+                self.send_header("Location", "/elsewhere")
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"{}")
@@ -1252,8 +1255,9 @@ def test_the_default_transport_names_its_client():
     server = ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        url = f"http://127.0.0.1:{server.server_address[1]}/"
-        assert R._urllib_transport("GET", url, {"Authorization": "Bearer t"}, None) == (200, b"{}")
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        assert R._urllib_transport("GET", base + "/", {"Authorization": "Bearer t"}, None) == (200, b"{}")
+        assert R._urllib_transport("GET", base + "/moved", {"Authorization": "Bearer t"}, None) == (302, b"{}")
     finally:
         server.shutdown()
-    assert seen == [("qontinui-factory-evals-seal/1", "Bearer t")]
+    assert seen == [(path, "qontinui-factory-evals-seal/1", "Bearer t") for path in ("/", "/moved")]

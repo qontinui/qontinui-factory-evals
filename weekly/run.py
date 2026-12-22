@@ -13,9 +13,9 @@ written to <scratch>/run.json, for the Phase 4 session to carry out.
 RECIPE (a Phase 4 session)
 ==========================
 
-Linux only (on a Windows box: inside WSL, with E, D and C cloned in WSL's own
-filesystem and $QONTINUI_MACHINE_ID and $COORD_DEVICE_JWT set). Native Windows
-is refused (exit 2): `bash` there resolves to WSL's.
+Native Windows is refused (exit 2): `bash` there resolves to WSL's. On a
+Windows box, run it inside WSL, with E, D and C cloned in WSL's own filesystem
+and $QONTINUI_MACHINE_ID and $COORD_DEVICE_JWT set.
 
     cd E   # a clean qontinui-factory-evals checkout at the commit to run (origin's main, fetched)
     python3 -I weekly/run.py --dev-notes D --ccfg C --scratch <empty or absent dir> \\
@@ -1300,9 +1300,9 @@ class Run:
     # --- the whole run ------------------------------------------------------------------------------------------
 
     def execute(self) -> tuple[int, str]:
+        self.check_platform()
         if self.args.resume:
             return self.execute_resume()
-        self.check_platform()
         self.check_evals()
         self.resolve_owner()
         if self.args.until == "owner":
@@ -1377,7 +1377,6 @@ class Run:
         artifacts["STATUS.md"] = "verified"
         self.log(f"run: resume {self.date}: R={self.ref} (from STATUS.md.pin); STATUS.md blob {self.status_blob}")
         # 1. P must be the commit the snapshot was taken at.
-        self.check_platform()
         self.check_evals()
         taken_at = (st.manifest.get("procedure") or {}).get("commit") if isinstance(st.manifest, dict) else None
         if self.commit != taken_at:

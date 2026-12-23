@@ -26,7 +26,9 @@ What it reads (the `reads` object; `--live` gathers it, `--reads` supplies it):
   `ratification-question: <uuid> set=<kind/name>@<version>:<sha256>,...`.
   5610f541 ratifies the 2026-12-07 set of DEFINITIONS section 2. Each is read
   with `coord_get_answer`, whose answer carries `status`, `response` and
-  `answered_by`.
+  `actor_class`, the actor class coord's own operator-input record holds for
+  that answer. When that is null, `actor_class_unknown_reason` may say why. A
+  coord that does not serve `actor_class` makes every "A" read `pin UNKNOWN`.
 * `owner_tenant`: the tenant `ctc_owner_tenant` proves owns
   qontinui/qontinui-dev-notes, or null.
 * `door` (live reads only): which door carried the reads, how many were sent
@@ -42,11 +44,6 @@ header file (`Authorization: Bearer <token>`, as ctc_owner_tenant leaves it at
 `pins.json`; the coord base must be https or loopback http, and a redirect is
 not followed. `coord-revive.sh call` is used only for a read `/mcp` does not
 serve to this principal, and its exit 8 makes that read UNKNOWN.
-
-How the door that took an answer is read: `answered_by` absent is an unreadable
-door record (`pin UNKNOWN`). A value naming an SSO or user principal (`sso:`,
-`user:`) is a door that records a human. Any other value, including coord's
-general respond door's `unknown`, cannot prove a human answered.
 """
 
 from __future__ import annotations
@@ -112,27 +109,18 @@ def parse_status(text: str) -> list[dict]:
     return out
 
 
-MACHINE_PREFIXES = ("agent:", "auto:", "policy:", "system:")
-
-
-def door_proves_human(answered_by) -> bool | None:
+def door_proves_human(actor_class) -> bool | None:
     """Whether coord's record of the answering door proves a human.
 
-    Read on coord's own vocabulary: `respond-sso` records the operator's
-    email, the general respond door records `unknown`, and machine answers
-    carry an `agent:`, `auto:`, `policy:` or `system:` prefix. An email is a
-    human; `unknown` or a machine prefix is not proven; anything else, or an
-    empty record, cannot be read (None, so pin UNKNOWN).
+    `human` proves one and `unknown` does not. Absent, null or any other value
+    is a record that cannot be read (None, so pin UNKNOWN). `answered_by` may
+    be free text the caller supplied and does not say which door wrote it, so
+    it is never evidence.
     """
-    if answered_by is None:
-        return None
-    text = str(answered_by).strip().lower()
-    if not text:
-        return None
-    if text == "unknown" or text.startswith(MACHINE_PREFIXES):
-        return False
-    if re.fullmatch(r"[^@\s:]+@[^@\s]+\.[^@\s]+", text):
+    if actor_class == "human":
         return True
+    if actor_class == "unknown":
+        return False
     return None
 
 
@@ -173,11 +161,16 @@ def decide(reads: dict) -> dict:
     if HORIZON_DOC not in qset or qset[HORIZON_DOC][0] != EMBEDDED_HORIZON_VERSION:
         return finish(UNKNOWN, qset, reads,
                       [f"question {newest_a['id']} ratifies a {HORIZON_DOC} version other than the embedded v1"])
-    human = door_proves_human(newest_a["answer"].get("answered_by"))
+    answer = newest_a["answer"]
+    actor_class = answer.get("actor_class")
+    human = door_proves_human(actor_class)
     if human is None:
-        return finish(UNKNOWN, qset, reads, [f"question {newest_a['id']}: the door record is absent"])
+        why = answer.get("actor_class_unknown_reason")
+        return finish(UNKNOWN, qset, reads,
+                      [f"question {newest_a['id']} answered A but coord's actor_class for the answer is "
+                       f"{actor_class!r}, neither 'human' nor 'unknown'" + (f" ({why})" if why else "")])
     return finish(PROVEN if human else NOT_PROVEN, qset, reads,
-                  [f"newest A: question {newest_a['id']}, answered_by {newest_a['answer'].get('answered_by')!r}"])
+                  [f"newest A: question {newest_a['id']}, actor_class {actor_class!r}"])
 
 
 def finish(state: str, qset, reads: dict, reasons: list[str]) -> dict:

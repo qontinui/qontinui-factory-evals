@@ -36,30 +36,38 @@ def test_pending_reads_in_session():
 
 
 def test_answered_b_reads_in_session():
-    assert ratified.decide(reads({"status": "answered", "response": "B", "answered_by": "unknown"}))["state"] \
+    assert ratified.decide(reads({"status": "answered", "response": "B", "actor_class": "human"}))["state"] \
         == ratified.IN_SESSION
 
 
-def test_a_through_the_respond_door_is_not_proven():
-    r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": "unknown"}))
-    assert r["state"] == ratified.NOT_PROVEN
+def answered_a(**fields):
+    return reads({"status": "answered", "response": "A", **fields})
 
 
-def test_a_through_sso_is_proven():
-    # coord's respond-sso door records the operator's email.
-    r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": "op@example.com"}))
+def test_a_with_actor_class_human_is_proven():
+    r = ratified.decide(answered_a(actor_class="human", answered_by="unknown"))
     assert r["state"] == ratified.PROVEN
+    assert r["reasons"] == [f"newest A: question {Q1}, actor_class 'human'"]
 
 
-def test_a_from_a_machine_actor_is_not_proven():
-    r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": "agent:abc"}))
-    assert r["state"] == ratified.NOT_PROVEN
+def test_a_with_actor_class_unknown_is_not_proven_whatever_answered_by_says():
+    # `answered_by` is free text: the questions page writes the operator's email into it.
+    for who in ("unknown", "op@example.com", "agent:abc"):
+        r = ratified.decide(answered_a(actor_class="unknown", answered_by=who))
+        assert r["state"] == ratified.NOT_PROVEN, who
+        assert r["reasons"] == [f"newest A: question {Q1}, actor_class 'unknown'"]
 
 
-def test_unrecognised_or_empty_door_record_is_unknown():
-    for who in ("", "sso:someone", "user:x"):
-        r = ratified.decide(reads({"status": "answered", "response": "A", "answered_by": who}))
-        assert r["state"] == ratified.UNKNOWN, who
+def test_a_with_a_null_actor_class_is_unknown_and_says_why():
+    r = ratified.decide(answered_a(actor_class=None, actor_class_unknown_reason="no_operator_input_row"))
+    assert r["state"] == ratified.UNKNOWN
+    assert "actor_class" in r["reasons"][0] and "no_operator_input_row" in r["reasons"][0]
+
+
+def test_an_unrecognised_actor_class_is_unknown():
+    for actor_class in ("", "automated", "Human", True, 1, ["human"], {"human": True}):
+        r = ratified.decide(answered_a(actor_class=actor_class, answered_by="op@example.com"))
+        assert r["state"] == ratified.UNKNOWN, actor_class
 
 
 def test_withdrawn_question_is_unknown():
@@ -83,19 +91,24 @@ def test_no_question_is_unknown():
 
 
 def test_absent_door_record_is_unknown():
-    assert ratified.decide(reads({"status": "answered", "response": "A"}))["state"] == ratified.UNKNOWN
+    # What coord serves until it serves `actor_class`; an email in `answered_by` proves nothing.
+    for fields in ({}, {"answered_by": "unknown"}, {"answered_by": "op@example.com"}):
+        r = ratified.decide(answered_a(**fields))
+        assert r["state"] == ratified.UNKNOWN, fields
+        assert "op@example.com" not in json.dumps(r)
 
 
 def test_answer_neither_a_nor_b_is_unknown():
-    assert ratified.decide(reads({"status": "answered", "response": "C", "answered_by": "unknown"}))["state"] \
+    assert ratified.decide(reads({"status": "answered", "response": "C", "actor_class": "human"}))["state"] \
         == ratified.UNKNOWN
 
 
 def test_newest_a_ratifying_another_horizon_version_is_unknown():
     later = {"id": Q2, "set": {"success_metric/autonomous-task-horizon": [2, "a" * 64]},
-             "answer": {"status": "answered", "response": "A", "answered_by": "unknown"}}
+             "answer": {"status": "answered", "response": "A", "actor_class": "human"}}
     r = ratified.decide(reads({"status": "pending"}, extra_questions=[later]))
     assert r["state"] == ratified.UNKNOWN
+    assert "other than the embedded v1" in r["reasons"][0]
 
 
 def test_drift_counts_edits_since_ratification():
@@ -123,11 +136,12 @@ def test_status_lines_are_parsed_in_order():
 
 
 def test_cli_offline(tmp_path):
-    p = tmp_path / "reads.json"
-    p.write_text(json.dumps(reads({"status": "pending"})))
-    out = tmp_path / "pins.json"
-    assert ratified.main(["--reads", str(p), "--out", str(out)]) == 0
-    assert json.loads(out.read_text())["state"] == ratified.IN_SESSION
+    p, out = tmp_path / "reads.json", tmp_path / "pins.json"
+    for given, state in ((reads({"status": "pending"}), ratified.IN_SESSION),
+                         (answered_a(actor_class="human"), ratified.PROVEN)):
+        p.write_text(json.dumps(given))
+        assert ratified.main(["--reads", str(p), "--out", str(out)]) == 0
+        assert json.loads(out.read_text())["state"] == state
 
 
 
@@ -194,7 +208,11 @@ class StubCoord:
             result = {"isError": False, "content": [],
                       "structuredContent": {"document": {"current_version": version, "body": key}}}
         else:
-            result = {"isError": False, "content": [], "structuredContent": {"status": "pending"}}
+            answer = {"status": "pending"}
+            if self.mode == "answered":
+                answer = {"status": "answered", "response": "A", "answered_by": "op@example.com",
+                          "actor_class": "human"}
+            result = {"isError": False, "content": [], "structuredContent": answer}
         return 200, {"jsonrpc": "2.0", "id": msg["id"], "result": result}
 
     def close(self):
@@ -270,6 +288,13 @@ def test_live_reads_go_to_the_door_passed_in_whatever_the_cwd(tmp_path, coord):
     assert "NO DOOR ANSWERED" not in p.stdout
     for text in (p.stdout, p.stderr, out.read_text()):
         assert BEARER not in text
+    # An answer's actor class reaches the verdict through the same door.
+    second = tmp_path / "second"
+    second.mkdir()
+    p, pins, _ = run_live(second, "--coord", coord("answered").url, "--ctc-state", "proven",
+                          "--owner-tenant", TENANT, "--bearer-file", "{hdr}")
+    assert p.returncode == 0, p.stderr
+    assert pins["state"] == ratified.PROVEN
 
 
 def test_a_run_no_door_answered_says_so_distinctly(tmp_path, coord):

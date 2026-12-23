@@ -1606,8 +1606,8 @@ class CoordFindings:
     """Post and read registrations over coord's device-authed findings door.
 
     Every call acts in the token's own tenant. Coord's read of this door takes no acting tenant (400
-    `acting_tenant_in_query`), so a post routed to another tenant could never be read back: to act in
-    another tenant, pass a `token` that claims it.
+    `acting_tenant_in_query`), so this client could not read back a post it routed to another tenant:
+    to act in another tenant, pass a `token` that claims it.
     """
 
     def __init__(self, base_url: str | None = None, token: Callable[[], str] = device_jwt,

@@ -295,6 +295,8 @@ if os.environ.get("FAKE_TOUCH_UNREAD"):
 out.write_text(json.dumps(doc, sort_keys=True) + "\n")
 '''
 OPERATOR_CAUGHT = '{"schema": "horizon-operator-caught/1", "rows": []}\n'
+RETROSPECTIVE = json.dumps({"p": 0.4, "nominal_rate": 0.05, "decision": {
+    "verdict": "placebo-failed", "placebo_passes": False, "field_credit_assignment": "not built"}})
 
 
 class McpStub:
@@ -373,6 +375,7 @@ def world(tmp_path):
         """)
     (seed / "ledgers" / "horizon" / "snapshots" / "2026-12-09").mkdir(parents=True)
     write(seed / "ledgers" / "horizon" / "recall" / "operator-caught.json", OPERATOR_CAUGHT)
+    write(seed / "ledgers" / "horizon" / "retrospective" / "result.json", RETROSPECTIVE)
     (seed / "ledgers" / "horizon" / "snapshots" / "2026-12-09" / "manifest.json").write_bytes(PREV_MANIFEST)
     git("init", "-q", cwd=seed)
     git("add", "-A", cwd=seed)
@@ -618,6 +621,10 @@ def test_happy_path_prints_the_publish_plan_and_the_gate_pair(world):
     assert "Phase 4 weekly work 2" in p.stdout and "Phase 4 weekly check 2" in p.stdout
     # the first table of 2027-01: the month's page is part of the plan
     assert report["monthly_page"]["first_run_of_month"] is True and "MONTHLY PAGE" in p.stdout
+    # ... and carries the retrospective's result read at R, where page_body looks for it
+    assert report["monthly_page"]["retrospective"] == "FOUND"
+    from horizon import publish
+    assert "- **Verdict:** placebo-failed, p 0.4000 " in publish.page_body(Path(report["monthly_page"]["command"][3]))
     assert report["pins"]["door_answered"] is True
     assert world["stub"].calls == []  # nothing written to coord
     assert_bearer_nowhere(world, p)
@@ -830,6 +837,7 @@ def test_a_missing_operator_caught_file_runs_recall_without_it(world):
     clone = world["tmp"] / "pusher"
     git("clone", "-q", str(world["origin"]), str(clone), cwd=world["tmp"])
     git("rm", "-q", "ledgers/horizon/recall/operator-caught.json", cwd=clone)
+    git("rm", "-q", "ledgers/horizon/retrospective/result.json", cwd=clone)
     git("commit", "-qm", "drop", cwd=clone)
     git("push", "-q", "origin", "main", cwd=clone)
     p = run(world)
@@ -841,6 +849,21 @@ def test_a_missing_operator_caught_file_runs_recall_without_it(world):
     assert argv[argv.index("--operator-caught-unavailable") + 1].startswith(
         "MISSING_AT_REF: ledgers/horizon/recall/operator-caught.json is not at qontinui-dev-notes ")
     assert report["labels"]["recall"] == "ok"
+    assert report["monthly_page"]["retrospective"] == "MISSING_AT_REF"  # nor a retrospective: the page has no section
+
+
+@pytest.mark.parametrize(("code", "state"), [(0, "FOUND"), (1, "MISSING_AT_REF"), (2, "UNKNOWN: ")])
+def test_the_retrospective_read_keeps_missing_and_unread_apart(tmp_path, code, state):
+    r = object.__new__(importlib.import_module("weekly.run").Run)
+    r.scratch, r.pinned_read, r.dev_notes, r.ref = tmp_path, "pinned-read.sh", tmp_path, "0" * 40
+
+    def read(name, argv):
+        if code == 0:
+            Path(argv[-1]).write_text("{}")
+        return subprocess.CompletedProcess(argv, code)
+    r.run = read
+    assert r.retrospective().startswith(state)
+    assert (tmp_path / "retrospective" / "result.json").exists() is (code == 0)
 
 
 def test_no_labels_run_when_the_table_is_withheld(world):

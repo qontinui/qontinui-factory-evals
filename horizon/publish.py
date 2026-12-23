@@ -15,7 +15,9 @@ directory's `NOTES.md` when one exists, separated by one blank line
 A table directory's `recall.md` (plan Phase 7) follows, a line counting
 the week's stranded-owed verdicts when `owed/<date>.jsonl` sits beside
 `tables/`, and the week's operator-touch section (plan Phase 8) when
-`touch/<date>.json` sits beside `tables/`. A row's identity is `(organization, kind, slug, source_repo)`, so
+`touch/<date>.json` sits beside `tables/`. The brief-version retrospective's
+verdict (plan Phase 9) comes last, when `retrospective/result.json` sits beside
+`tables/`: it is one result, so every later page carries it. A row's identity is `(organization, kind, slug, source_repo)`, so
 `SOURCE_REPO` is a constant: a changed `source_repo` would create a second row
 instead of updating the first. Every field is sent, because the write door
 defaults an omitted one to empty and rewrites the stored row with it.
@@ -208,15 +210,43 @@ def touch_summary(table_md: Path) -> str | None:
     return "\n".join(lines) + "\n"
 
 
+def retrospective_summary(table_md: Path) -> str | None:
+    """The brief-version retrospective's verdict (plan Phase 9) and what it decides for the successor plan (Phase
+    14), from `retrospective/result.json` beside `tables/`. None when there is no such file; an unreadable one is
+    UNKNOWN, never a pass."""
+    path = table_md.parent.parent.parent / "retrospective" / "result.json"
+    if not path.is_file():
+        return None
+    head = "## Brief-version retrospective\n\n"
+    try:
+        doc = json.loads(path.read_bytes().decode("utf-8"))
+        decision = doc["decision"]
+        verdict, passed, credit = decision["verdict"], decision["placebo_passes"], decision["field_credit_assignment"]
+        p = "UNKNOWN" if doc["p"] is None else f"{doc['p']:.4f}"
+        line = f"- **Verdict:** {verdict}, p {p} against a nominal {doc['nominal_rate']}. Field credit " \
+               f"assignment: {credit}.\n"
+    except (ValueError, KeyError, TypeError):
+        return head + f"UNKNOWN: {path.name} does not parse as a result.\n"
+    if passed is False:
+        line += ("- **Successor plan:** none. Stage S4 arms an actuator only if the S1 placebo passed, and it did "
+                 "not. The weekly measurement continues.\n")
+    elif passed is True:
+        line += ("- **Successor plan:** undecided here. The S1 placebo passed, which is one of stage S4's entry "
+                 "conditions; the others are read separately.\n")
+    else:
+        line += "- **Successor plan:** UNKNOWN: the placebo could not be read, so stage S4's entry is not met.\n"
+    return head + line
+
+
 def page_body(table_md: Path) -> str:
     """`table.md`, then the directory's `NOTES.md`, then its `recall.md`, then the week's owed verdict counts
-    (owed_summary), then its operator-touch section (touch_summary), each after one blank line and only when it
-    exists; bytes kept as committed."""
+    (owed_summary), then its operator-touch section (touch_summary), then the retrospective's verdict
+    (retrospective_summary), each after one blank line and only when it exists; bytes kept as committed."""
     body = table_md.read_bytes().decode("utf-8")
     for extra in (table_md.parent / "NOTES.md", table_md.parent / "recall.md"):
         if extra.is_file():
             body = body.rstrip("\n") + "\n\n" + extra.read_bytes().decode("utf-8")
-    for summary in (owed_summary(table_md), touch_summary(table_md)):
+    for summary in (owed_summary(table_md), touch_summary(table_md), retrospective_summary(table_md)):
         if summary is not None:
             body = body.rstrip("\n") + "\n\n" + summary
     return body

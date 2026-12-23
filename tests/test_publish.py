@@ -173,6 +173,35 @@ def test_recall_md_and_the_owed_counts_follow_the_notes(tmp_path):
         "\n\nStranded-owed check 2026-12-16: counts UNKNOWN (2026-12-16.jsonl does not parse).\n")
 
 
+PLACEBO_PASSED = ("- **Successor plan:** undecided here. The S1 placebo passed, which is one of stage S4's entry "
+                  "conditions; the others are read separately.\n")
+
+
+@pytest.mark.parametrize(("decision", "expected"), [
+    ({"verdict": "placebo-failed", "placebo_passes": False, "field_credit_assignment": "not built"},
+     "- **Verdict:** placebo-failed, p 0.4000 against a nominal 0.05. Field credit assignment: not built.\n"
+     "- **Successor plan:** none. Stage S4 arms an actuator only if the S1 placebo passed, and it did not. The weekly "
+     "measurement continues.\n"),
+    ({"verdict": "effect", "placebo_passes": True, "field_credit_assignment": "allowed"},
+     "- **Verdict:** effect, p 0.4000 against a nominal 0.05. Field credit assignment: allowed.\n" + PLACEBO_PASSED),
+    ({"verdict": "calibration-failed", "placebo_passes": True, "field_credit_assignment": "not built"},
+     "- **Verdict:** calibration-failed, p 0.4000 against a nominal 0.05. Field credit assignment: not built.\n"
+     + PLACEBO_PASSED),
+    ({"verdict": "unknown", "placebo_passes": None, "field_credit_assignment": "not built"},
+     "- **Verdict:** unknown, p 0.4000 against a nominal 0.05. Field credit assignment: not built.\n"
+     "- **Successor plan:** UNKNOWN: the placebo could not be read, so stage S4's entry is not met.\n"),
+    (None, "UNKNOWN: result.json does not parse as a result.\n")])
+def test_the_page_ends_with_the_retrospective_verdict_and_its_consequence(tmp_path, decision, expected):
+    table = tmp_path / "tables" / "2026-12-22" / "table.md"
+    table.parent.mkdir(parents=True)
+    table.write_text("# table\n")
+    assert publish.page_body(table) == "# table\n"
+    (tmp_path / "retrospective").mkdir()
+    (tmp_path / "retrospective" / "result.json").write_text(
+        json.dumps({"p": 0.4, "nominal_rate": 0.05, "decision": decision}))
+    assert publish.page_body(table) == "# table\n\n## Brief-version retrospective\n\n" + expected
+
+
 def test_publish_payload_keeps_its_identity():
     p = publish.payload("body\n", "2026-12")
     assert p["source_repo"] == "qontinui-dev-notes/ledgers/horizon"

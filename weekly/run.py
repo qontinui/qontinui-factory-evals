@@ -124,7 +124,9 @@ are used where they are, never vendored). The run:
     ledgers/horizon/owed/<date>.jsonl with its .meta.json and
     ledgers/horizon/touch/<date>.json with <date>.operator-inputs.json, all
     `new`; the horizon.publish command for the month's page when no `table:`
-    line at R is dated in this month; and the next week's gate pair (plan
+    line at R is dated in this month, with ledgers/horizon/retrospective/
+    result.json at R beside the scratch tables/ so that the page carries it;
+    and the next week's gate pair (plan
     Phase 4 step 7). Then the Phase 4 session pushes (trusting only the
     PUSHED line), runs `weekly/snapshot.py verify --root D --date <date>
     --evals-root E` after a fresh fetch, publishes the page, registers the two
@@ -367,6 +369,7 @@ OWED_REL = "ledgers/horizon/owed"
 TOUCH_REL = "ledgers/horizon/touch"
 TOUCH_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.json$")
 OPERATOR_CAUGHT_REL = "ledgers/horizon/recall/operator-caught.json"
+RETROSPECTIVE_REL = "ledgers/horizon/retrospective/result.json"
 FINDING_TOPIC = "factory-horizon"
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -1007,6 +1010,19 @@ class Run:
                f"UNKNOWN: pinned-read.sh could not read {OPERATOR_CAUGHT_REL} at {self.ref} (exit {c.returncode})")
         return ["--operator-caught-unavailable", why], {"state": why.split(":")[0], "why": why}
 
+    def retrospective(self) -> str:
+        """The retrospective's result (plan Phase 9) read at R to where publish.py page_body looks for it, beside
+        the scratch `tables/`: its state, FOUND, MISSING_AT_REF or UNKNOWN with why."""
+        dest = self.scratch / "retrospective" / "result.json"
+        dest.parent.mkdir(exist_ok=True)
+        dest.unlink(missing_ok=True)
+        c = self.run("read-retrospective", ["bash", str(self.pinned_read), "--root", str(self.dev_notes), "cat",
+                                            self.ref, RETROSPECTIVE_REL, "--save", str(dest)])
+        if c.returncode == 0 and dest.is_file():
+            return "FOUND"
+        return ("MISSING_AT_REF" if c.returncode == 1 else
+                f"UNKNOWN: pinned-read.sh could not read {RETROSPECTIVE_REL} at {self.ref} (exit {c.returncode})")
+
     # --- the operator-touch series (plan Phase 8) ---------------------------------------------------------------
 
     def touch_files(self) -> tuple[Path, Path]:
@@ -1248,13 +1264,17 @@ class Run:
         month = self.date[:7]
         if table_dir is not None and not any(d.startswith(month) for d in self.table_dates):
             # The page body is table.md plus its directory's NOTES.md and recall.md, if any, the week's owed
-            # verdict counts and its operator-touch section (publish.py page_body): publish from the pushed copy when
-            # a NOTES.md is added beside it before the push.
+            # verdict counts, its operator-touch section and the retrospective's verdict (publish.py page_body):
+            # publish from the pushed copy when a NOTES.md is added beside it before the push.
+            retrospective = self.retrospective()
             cmd = [self.py, "-m", "horizon.publish", str(table_dir / "table.md"), "--month", month, "--door", "api",
                    "--bearer-file", "<a header file staged by ctc_owner_tenant qontinui/qontinui-dev-notes>"]
-            self.report["monthly_page"] = {"first_run_of_month": True, "command": cmd, "cwd": str(self.evals)}
+            self.report["monthly_page"] = {"first_run_of_month": True, "command": cmd, "cwd": str(self.evals),
+                                           "retrospective": retrospective}
             self.log(f"\nMONTHLY PAGE (first table of {month}; after the push, from {self.evals}):\n  "
                      + " ".join(_quote(a) for a in cmd))
+            if retrospective != "FOUND":
+                self.log(f"  the page would leave the retrospective's verdict out: {retrospective}")
         else:
             self.report["monthly_page"] = {"first_run_of_month": False}
         self.gate_plan()

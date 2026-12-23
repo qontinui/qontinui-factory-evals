@@ -66,8 +66,11 @@ def test_the_window_leaves_every_row_its_whole_later_week(prediction):
 
 
 def test_a_pin_that_does_not_match_is_named(prediction, tmp_path):
+    # The registered code pins hold at the run's own commit (54762695), not on every later main, so the test pins its own.
+    prediction["pins"]["files"] = {"SEAL.md": brief.sha256_bytes((ROOT / "SEAL.md").read_bytes()), "README.md": "0" * 64}
     problems = brief.check_pins(prediction, tmp_path, tmp_path / "owed.jsonl")
-    assert len(problems) == 3 and all("missing" in p for p in problems)
+    assert "README.md" in problems[0] and "missing" not in problems[0]
+    assert len(problems) == 4 and all("missing" in p for p in problems[1:])
 
 
 # --- the signals: planted failures, and what is not evaluated ---

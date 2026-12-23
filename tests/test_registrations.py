@@ -1010,6 +1010,8 @@ class FakeCoord:
             self.rows[fid]["title"] = payload.get("title", "t")
             finding = dict(self.rows[fid], **({"deduplicated": True} if self.dedup else {}))
             return 201, json.dumps({"posted": True, "finding": finding}).encode()
+        if "acting_tenant=" in url:  # coord's findings read takes no acting tenant (acting_tenant/http.rs)
+            return 400, json.dumps({"error": "acting_tenant_in_query"}).encode()
         if "finding_id=" not in url:  # a list read: live heads under one resource key (findings.rs `recent`)
             query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             key = query["resource_keys"][0]

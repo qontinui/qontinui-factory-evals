@@ -1603,10 +1603,15 @@ def device_jwt() -> str:
 
 
 class CoordFindings:
-    """Post and read registrations over coord's device-authed findings door."""
+    """Post and read registrations over coord's device-authed findings door.
+
+    Every call acts in the token's own tenant. Coord's read of this door takes no acting tenant (400
+    `acting_tenant_in_query`), so a post routed to another tenant could never be read back: to act in
+    another tenant, pass a `token` that claims it.
+    """
 
     def __init__(self, base_url: str | None = None, token: Callable[[], str] = device_jwt,
-                 transport: Transport = _urllib_transport, acting_tenant: str | None = None):
+                 transport: Transport = _urllib_transport):
         self.base_url = (base_url or os.environ.get("COORD_HTTP_URL") or "https://coord.qontinui.io").rstrip("/")
         # The device JWT rides every request, so the base is held to https://host[:port] with no
         # path (weekly/snapshot.py's rule): a cleartext or odd COORD_HTTP_URL is refused before
@@ -1615,7 +1620,6 @@ class CoordFindings:
             raise CoordError(f"coord base {self.base_url!r} is not https://host[:port]: refusing to send the device JWT")
         self._token = token
         self._transport = transport
-        self.acting_tenant = acting_tenant
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token()}", "Content-Type": "application/json",
@@ -1635,8 +1639,6 @@ class CoordFindings:
         """
         payload: dict[str, Any] = {"title": title, "body": body, "kind": FINDING_KIND,
                                    "topic": TOPIC, "resource_keys": list(resource_keys)}
-        if self.acting_tenant:
-            payload["acting_tenant"] = self.acting_tenant
         status, raw = self._transport("POST", f"{self.base_url}/coord/agent-findings", self._headers(),
                                       json.dumps(payload).encode("utf-8"))
         try:
@@ -1665,10 +1667,7 @@ class CoordFindings:
         any non-200 answer is UNKNOWN and raises, never reads as absent.
         """
         _uuid(finding_id, "finding_id")
-        query = {"finding_id": finding_id}
-        if self.acting_tenant:
-            query["acting_tenant"] = self.acting_tenant
-        url = f"{self.base_url}/coord/agent-findings?{urllib.parse.urlencode(query)}"
+        url = f"{self.base_url}/coord/agent-findings?{urllib.parse.urlencode({'finding_id': finding_id})}"
         status, raw = self._transport("GET", url, self._headers(), None)
         if status != 200:
             raise CoordError(f"GET /coord/agent-findings?finding_id= answered {status}")
@@ -1696,8 +1695,6 @@ class CoordFindings:
         finding that was superseded, or whose `expires_at` passed (a `status` finding's TTL is 14 days),
         is not listed. An empty answer means "none listed now", never "none was ever posted"."""
         query = [("resource_keys", resource_key), ("limit", str(limit))]
-        if self.acting_tenant:
-            query.append(("acting_tenant", self.acting_tenant))
         url = f"{self.base_url}/coord/agent-findings?{urllib.parse.urlencode(query)}"
         status, raw = self._transport("GET", url, self._headers(), None)
         if status != 200:

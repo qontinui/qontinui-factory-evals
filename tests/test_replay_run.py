@@ -810,7 +810,6 @@ class _ListReader:
     """A CoordFindings stand-in answering only the findings list GET (CoordClosingLookup's read)."""
 
     base_url = "https://coord.example"
-    acting_tenant = None
 
     def __init__(self, status, answer):
         self.status, self.answer, self.urls = status, answer, []

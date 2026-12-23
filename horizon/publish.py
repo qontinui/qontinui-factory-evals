@@ -212,14 +212,16 @@ def touch_summary(table_md: Path) -> str | None:
 
 def retrospective_summary(table_md: Path) -> str | None:
     """The brief-version retrospective's verdict (plan Phase 9) and what it decides for the successor plan (Phase
-    14), from `retrospective/result.json` beside `tables/`. None when there is no such file; an unreadable one is
-    UNKNOWN, never a pass."""
+    14), from `retrospective/result.json` beside `tables/`. None when there is no such file; one that
+    does not parse, or that weekly/run.py left as `{"unread": why}` because its read failed, is UNKNOWN."""
     path = table_md.parent.parent.parent / "retrospective" / "result.json"
     if not path.is_file():
         return None
     head = "## Brief-version retrospective\n\n"
     try:
         doc = json.loads(path.read_bytes().decode("utf-8"))
+        if "unread" in doc:
+            return head + f"UNKNOWN: {doc['unread']}.\n"
         decision = doc["decision"]
         verdict, passed, credit = decision["verdict"], decision["placebo_passes"], decision["field_credit_assignment"]
         p = "UNKNOWN" if doc["p"] is None else f"{doc['p']:.4f}"

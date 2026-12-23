@@ -863,7 +863,13 @@ def test_the_retrospective_read_keeps_missing_and_unread_apart(tmp_path, code, s
         return subprocess.CompletedProcess(argv, code)
     r.run = read
     assert r.retrospective().startswith(state)
-    assert (tmp_path / "retrospective" / "result.json").exists() is (code == 0)
+    assert (tmp_path / "retrospective" / "result.json").exists() is (code != 1)
+    if code == 2:  # the page says so: an absent section would read as "no result exists"
+        from horizon import publish
+        table = tmp_path / "tables" / "2026-12-22" / "table.md"
+        assert publish.retrospective_summary(table) == (
+            "## Brief-version retrospective\n\nUNKNOWN: pinned-read.sh could not read "
+            f"ledgers/horizon/retrospective/result.json at {'0' * 40} (exit 2).\n")
 
 
 def test_no_labels_run_when_the_table_is_withheld(world):

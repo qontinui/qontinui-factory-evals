@@ -1012,7 +1012,8 @@ class Run:
 
     def retrospective(self) -> str:
         """The retrospective's result (plan Phase 9) read at R to where publish.py page_body looks for it, beside
-        the scratch `tables/`: its state, FOUND, MISSING_AT_REF or UNKNOWN with why."""
+        the scratch `tables/`: its state, FOUND, MISSING_AT_REF or UNKNOWN with why. A read that failed leaves
+        `{"unread": why}` there, so the page says UNKNOWN and not nothing, which means "no result exists"."""
         dest = self.scratch / "retrospective" / "result.json"
         dest.parent.mkdir(exist_ok=True)
         dest.unlink(missing_ok=True)
@@ -1020,8 +1021,11 @@ class Run:
                                             self.ref, RETROSPECTIVE_REL, "--save", str(dest)])
         if c.returncode == 0 and dest.is_file():
             return "FOUND"
-        return ("MISSING_AT_REF" if c.returncode == 1 else
-                f"UNKNOWN: pinned-read.sh could not read {RETROSPECTIVE_REL} at {self.ref} (exit {c.returncode})")
+        if c.returncode == 1:
+            return "MISSING_AT_REF"
+        why = f"pinned-read.sh could not read {RETROSPECTIVE_REL} at {self.ref} (exit {c.returncode})"
+        dest.write_text(json.dumps({"unread": why}), encoding="utf-8")
+        return f"UNKNOWN: {why}"
 
     # --- the operator-touch series (plan Phase 8) ---------------------------------------------------------------
 
@@ -1274,7 +1278,7 @@ class Run:
             self.log(f"\nMONTHLY PAGE (first table of {month}; after the push, from {self.evals}):\n  "
                      + " ".join(_quote(a) for a in cmd))
             if retrospective != "FOUND":
-                self.log(f"  the page would leave the retrospective's verdict out: {retrospective}")
+                self.log(f"  the page would carry no retrospective verdict: {retrospective}")
         else:
             self.report["monthly_page"] = {"first_run_of_month": False}
         self.gate_plan()

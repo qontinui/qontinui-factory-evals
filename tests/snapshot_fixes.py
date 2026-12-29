@@ -2513,19 +2513,80 @@ for kinds, readable in (([], True), (["red_main"], False), (None, False)):
           f"R4/A6 red-main with unknown_kinds {kinds!r} reads {'ok' if readable else 'UNKNOWN'} ({src.state})")
 
 
-# R4/A7: a findings window is at the page cap coord echoes, not the one asked for
+# R4/A7 and W1 to W14: a findings window is read whole or says why not, under the page cap coord echoes
 class WindowCoord:
-    def __init__(self, rows, limit):
-        self.rows, self.limit = rows, limit
+    """`pages` is a list of (row numbers, extra fields); page n is served for cursor "c<n>", page 0 for none. A page
+    given as an int is that http status. `later` replaces page 0 from its second read on."""
+    def __init__(self, pages, limit=2, later=None):
+        self.pages, self.limit, self.later, self.asked = pages, limit, later, []
+        self.filters = []
 
     def get(self, path, params=None, door=None, final=None):
-        return 200, {"findings": [{"finding_id": str(uuid.UUID(int=i))} for i in range(self.rows)], "limit": self.limit}
+        cursor = (params or {}).get("cursor")
+        first = cursor is None and None not in self.asked
+        self.asked.append(cursor)
+        self.filters.append({k: v for k, v in (params or {}).items() if k != "cursor"})
+        page = self.pages[int(cursor[1:]) if cursor else 0]
+        if cursor is None and not first and self.later is not None:
+            page = self.later
+        if isinstance(page, int):
+            return page, {"error": "down"}
+        numbers, extra = page
+        return 200, {"findings": [{"finding_id": str(uuid.UUID(int=i))} for i in numbers], "limit": self.limit, **extra}
 
 
-_, meta_w = snap.window(WindowCoord(50, 50), {"topic": "t"})
-check(meta_w["at_page_cap"] and meta_w["page_cap"] == 50, "R4/A7 50 rows under an echoed limit of 50 is at the page cap")
-_, meta_w = snap.window(WindowCoord(50, 100), {"topic": "t"})
-check(not meta_w["at_page_cap"], "R4/A7 50 rows under an echoed limit of 100 is not")
+def numbers_of(rows):
+    return [uuid.UUID(r["finding_id"]).int for r in rows]
+
+
+MORE = {"truncated": True}
+LAST = {"truncated": False, "next_cursor": None}
+_, meta_w = snap.window(WindowCoord([(range(50), {})], limit=50), {"topic": "t"})
+check("filled coord's 50-row page" in str(meta_w["incomplete"]) and meta_w["page_cap"] == 50,
+      "R4/A7 50 rows under an echoed limit of 50, with no cursor served, is not known whole")
+_, meta_w = snap.window(WindowCoord([(range(50), {})], limit=100), {"topic": "t"})
+check(meta_w["incomplete"] is None, "R4/A7 50 rows under an echoed limit of 100 is whole")
+_, meta_w = snap.window(WindowCoord([(range(2), LAST)]), {"topic": "t"})
+check(meta_w["incomplete"] is None and meta_w["pages"] == 1, "W1 a full page that says truncated false is whole")
+
+three = [([1, 2], {**MORE, "next_cursor": "c1"}), ([3, 4], {**MORE, "next_cursor": "c2"}), ([5], LAST)]
+coord_w = WindowCoord(three)
+rows_w, meta_w = snap.window(coord_w, {"topic": "t"})
+check(numbers_of(rows_w) == [1, 2, 3, 4, 5] and meta_w["incomplete"] is None and meta_w["pages"] == 3
+      and meta_w["rows"] == 5 and coord_w.asked == [None, "c1", "c2", None]
+      and coord_w.filters == [{"topic": "t", "limit": "100"}] * 4,
+      "W2 a truncated window is walked by next_cursor to its last page, and page 1 is read again")
+rows_w, meta_w = snap.window(WindowCoord(three, later=([9, 1], {**MORE, "next_cursor": "c1"})), {"topic": "t"})
+check(numbers_of(rows_w) == [1, 2, 3, 4, 5, 9] and meta_w["incomplete"] is None and meta_w["rows_added_on_reread"] == 1,
+      "W3 a row that landed ahead of the cursor mid-walk is added once")
+rows_w, meta_w = snap.window(WindowCoord([three[0], 503, three[2]]), {"topic": "t"})
+check(numbers_of(rows_w) == [1, 2] and "page 2 could not be read" in str(meta_w["incomplete"]),
+      "W4 a walk whose page fails keeps its rows and is not whole")
+rows_w, meta_w = snap.window(WindowCoord(three, later=503), {"topic": "t"})
+check(len(rows_w) == 5 and "page 1 could not be read again" in str(meta_w["incomplete"]),
+      "W5 a walk whose page 1 cannot be read again is not known whole")
+rows_w, meta_w = snap.window(WindowCoord(three, later=([8, 9], {**MORE, "next_cursor": "c1"})), {"topic": "t"})
+check("every row of page 1 was new" in str(meta_w["incomplete"]),
+      "W6 a re-read page 1 holding only new rows may hide more, so the walk is not known whole")
+_, meta_w = snap.window(WindowCoord([three[0], ([3], {**MORE, "next_cursor": "c1"})]), {"topic": "t"})
+check("already followed" in str(meta_w["incomplete"]), "W7 a cursor served twice stops the walk, which is not whole")
+_, meta_w = snap.window(WindowCoord([([1], MORE)]), {"topic": "t"})
+check("no next_cursor" in str(meta_w["incomplete"]), "W8 truncated true with no cursor is not whole")
+_, meta_w = snap.window(WindowCoord([([1], {"next_cursor": "c1"}), ([2], LAST)]), {"topic": "t"})
+check(meta_w["pages"] == 2, "W12 a short page that does not say truncated but serves a cursor is walked on")
+rows_w, meta_w = snap.window(WindowCoord([three[0], ([], {"available": False})]), {"topic": "t"})
+check(numbers_of(rows_w) == [1, 2] and "available: false" in str(meta_w["incomplete"]),
+      "W13 available: false on a later page is not an empty last page")
+endless = [([i], {**MORE, "next_cursor": f"c{i + 1}"}) for i in range(snap.WINDOW_MAX_PAGES + 1)]
+_, meta_w = snap.window(WindowCoord(endless), {"topic": "t"})
+check("still truncated after" in str(meta_w["incomplete"]) and meta_w["pages"] == snap.WINDOW_MAX_PAGES,
+      "W14 a walk past the page limit stops and is not whole")
+coord_w = WindowCoord(three)
+rows_w, meta_w = snap.window(coord_w, {"topic": "t"}, newest_page_only=True)
+check(numbers_of(rows_w) == [1, 2] and coord_w.asked == [None] and meta_w["incomplete"] is not None,
+      "W9 newest_page_only reads page 1 alone and says so")
+rows_w, meta_w = snap.window(WindowCoord([503]), {"topic": "t"})
+check(rows_w is None and "http 503" in str(meta_w.get("error")), "W10 a page 1 that cannot be read is no window")
 
 
 # R4/A8 and E4/B2b: a per-unit answer for another unit id is UNKNOWN; a 404 the unit's own read does
@@ -3755,11 +3816,11 @@ class TipsWorld(Universe):
 
 
 for cause_t71, needle_t71 in (("dossier unreadable", "the dossier topic window could not be read"),
-                              ("dossier at the cap", "the dossier topic window filled coord's"),
+                              ("dossier at the cap", "the dossier topic window was not read whole: it filled"),
                               ("no head", "no overlord-tips head in the dossier topic window"),
                               ("unsound heads", "not every one with a created_at that parses"),
                               ("resource-key unreadable", "the resource-key window could not be read"),
-                              ("resource-key at the cap", "the resource-key window filled coord's")):
+                              ("resource-key at the cap", "the resource-key window was not read whole: it filled")):
     out_t71 = os.path.join(TMP, "t71-" + cause_t71.replace(" ", "-"), "2026-12-07")
     _, m_t71, _ = take(TipsWorld(cause_t71), out_t71)
     gaps_t71 = ((m_t71 or {}).get("files", {}).get("tips") or {}).get("detail_union_gaps") or []
@@ -3767,6 +3828,31 @@ for cause_t71, needle_t71 in (("dossier unreadable", "the dossier topic window c
     check(any(needle_t71 in g for g in gaps_t71) and gap_t71 is not None and gap_t71["since"] == "2026-12-07"
           and needle_t71 in gap_t71["cause"],
           f"T7-1 {cause_t71}: recorded as a union gap, and the next take's load_prev starts a chain gap from it")
+
+
+class PagedTips(Universe):
+    """The resource-key window is two pages, and the second alone names the last tip."""
+    def get(self, path, params):
+        status_, doc = super().get(path, params)
+        if path != "/coord/agent-findings" or params.get("resource_keys") != snap.TIPS_RESOURCE_KEY:
+            return status_, doc
+        ids = sorted(self.tips)
+        if params.get("cursor") == "p2":
+            return 200, {"limit": 100, "findings": [{"finding_id": EXTRA_PAGED}], "truncated": False,
+                         "next_cursor": None}
+        return 200, {"limit": 100, "findings": [{"finding_id": fid} for fid in ids], "truncated": True,
+                     "next_cursor": "p2"}
+
+
+EXTRA_PAGED = str(uuid.UUID(int=990))
+world_pt = PagedTips()
+world_pt.extra[EXTRA_PAGED] = {**next(iter(world_pt.tips.values())), "finding_id": EXTRA_PAGED}
+out_pt = os.path.join(TMP, "paged-tips", "2026-12-07")
+_, m_pt, _ = take(world_pt, out_pt)
+tips_pt = ((m_pt or {}).get("files", {}).get("tips") or {})
+check(tips_pt.get("detail_union_gaps") == [] and EXTRA_PAGED in snap.load_prev([out_pt]).ids
+      and snap.load_prev([out_pt]).gap is None,
+      "W11 take: a tip only the second page of the resource-key window names is read and carried, with no gap")
 
 
 # T7-2: a take whose interventions pages serve one chain twice never reconciles

@@ -250,7 +250,7 @@ breaker that opened is in manifest.json requests.breakers.
 Source state. Each manifest entry has `state` `ok` (every row and every field
 read), `partial` (the file is complete, but some rows or fields are UNKNOWN and
 each one says so), or `UNKNOWN` (the population itself is not known: a walk that
-did not reconcile, a window at coord's 100-row cap, a union missing ids only the
+did not reconcile, a findings window not read whole, a union missing ids only the
 chain carried, a reader that failed, or every row UNKNOWN). A row's own `state`
 is `ok`, `UNKNOWN`, or, for a citations or verdicts row, `deleted`: the unit
 answered 404 to that read, and its own read coord's not-found body ({"error":
@@ -400,9 +400,11 @@ through the MCP tools (Phase 3's weekly/run.py) reads those three over HTTP:
                     chosen by parsed created_at, and
                     is sound only when every head's created_at parses. A head or contribution
                     with no evidence list makes tips UNKNOWN; an id that is not a uuid is
-                    counted and makes it partial (an uppercase uuid is read lowercased). A window
-                    that fills the page coord echoes back (its limit, at most 100) makes tips
-                    UNKNOWN. The ids carried along the chain are incomplete, and tips is UNKNOWN,
+                    counted and makes it partial (an uppercase uuid is read lowercased). Each
+                    window is walked by coord's next_cursor to its last page, and after a walk
+                    of several pages page 1 is read again for rows that landed meanwhile; one
+                    not read whole (its query's `incomplete` says why) makes tips UNKNOWN. The
+                    ids carried along the chain are incomplete, and tips is UNKNOWN,
                     when a chained snapshot has no tips file or the union of the one carried from
                     was not known whole: its union_gaps names why, and is [] when it was. A tips
                     entry UNKNOWN only because by-id reads failed still holds a row for every id
@@ -563,6 +565,8 @@ from typing import NamedTuple, TypeGuard
 PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
 # The manifest contract this procedure writes and checks. Bump it whenever an entry's fields or their
 # meaning change: status and verify refuse a manifest of another schema rather than misjudge it.
+# The `query` record of a findings window is provenance no reader judges, and is outside that rule: within
+# horizon-snapshot/10 it held at_page_cap until 2026-12-29, and since then holds pages and incomplete.
 SCHEMA = "horizon-snapshot/10"
 # The schema before SCHEMA, taken by this file in the evaluator repo too: the same sources, but its queue entry is one
 # unpaged read of at most QUEUE_LIMIT candidates (whole only when coord answered truncated false). verify judges it.
@@ -611,7 +615,8 @@ WARNING_HEAD_RE = re.compile(r"^([a-z0-9_]+:) \[([a-z_]+)\] ")  # `<prefix> [<re
 FAILED_OPEN_PREFIX = "initial_eval_failed_open:"  # coord's check core failed an erroring evaluation open
 HELD_QUERY_ID = "findings_held_on_at_cap_dossier_head_2d"
 REVERT_DOOR_PR = ("qontinui/qontinui-coord", 3502)
-WINDOW_PAGE_CAP = 100  # the limit a findings window asks for; coord clamps it to 100 and echoes what it used
+WINDOW_PAGE_CAP = 100  # the limit a findings page asks for; coord clamps it to 100 and echoes what it used
+WINDOW_MAX_PAGES = 100  # a findings walk longer than this is stopped, and is not whole
 PAGE_VET_ERROR = "page_vet_state_error"  # kept on a work-unit row whose page carried vet_state_error
 BREAKER_THRESHOLD = 12  # consecutive failed requests that open one door's breaker
 BREAKER_COOL_DOWN = 60.0  # seconds an open breaker refuses before it lets one probe request through
@@ -1977,24 +1982,84 @@ def read_finding(coord: Coord, finding_id: str) -> dict:
             "followed": followed}
 
 
-def window(coord: Coord, params: dict) -> tuple[list | None, dict]:
-    """One findings window. None when it could not be read, or coord said available: false."""
+def window(coord: Coord, params: dict, newest_page_only: bool = False) -> tuple[list | None, dict]:
+    """One findings window, newest first, walked page by page: coord's next_cursor is passed back verbatim with the
+    same filters until a page says truncated false. None when page 1 could not be read, or coord said available:
+    false. meta["incomplete"] is None when the window was read whole, else why it was not; the rows read before a
+    walk stopped are kept, each once.
+
+    A walk is not a snapshot: a row superseded mid-walk leaves the unread pages, and its correction, like any newer
+    row, lands ahead of the cursor. So after a walk of more than one page, page 1 is read again and its new rows
+    are added.
+
+    `newest_page_only` reads page 1 alone, for a caller that wants only the newest row; there meta["incomplete"]
+    says how much was read, not that a read failed."""
     query = dict(params, limit=str(WINDOW_PAGE_CAP))
-    status, doc = coord.get("/coord/agent-findings", query)
-    meta: dict = {"query": query, "read_at": now_iso()}
-    if status != 200 or not isinstance(doc, dict) or not isinstance(doc.get("findings"), list):
-        meta["error"] = f"http {status}: {str(doc)[:300]}"
-        return None, meta
-    if doc.get("available") is False:
-        meta["error"] = "coord answered available: false (coord.findings is not provisioned)"
-        return None, meta
-    rows = [r for r in doc["findings"] if isinstance(r, dict)]
-    # coord clamps the limit and echoes the one it used; a page that fills it may have been cut there.
-    echoed = doc.get("limit")
-    meta["page_cap"] = echoed if is_count(echoed) and echoed > 0 else WINDOW_PAGE_CAP
-    meta["limit_echoed"] = echoed
+    meta: dict = {"query": query, "read_at": now_iso(), "pages": 0, "incomplete": None}
+    rows: list = []
+    seen: set = set()
+
+    def page(cursor: str | None) -> tuple[dict | None, str | None]:
+        """One page, or why it could not be read."""
+        status, doc = coord.get("/coord/agent-findings", query if cursor is None else dict(query, cursor=cursor))
+        if status != 200 or not isinstance(doc, dict) or not isinstance(doc.get("findings"), list):
+            return None, f"http {status}: {str(doc)[:300]}"
+        if doc.get("available") is False:
+            return None, "coord answered available: false (coord.findings is not provisioned)"
+        for row in doc["findings"]:
+            if not isinstance(row, dict):
+                continue
+            fid = row.get("finding_id")
+            if isinstance(fid, str):
+                if fid in seen:
+                    continue
+                seen.add(fid)
+            rows.append(row)
+        return doc, None
+
+    cursor: str | None = None
+    used: set = set()
+    while True:
+        doc, error = page(cursor)
+        if doc is None:
+            if meta["pages"] == 0:
+                meta["error"] = error
+                return None, meta
+            meta["incomplete"] = f"page {meta['pages'] + 1} could not be read ({error})"
+            break
+        meta["pages"] += 1
+        if meta["pages"] == 1:
+            # coord clamps the limit and echoes the one it used
+            echoed = doc.get("limit")
+            meta["page_cap"] = echoed if is_count(echoed) and echoed > 0 else WINDOW_PAGE_CAP
+            meta["limit_echoed"] = echoed
+        truncated, nxt = doc.get("truncated"), doc.get("next_cursor")
+        if nxt is None and (truncated is False
+                            or truncated is not True and len(doc["findings"]) < meta["page_cap"]):
+            break  # the last page; an answer that does not say was not cut when it is short of the cap
+        if newest_page_only:
+            meta["incomplete"] = "only the newest page was asked for"
+            break
+        if not isinstance(nxt, str) or not nxt:
+            meta["incomplete"] = f"it filled coord's {meta['page_cap']}-row page, and coord served no next_cursor"
+            break
+        if nxt in used:
+            meta["incomplete"] = f"page {meta['pages']} served a next_cursor already followed"
+            break
+        if meta["pages"] >= WINDOW_MAX_PAGES:
+            meta["incomplete"] = f"it was still truncated after {WINDOW_MAX_PAGES} pages"
+            break
+        used.add(nxt)
+        cursor = nxt
+    if meta["pages"] > 1:
+        before = len(rows)
+        doc, error = page(None)
+        meta["rows_added_on_reread"] = len(rows) - before
+        if doc is None:
+            meta["incomplete"] = meta["incomplete"] or f"page 1 could not be read again after the walk ({error})"
+        elif meta["rows_added_on_reread"] >= meta["page_cap"]:
+            meta["incomplete"] = meta["incomplete"] or "every row of page 1 was new when it was read again after the walk"
     meta["rows"] = len(rows)
-    meta["at_page_cap"] = len(doc["findings"]) >= meta["page_cap"]
     return rows, meta
 
 
@@ -2047,9 +2112,9 @@ def read_tips(coord: Coord, prev_ids: list, prev_gap: dict | None, workers: int)
         lost(f"the dossier topic window could not be read ({dossier_meta.get('error')}), so the head's and the "
              "contributions' evidence ids are missing from the union")
     else:
-        if dossier_meta.get("at_page_cap"):
-            lost(f"the dossier topic window filled coord's {dossier_meta['page_cap']}-row page, and the door has no "
-                 "cursor: older contributions may be missing from the union")
+        if dossier_meta["incomplete"] is not None:
+            lost(f"the dossier topic window was not read whole: {dossier_meta['incomplete']}. Older contributions may "
+                 "be missing from the union")
         heads = [r for r in dossier_rows if titled(r, TIPS_HEAD_PREFIX)]
         contribs = [r for r in dossier_rows if titled(r, TIPS_CONTRIB_PREFIX)]
         head, sound = newest(heads)
@@ -2072,9 +2137,9 @@ def read_tips(coord: Coord, prev_ids: list, prev_gap: dict | None, workers: int)
         lost(f"the resource-key window could not be read ({key_meta.get('error')}); its ids are missing from the "
              "union")
     else:
-        if key_meta.get("at_page_cap"):
-            lost(f"the resource-key window filled coord's {key_meta['page_cap']}-row page, and the door has no "
-                 "cursor: older rows may be missing from the union")
+        if key_meta["incomplete"] is not None:
+            lost(f"the resource-key window was not read whole: {key_meta['incomplete']}. Older rows may be missing "
+                 "from the union")
         add([r.get("finding_id") for r in key_rows], "resource_key_window")
     add(prev_ids, "previous_snapshot")
     src.extra["chain_gap"] = prev_gap
@@ -2349,7 +2414,7 @@ def read_held_rows(coord: Coord, workers: int) -> Source:
                               "class at_cap, each read by GET /coord/agent-findings?finding_id=; beside it, recorded "
                               f"and not compared: the served floor sql_count {HELD_QUERY_ID} via "
                               "coord_check_gate_predicate (POST /mcp)")
-    journals, meta = window(coord, {"topic": JOURNAL_TOPIC})
+    journals, meta = window(coord, {"topic": JOURNAL_TOPIC}, newest_page_only=True)
     src.query = {"journal_window": meta}
     if journals is None:
         src.unknown(f"the findings-steward journal window could not be read ({meta.get('error')})")
@@ -3531,8 +3596,8 @@ def walk_problem(name: str, entry: dict) -> str | None:
 def state_floors(name: str, entry: dict, rows: list) -> list[tuple[str, str]]:
     """The states a source's own rows and counts force on it, each with why. Rows or fields counted
     UNKNOWN make it at least partial; a population its record does not show whole makes it
-    UNKNOWN. A state can sit above these for a reason no count records (a window at coord's page
-    cap), which its reasons then name; recount fails a state below one."""
+    UNKNOWN. A state can sit above these for a reason no count records (a findings window not read
+    whole), which its reasons then name; recount fails a state below one."""
     floors: list[tuple[str, str]] = []
 
     def total(key: str) -> int:

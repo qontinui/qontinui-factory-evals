@@ -638,9 +638,10 @@ def test_a_rewritten_snapshot_reproduces_the_intervals_of_the_one_it_replaced(tm
     drawn = {}
     for name, redaction in (("rewritten", {"seed_manifest_sha256": seed}), ("other", {})):
         path.write_text(json.dumps({**manifest, "redaction": redaction}, sort_keys=True))
-        drawn[name] = compute.build(tmp_path, "2026-12-20", "f" * 40, th.PINS)["cohorts"]
-    assert drawn["rewritten"] == taken["cohorts"]
-    assert drawn["other"] != taken["cohorts"], "the seed changes no interval here, so the equality above shows nothing"
+        drawn[name] = compute.build(tmp_path, "2026-12-20", "f" * 40, th.PINS)
+    assert {k: v for k, v in drawn["rewritten"].items() if k != "provenance"} == {
+        k: v for k, v in taken.items() if k != "provenance"}
+    assert drawn["other"]["cohorts"] != taken["cohorts"], "the seed changes no interval here, so the equality above shows nothing"
 
 
 def test_truncated_queue_makes_completion_unknown(tmp_path):

@@ -19,19 +19,27 @@ ref.
     status  check the snapshot's files against its manifest, then add its line to
             STATUS.md and rewrite the chain line
     verify  re-read a PUBLISHED snapshot off a ref and check it (the Phase 1 gate)
+    redact  rewrite the newest published snapshot with its e-mail addresses replaced
+    scan    whether qontinui-dev-notes' personal data scan passes files to be published
 
     python3 -I E/weekly/snapshot.py take   --out <dir>/<date> --date <date> --phase <1|4>
                                   --procedure-commit <40-hex> --evals-root <E>
                                   (--first --tenant <uuid> | --prev-dir <dir>
                                    | --prev-root <dev-notes> [--prev-ref <ref>])
+                                  [--rules-root <dev-notes>] [--rules-ref <ref>]
     python3 -I E/weekly/snapshot.py status --status-in <STATUS.md | new> --status-out <file> --snapshot-dir <dir>/<date>
                                   [--root <qontinui-dev-notes checkout> [--ref <ref>]] [--replaces <sha256|none> [--new-chain]]
     python3 -I E/weekly/snapshot.py verify --root <qontinui-dev-notes checkout> --date <date> [--ref <ref>]
                                   [--evals-root <E>]
+    python3 -I E/weekly/snapshot.py redact --root <qontinui-dev-notes checkout> [--ref <ref>] --date <date> --out <dir>/<date>
+                                  --status-in <STATUS.md at the ref> --status-out <file> --procedure-commit <40-hex>
+                                  --evals-root <E> [--rules-ref <ref>]
+    python3 -I E/weekly/snapshot.py scan   --root <qontinui-dev-notes checkout> [--ref <ref>] --file <path>=<source> ...
 
     (E is a qontinui-factory-evals checkout. --prev-ref and --ref default to
     refs/remotes/origin/main. status needs --root with new, which stands for a ref that
-    holds no STATUS.md, and once STATUS.md names a snapshot.)
+    holds no STATUS.md, and once STATUS.md names a snapshot. --rules-root and --rules-ref
+    default to --prev-root and --prev-ref; take needs --rules-root without --prev-root.)
 
 Procedure provenance. take refuses to read anything unless --procedure-commit is a
 40-hex commit, --evals-root is a qontinui-factory-evals checkout whose HEAD is that
@@ -45,8 +53,30 @@ horizon-snapshot/8 snapshot, taken before the move, verifies as it did: its proc
 is ledgers/horizon/snapshot.py read off qontinui-dev-notes at the commit that last
 added or modified its manifest. A horizon-snapshot/9 snapshot was taken here too, with
 an unpaged queue read (see queue below); its procedure is read the same way as a
-horizon-snapshot/10 one. take chains onto any of the three schemas, status writes and
-accepts horizon-snapshot/10 only, and verify judges all three.
+later one. A horizon-snapshot/10 snapshot reads the same sources the same way as this
+schema's and was not redacted at take. take chains onto any of the four schemas, status
+writes and accepts horizon-snapshot/11 only, and verify judges all four.
+
+Redaction. The rows are published in qontinui-dev-notes, whose personal data scan
+(scripts/personal-data-scan.py and its allowlist) refuses an e-mail address that is not on
+a reserved domain and not on the allowlist, and what coord serves can quote one. So take
+reads that script and its allowlist at one commit of --rules-root, before any other read,
+and stops without them. It runs the script in a child process that is given no credential,
+and replaces each string the script refuses, object names too, before a row is
+serialised: each address by [EMAIL-<n>], numbered within the string; when the string is
+still refused, every address in it, allowed ones too; when it still is, the whole string by
+[REDACTED-STRING]. Every hash and count describes the redacted bytes, a tip's body_sha256
+among them, so no digest of an address is published. Each file written is then scanned: one
+still refused is not kept and its source is UNKNOWN, and a manifest still refused is not
+written. The manifest's `redaction` records the commit, the two files' sha256 and how many
+strings of each file changed and were withheld. verify requires the field from
+horizon-snapshot/11, reads the same rules at that commit off --root, scans every file, and
+redacts coord's body of each sampled tip by them before comparing it.
+redact applies the same procedure to a snapshot published before take did (it must be the
+newest, so no later prev names its hash). It keeps what the manifest says of the take, its
+schema included, and adds redaction.procedure (the procedure that rewrote it) and
+redaction.seed_manifest_sha256 (the manifest's hash before), which horizon/compute.py seeds
+its intervals from, so the published table still reproduces.
 
 The snapshot directory is named by its date, and take refuses an --out whose last
 component is not --date: status writes the STATUS line from the manifest's date
@@ -489,21 +519,25 @@ the snapshot is complete, 3 when it is UNKNOWN or a `--limit-units` SMOKE run
 (files are still written, so the reason can be read; an UNKNOWN work-unit walk
 stops the run before any other read), 2 on a usage or credential fault, a
 procedure that is not weekly/snapshot.py at --procedure-commit in a clean --evals-root, a
-previous snapshot that cannot be loaded, or a manifest that cannot be written.
-`status` 0, or 2 when it refuses: a manifest of another schema, a file that does
+previous snapshot that cannot be loaded, redaction rules that cannot be read or applied,
+or a manifest that cannot be redacted or written.
+`status` 0, or 2 when it refuses: a manifest of another schema, or without a whole
+`redaction` field, a file that does
 not match its manifest entry, a state that is not complete when recomputed from
 the entries and the files, state_reasons that are not the reasons recomputed from
 them, a directory not named by the manifest's date, a
 STATUS.md whose chain does not verify (a broken prev link, lines out of date
 order, or an earlier manifest at --ref that is not the one its line names), or a
 line that is not dated later than the last.
+`redact` 0, or 2 when it refuses, having written nothing. `scan` 0 when every file
+passes, 1 when one is refused, 2 when the rules or a file cannot be read.
 `verify` 0 when every check passes, 1 when
 any check fails (a file absent from the ref is a failure), 2 when a check could
 not be made (a read that failed, a shallow clone, no credential for the sample,
 a coord other than the one the snapshot was read from, a manifest of another
 schema). It resolves the ref to one commit, prints it, and reads STATUS.md, every
 chained manifest and the snapshot's files at that commit; the procedure of a
-horizon-snapshot/9 or /10 snapshot at the qontinui-factory-evals commit its manifest names, in
+horizon-snapshot/9 or later snapshot at the qontinui-factory-evals commit its manifest names, in
 --evals-root, and of a horizon-snapshot/8 one (ledgers/horizon/snapshot.py) at the
 qontinui-dev-notes commit that last added or modified the snapshot's manifest. It re-hashes every
 chained manifest up to this snapshot's, checks every prev link, the lines' date
@@ -561,27 +595,31 @@ import time
 import urllib.parse
 import zlib
 from collections.abc import Callable
-from typing import NamedTuple, TypeGuard
+from typing import Any, NamedTuple, TypeGuard
 
 PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
 # The manifest contract this procedure writes and checks. Bump it whenever an entry's fields or their
 # meaning change: status and verify refuse a manifest of another schema rather than misjudge it.
 # The `query` record of a findings window is provenance no reader judges, and is outside that rule: within
 # horizon-snapshot/10 it held at_page_cap until 2026-12-29, and since then holds pages and incomplete.
-SCHEMA = "horizon-snapshot/10"
-# The schema before SCHEMA, taken by this file in the evaluator repo too: the same sources, but its queue entry is one
+SCHEMA = "horizon-snapshot/11"
+# The schema before SCHEMA: the same sources read the same way, but take did not redact, so its manifest records a
+# redaction only when `redact` rewrote the snapshot after it was published.
+UNREDACTED_SCHEMA = "horizon-snapshot/10"
+# The schema before those two, taken by this file in the evaluator repo too: the same sources, but its queue entry is one
 # unpaged read of at most QUEUE_LIMIT candidates (whole only when coord answered truncated false). verify judges it.
 EVALS_PREV_SCHEMA = "horizon-snapshot/9"
 # The schemas whose procedure lives in the evaluator repo, read at the commit the manifest names.
-EVALS_SCHEMAS = (SCHEMA, EVALS_PREV_SCHEMA)
+EVALS_SCHEMAS = (SCHEMA, UNREDACTED_SCHEMA, EVALS_PREV_SCHEMA)
 # The contract of the snapshots qontinui-dev-notes' copy of this procedure (ledgers/horizon/snapshot.py) took
 # before it moved here: their sources are SOURCES_BY_SCHEMA's, and their procedure is read off the
 # qontinui-dev-notes commit that added their manifest. verify judges both; take and status write and accept SCHEMA.
 LEGACY_SCHEMA = "horizon-snapshot/8"
-JUDGED_SCHEMAS = (SCHEMA, EVALS_PREV_SCHEMA, LEGACY_SCHEMA)
+JUDGED_SCHEMAS = (SCHEMA, UNREDACTED_SCHEMA, EVALS_PREV_SCHEMA, LEGACY_SCHEMA)
 # The plan phases that take a snapshot: Phase 1's baseline and Phase 4's weekly run.
 TAKE_PHASES = (1, 4)
-PREV_SCHEMAS = (SCHEMA, EVALS_PREV_SCHEMA, LEGACY_SCHEMA)  # the schemas take reads a previous snapshot's ids and tenant from
+# the schemas take reads a previous snapshot's ids and tenant from
+PREV_SCHEMAS = (SCHEMA, UNREDACTED_SCHEMA, EVALS_PREV_SCHEMA, LEGACY_SCHEMA)
 COORD = os.environ.get("COORD_HTTP_URL", "https://coord.qontinui.io").rstrip("/")
 # The qontinui-web api the plan library is read through (the edges source). Like COORD_HTTP_URL, another may be
 # named, but only as https://host[:port].
@@ -2896,22 +2934,317 @@ def read_edges(api: Coord, units: list, walked: list, workers: int, refusal: str
     return src.finish()
 
 
+# ── redaction ───────────────────────────────────────────────────────────────
+
+# The snapshot is published in qontinui-dev-notes, whose personal data scan refuses an e-mail address that is neither
+# on a reserved domain nor on its allowlist, and coord's rows can quote one. So take replaces each before a row is
+# serialised, and every hash describes the redacted bytes. What counts as an address, and which are allowed, is the
+# scanner's own answer: the script and its allowlist are read at one commit of a qontinui-dev-notes checkout.
+RULES_REPO = "qontinui/qontinui-dev-notes"
+SCANNER_PATH = "scripts/personal-data-scan.py"
+ALLOWLIST_PATH = "scripts/personal-data-allowlist.txt"
+WITHHELD = "[REDACTED-STRING]"
+# The scanner runs in a child process (python -I, an environment holding no credential), never in the one that holds
+# the device JWT: argv is this file, the scanner and the allowlist, and the child answers serve_rules' requests.
+RULES_CHILD = """
+import importlib.util
+import sys
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sys.exit(load("horizon_snapshot", sys.argv[1]).serve_rules(load("personal_data_scan", sys.argv[2]), sys.argv[3]))
+"""
+
+
+def may_hold_address(text: str) -> bool:
+    """Whether a text holds an `@` or an encoded one (%40, %2540, ...), without which the scanner finds nothing."""
+    return "@" in text or re.search(r"%(?:25)*40", text) is not None
+
+
+def string_refused(scan: Any, allow: set[str], text: str) -> bool:
+    """Whether the scanner refuses the string as a file holds it: as a JSON string, escaped to ASCII (a row file) and
+    not (the manifest). The two can differ from the string itself: a newline is written \\n, and its n joins the
+    local part of an address straight after it."""
+    for ascii_only in (True, False):
+        tally = scan.Tally(allow, 0)
+        tally.scan_text(json.dumps(text, ensure_ascii=ascii_only).encode("utf-8", "surrogatepass"), "snapshot", 1, None)
+        if tally.third_party:
+            return True
+    return False
+
+
+def replace_addresses(scan: Any, allow: set[str], text: str, every: bool) -> str:
+    """The string with each address in it written [EMAIL-<n>]: those the scanner does not allow, or with `every` all
+    of them. One address keeps one number, and the numbers count on from any the string already holds, so a redacted
+    string redacts to itself."""
+    raw = text.encode("utf-8", "surrogatepass")
+    spans: list[tuple[int, int, bytes]] = []
+    for encoded_at in (False, True):
+        for local, matched, start, end, via_encoded in scan.address_matches(raw, pct40=encoded_at):
+            if via_encoded != encoded_at:
+                continue  # the encoded pass yields the plain ones too, to bound the others
+            domain = scan.address_domain(matched.decode("ascii").lower())
+            if domain is None or scan.is_code_token(local, matched):
+                continue
+            address = local.lower() + b"@" + domain.encode("ascii")
+            if every or not (scan.domain_is_reserved(domain) or sha256(address) in allow):
+                spans.append((start, end - (len(matched) - len(domain)), address))
+    number = max((int(n) for n in re.findall(r"\[EMAIL-([0-9]{1,9})\]", text)), default=0)
+    numbers: dict[bytes, int] = {}
+    out, at = b"", 0
+    for start, end, address in sorted(spans):
+        if start >= at:
+            if address not in numbers:
+                number += 1
+                numbers[address] = number
+            out += raw[at:start] + b"[EMAIL-%d]" % numbers[address]
+        at = max(at, end)
+    return (out + raw[at:]).decode("utf-8", "surrogatepass")
+
+
+def redact_string(scan: Any, allow: set[str], text: str, counts: dict[str, int]) -> str:
+    """The string as the snapshot may hold it: unchanged when the scanner passes it, else with the addresses it does
+    not allow replaced, else with every address replaced, else withheld whole. Which one depends on the string and the
+    rules alone, so verify reproduces it from coord's row."""
+    if not may_hold_address(text) or not string_refused(scan, allow, text):
+        return text
+    counts["changed"] += 1
+    for every in (False, True):
+        redacted = replace_addresses(scan, allow, text, every)
+        if not string_refused(scan, allow, redacted):
+            return redacted
+    counts["withheld"] += 1
+    return WITHHELD
+
+
+def redact_value(scan: Any, allow: set[str], value: Any, counts: dict[str, int]) -> Any:
+    """A JSON value with every string in it redacted, the names of its objects included. Two names that redact to one
+    are told apart by a #<n> after it, in the order of the original names."""
+    if isinstance(value, str):
+        return redact_string(scan, allow, value, counts)
+    if isinstance(value, list):
+        return [redact_value(scan, allow, item, counts) for item in value]
+    if not isinstance(value, dict):
+        return value
+    names = {name: redact_string(scan, allow, name, counts) for name in sorted(value)}
+    taken = {name for name, redacted in names.items() if name == redacted}
+    for name, redacted in names.items():
+        if name == redacted:
+            continue
+        unique, n = redacted, 1
+        while unique in taken:
+            n += 1
+            unique = f"{redacted}#{n}"
+        names[name] = unique
+        taken.add(unique)
+    return {names[name]: redact_value(scan, allow, item, counts) for name, item in value.items()}
+
+
+def refused_in(scan: Any, allow: set[str], data: bytes, path: str) -> int:
+    """How many addresses the scanner refuses in a file's bytes, read as it reads the blob published at `path`."""
+    tally = scan.Tally(allow, 0)
+    scan.read_blob(tally, scan.Coverage(), data, path, None, scan.decompress_cap())
+    return len(tally.third_party)
+
+
+def serve_rules(scan: Any, allowlist: str) -> int:
+    """The child process RULES_CHILD starts: one JSON request a line on stdin, one JSON answer a line on stdout, and an
+    `error` naming only the exception's type (its text could quote an address). It first shows that the scanner answers
+    as this procedure uses it: a scanner that refuses nothing, or lacks a function, is not rules that can be applied."""
+    with open(allowlist, encoding="utf-8") as fh:
+        allow = scan.parse_allowlist(fh.read(), ALLOWLIST_PATH)
+    host = "rules-self-check.com"
+    for probe in (f"to nobody@{host}", f"to=nobody%40{host}"):
+        counts = {"changed": 0, "withheld": 0}
+        if (refused_in(scan, allow, gzip_n(probe.encode("ascii")), "snapshot.gz") != 1
+                or redact_value(scan, allow, {probe: [probe]}, counts) != {probe[:3] + "[EMAIL-1]": [probe[:3] + "[EMAIL-1]"]}
+                or counts != {"changed": 2, "withheld": 0}):
+            return 1
+    print(json.dumps({"ready": True}), flush=True)
+    for line in sys.stdin:
+        answer: dict
+        try:
+            asked = json.loads(line)
+            if "values" in asked:
+                counts = {"changed": 0, "withheld": 0}
+                answer = {"values": [redact_value(scan, allow, value, counts) for value in asked["values"]], **counts}
+            else:
+                with open(asked["file"], "rb") as data:
+                    answer = {"refused": refused_in(scan, allow, data.read(), asked["path"])}
+        except Exception as exc:  # a broad except by design: the answer is the only channel, and names no text
+            answer = {"error": type(exc).__name__}
+        print(json.dumps(answer), flush=True)
+    return 0
+
+
+class RulesError(Exception):
+    """The scanner's process did not answer, or answered an error: nothing it was asked about may be published."""
+
+
+class Rules:
+    """The personal data scan's rules at one qontinui-dev-notes commit, applied by a child process that holds the
+    scanner."""
+
+    def __init__(self, commit: str, scanner: bytes, allowlist: bytes) -> None:
+        self.commit = commit
+        self.scanner_sha, self.allowlist_sha = sha256(scanner), sha256(allowlist)
+        self.dir = tempfile.TemporaryDirectory()
+        paths = [os.path.join(self.dir.name, name) for name in ("personal_data_scan.py", "allowlist.txt")]
+        for path, data in zip(paths, (scanner, allowlist), strict=True):
+            with open(path, "wb") as fh:
+                fh.write(data)
+        env = {key: value for key, value in os.environ.items() if key in ("PATH", "LANG", "LC_ALL", "TMPDIR",
+                                                                        "SYSTEMROOT")}
+        self.child = subprocess.Popen([sys.executable, "-I", "-B", "-c", RULES_CHILD, os.path.abspath(__file__), *paths],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      text=True, encoding="ascii", env=env)
+
+    def answer(self) -> dict:
+        assert self.child.stdout is not None
+        line = self.child.stdout.readline()
+        if not line:
+            raise RulesError(f"the {SCANNER_PATH} process ended without an answer")
+        answer = json.loads(line)
+        if "error" in answer:
+            raise RulesError(f"{SCANNER_PATH} raised {answer['error']}")
+        return answer
+
+    def ask(self, request: dict) -> dict:
+        assert self.child.stdin is not None
+        try:
+            self.child.stdin.write(json.dumps(request) + "\n")
+            self.child.stdin.flush()
+        except OSError as exc:
+            raise RulesError(f"the {SCANNER_PATH} process is gone ({type(exc).__name__})") from exc
+        return self.answer()
+
+    def redact(self, values: list) -> tuple[list, dict[str, int]]:
+        """The values redacted, and how many of their strings changed and how many of those were withheld whole."""
+        if not may_hold_address(json.dumps(values)):
+            return values, {"changed": 0, "withheld": 0}
+        answer = self.ask({"values": values})
+        return answer["values"], {"changed": answer["changed"], "withheld": answer["withheld"]}
+
+    def refused(self, data: bytes, path: str) -> int:
+        """How many addresses the scanner refuses in the bytes to be published at `path`."""
+        held = os.path.join(self.dir.name, "scanned")
+        with open(held, "wb") as fh:
+            fh.write(data)
+        return self.ask({"file": held, "path": path})["refused"]
+
+    def record(self, files: dict[str, dict[str, int]]) -> dict:
+        """The manifest's redaction field. It holds counts, never an address or a digest of one: a digest would let a
+        guessed address be confirmed."""
+        return {"ran": True, "repo": RULES_REPO, "commit": self.commit,
+                "scanner": {"path": SCANNER_PATH, "sha256": self.scanner_sha},
+                "allowlist": {"path": ALLOWLIST_PATH, "sha256": self.allowlist_sha}, "files": files}
+
+    def close(self) -> None:
+        self.child.kill()
+        self.child.wait()
+        for pipe in (self.child.stdin, self.child.stdout):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        self.dir.cleanup()
+
+
+def load_rules(pinned_read: str, root: str, ref: str) -> tuple[Rules | None, str]:
+    """(the rules at `ref` in the qontinui-dev-notes checkout `root`, ""), or (None, why they cannot be applied). The
+    ref is resolved once, so the scanner and its allowlist are of one commit."""
+    commit, why = resolve_ref(pinned_read, root, ref)
+    if commit is None:
+        return None, why
+    held: list[bytes] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for n, path in enumerate((SCANNER_PATH, ALLOWLIST_PATH)):
+            state, data = pinned_cat(pinned_read, root, commit, path, os.path.join(tmp, str(n)))
+            if data is None:
+                return None, f"{path} is {state} at {commit} in {root}"
+            held.append(data)
+    rules = Rules(commit, held[0], held[1])
+    try:
+        rules.answer()
+    except (RulesError, ValueError) as exc:
+        rules.close()
+        return None, (f"{SCANNER_PATH} at {commit} in {root} does not load and refuse an address as this procedure "
+                      f"uses it ({exc})")
+    return rules, ""
+
+
+def redacted_rows(rules: Rules, name: str, rows: list) -> tuple[list, dict[str, int]]:
+    """A source's rows as its file may hold them. A tip's body_sha256 is of the body the row then holds: a digest of
+    the body as coord serves it would let a guessed address be confirmed."""
+    at = [i for i, row in enumerate(rows) if may_hold_address(canonical_line(row))]
+    values, counts = rules.redact([rows[i] for i in at])
+    if not counts["changed"]:
+        return rows, counts
+    out = list(rows)
+    for i, row in zip(at, values, strict=True):
+        if name == "tips" and isinstance(row, dict) and isinstance(row.get("finding"), dict) and "body_sha256" in row:
+            row["body_sha256"] = body_digest(row["finding"])
+        out[i] = row
+    return out, counts
+
+
+def redaction_problem(manifest: dict) -> str | None:
+    """Why a manifest's redaction field does not say how its files were redacted, or None: that it ran, the
+    qontinui-dev-notes commit and the sha256 of the scanner and the allowlist there, and a count for the manifest and
+    for each file it names. A snapshot `redact` rewrote also names the procedure that did, and the hash it replaced."""
+    field = manifest.get("redaction")
+    if not isinstance(field, dict):
+        return f"the manifest's redaction is not an object: a {SCHEMA} snapshot records how it was redacted"
+
+    def is_hex(value: object, digits: int) -> bool:
+        return isinstance(value, str) and len(value) == digits and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+    def names(part: object, path: str) -> bool:
+        return isinstance(part, dict) and part.get("path") == path and is_hex(part.get("sha256"), 64)
+
+    counts, entries = field.get("files"), manifest["files"].values()
+    published = {"manifest.json"} | {str(e["path"]) for e in entries if isinstance(e, dict) and e.get("path")}
+    repaired = "procedure" in field or "seed_manifest_sha256" in field
+    procedure = field.get("procedure")
+    wrong = [what for what, ok in (
+        ("ran", field.get("ran") is True), ("repo", field.get("repo") == RULES_REPO),
+        ("commit", is_hex(field.get("commit"), 40)), ("scanner", names(field.get("scanner"), SCANNER_PATH)),
+        ("allowlist", names(field.get("allowlist"), ALLOWLIST_PATH)),
+        ("files", isinstance(counts, dict) and set(counts) == published and all(
+            isinstance(c, dict) and is_count(c.get("changed")) and is_count(c.get("withheld"))
+            for c in counts.values())),
+        ("procedure", not repaired or procedure_field_problem(procedure) is None),
+        ("seed_manifest_sha256", not repaired or is_hex(field.get("seed_manifest_sha256"), 64))) if not ok]
+    return f"the manifest's redaction does not record its {', '.join(wrong)}" if wrong else None
+
+
 # ── take ────────────────────────────────────────────────────────────────────
 
 
-def write_source(out_dir: str, src: Source) -> dict:
-    """Write the source's file whole or not at all (a .part file renamed into place); return its entry.
-    A source that read no row and is not ok gets no file, and its counts are null: never a zero."""
-    if src.name in DOCUMENT_SOURCES:
-        raw = (json.dumps(src.rows[0], sort_keys=True, indent=1, ensure_ascii=True) + "\n").encode("utf-8") \
-            if src.rows else b""
-    else:
-        raw = "".join(canonical_line(r) for r in src.rows).encode("utf-8")
+def source_bytes(name: str, rows: list) -> bytes:
+    """A source's rows as its file holds them, before gzip."""
+    if name in DOCUMENT_SOURCES:
+        return (json.dumps(rows[0], sort_keys=True, indent=1, ensure_ascii=True) + "\n").encode("utf-8") if rows else b""
+    return "".join(canonical_line(r) for r in rows).encode("utf-8")
+
+
+def write_source(out_dir: str, src: Source, rows: list) -> dict:
+    """Write the source's file whole or not at all (a .part file renamed into place), holding `rows`: the source's
+    own as redacted. Return its entry. A source that read no row and is not ok gets no file, and its counts are null: never a zero."""
+    raw = source_bytes(src.name, rows)
     fname = source_file(src.name)
     entry: dict = {"door": src.door, "state": src.state, "reasons": src.reasons, "query": src.query,
                    "read_window": {"started": src.started, "ended": src.ended}, "rows": len(src.rows),
                    "unknown_rows": src.unknown_rows}
     entry.update({f"detail_{k}": v for k, v in src.extra.items()})
+    if rows is not src.rows:  # a count keyed by a text the redaction changed is keyed by the text the file holds
+        entry.update({f"detail_{k}": v for k, v in recounted(src.name, rows).items()})
     if not src.rows and src.state != "ok":
         entry.update({"path": None, "sha256": None, "sha256_gz": None, "rows": None, "unknown_rows": None})
         return entry
@@ -2929,6 +3262,11 @@ def write_source(out_dir: str, src: Source) -> dict:
     entry.update({"path": fname, "sha256": sha256(raw), "sha256_gz": sha256(gz),
                   "bytes": len(raw), "bytes_gz": len(gz)})
     return entry
+
+
+def manifest_text(manifest: dict) -> bytes:
+    """A manifest as its file holds it."""
+    return (json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def default_pinned_read(root: str) -> str:
@@ -3085,8 +3423,8 @@ LEGACY_OTHER_SOURCES = ("tips", "interventions", "reverts", "red-main", "intake"
 OTHER_SOURCES = (*LEGACY_OTHER_SOURCES, "queue", "edges")
 SOURCES = (*CORE_ENTRIES, *OTHER_SOURCES)  # the entries a manifest's files holds: each one, and no other
 # Each judged schema's other sources and sources: a LEGACY_SCHEMA manifest holds the eight, and no queue or edges.
-OTHER_SOURCES_BY_SCHEMA = {SCHEMA: OTHER_SOURCES, EVALS_PREV_SCHEMA: OTHER_SOURCES,
-                           LEGACY_SCHEMA: LEGACY_OTHER_SOURCES}
+OTHER_SOURCES_BY_SCHEMA = {SCHEMA: OTHER_SOURCES, UNREDACTED_SCHEMA: OTHER_SOURCES,
+                           EVALS_PREV_SCHEMA: OTHER_SOURCES, LEGACY_SCHEMA: LEGACY_OTHER_SOURCES}
 SOURCES_BY_SCHEMA = {schema: (*CORE_ENTRIES, *others) for schema, others in OTHER_SOURCES_BY_SCHEMA.items()}
 # The sources no served door lets this procedure read: take writes each as an UNKNOWN entry with no file.
 UNREAD_SOURCES = ("reverts", "h-build")
@@ -3338,6 +3676,9 @@ def take_usage_problem(args: argparse.Namespace) -> str | None:
     if args.first and not args.tenant:
         return ("--first needs --tenant <uuid>: the first snapshot pins the chain to a tenant, and it must be the "
                 "one proven to own qontinui-dev-notes, not whichever one the device credential names")
+    if not (args.rules_root or args.prev_root):
+        return ("--rules-root is required without --prev-root: the qontinui-dev-notes checkout whose personal data scan "
+                "says which e-mail addresses the snapshot may not hold")
     if args.tenant and not UUID_RE.match(args.tenant):
         return f"--tenant {args.tenant!r} is not a lowercase uuid"
     if not isinstance(args.date, str) or not DATE_RE.match(args.date):
@@ -3401,6 +3742,18 @@ def cmd_take(args: argparse.Namespace) -> int:
     if (problem := procedure_problem(args, running)) is not None:
         log(f"{problem}; nothing read")
         return 2
+    rules_root = args.rules_root or args.prev_root
+    rules, why = load_rules(args.pinned_read or default_pinned_read(rules_root), rules_root,
+                            args.rules_ref or args.prev_ref)
+    if rules is None:
+        log(f"the personal data scan's rules cannot be applied ({why}), so no row could be redacted; nothing read")
+        return 2
+    with contextlib.closing(rules):
+        return take_snapshot(args, running, rules)
+
+
+def take_snapshot(args: argparse.Namespace, running: bytes, rules: Rules) -> int:
+    """take, once its arguments, its procedure and the redaction rules are known good."""
     cred = Credential()
     try:
         left = cred.seconds_left()
@@ -3457,15 +3810,27 @@ def cmd_take(args: argparse.Namespace) -> int:
     log(f"coord build before the reads: {build_before.get('build_sha')} ({build_before.get('error') or 'read'})")
 
     files: dict = {}
-    written: dict[str, list] = {}  # the rows of each core source whose file was written
+    written: dict[str, list] = {}  # the rows of each core source whose file was written, as the file holds them
+    redactions: dict[str, dict[str, int]] = {}  # each written file's redaction counts
 
     def keep(src: Source) -> Source:
-        """Write the source's file as soon as it is read; one that cannot be written is that source's UNKNOWN."""
+        """Write the source's file, redacted, as soon as it is read; one that cannot be redacted or written is that
+        source's UNKNOWN. The source's own rows stay as coord served them, for the reads that follow."""
         try:
-            files[src.name] = write_source(args.out, src)
-            if src.name in (*CORE_SOURCES, "edges") and files[src.name].get("path"):
-                written[src.name] = src.rows
+            rows, counts = redacted_rows(rules, src.name, src.rows)
+            entry = write_source(args.out, src, rows)
+            if entry.get("path"):
+                with open(os.path.join(args.out, entry["path"]), "rb") as fh:
+                    refused = rules.refused(fh.read(), entry["path"])
+                if refused:
+                    raise RulesError(f"the personal data scan refuses {refused} address(es) in the redacted file")
+                redactions[entry["path"]] = counts
+                if src.name in (*CORE_SOURCES, "edges"):
+                    written[src.name] = rows
+            files[src.name] = entry
         except Exception as exc:  # a broad except by design: see guarded_read
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(args.out, source_file(src.name)))
             log(f"{src.name}: its file could not be written ({type(exc).__name__}); the source is UNKNOWN")
             files[src.name] = unread_entry(f"read, but its file could not be written ({type(exc).__name__}: "
                                            f"{str(exc)[:200]})", src.door)
@@ -3528,7 +3893,13 @@ def cmd_take(args: argparse.Namespace) -> int:
         files["h-build"] = unread_entry(H_BUILD_UNKNOWN, "none served")
     build_after = read_coord_build(coord)
     log(f"coord build after the reads: {build_after.get('build_sha')} ({build_after.get('error') or 'read'})")
-    coord_build = {"before": build_before, "after": build_after}
+    try:
+        # An entry's reasons and coord's /health answer can quote an address too: redacted before the state is
+        # computed, so its state_reasons are the ones the published entries give.
+        (files, coord_build), counts = rules.redact([files, {"before": build_before, "after": build_after}])
+    except RulesError as exc:
+        log(f"the manifest's entries could not be redacted ({exc}); no manifest written")
+        return 2
     state, reasons = snapshot_state(files, args.limit_units, written, coord_build)
     breakers = coord.breaker_report()
     api_breakers = api.breaker_report()
@@ -3579,7 +3950,16 @@ def cmd_take(args: argparse.Namespace) -> int:
         },
         "files": files,
     }
-    manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        (manifest,), rest = rules.redact([manifest])
+        redactions["manifest.json"] = {key: counts[key] + rest[key] for key in counts}
+        manifest["redaction"] = rules.record(redactions)
+        manifest_bytes = manifest_text(manifest)
+        if refused := rules.refused(manifest_bytes, "manifest.json"):
+            raise RulesError(f"the personal data scan refuses {refused} address(es) in the redacted manifest")
+    except RulesError as exc:
+        log(f"manifest.json could not be redacted ({exc}); no manifest written")
+        return 2
     try:
         with open(os.path.join(args.out, "manifest.json"), "wb") as out:
             out.write(manifest_bytes)
@@ -3849,7 +4229,11 @@ names, and its `procedure.sha256` is that file's; one of schema
 at the commit that last added or modified its `manifest.json` (that history
 keeps it; the file no longer lives here). `manifest=` is the sha256 of the
 manifest, `prev=` the previous snapshot's, `rows=` the rows across its files.
-The `chain:` line counts the snapshot lines and says when the `prev` links were
+A manifest with a `redaction` field describes files in which each e-mail address
+this repo's personal data scan refuses was replaced by `[EMAIL-<n>]` before they
+were hashed; one whose `redaction.procedure` is set was rewritten so after it was
+published, by `snapshot.py redact`, and `redaction.seed_manifest_sha256` is the
+hash it had. The `chain:` line counts the snapshot lines and says when the `prev` links were
 last verified. Other phases of the plan add their own lines (`registration:`,
 `a5:`, `ratified:`, `table:`): keep every line you did not write.
 """
@@ -4016,6 +4400,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     files: dict = manifest["files"]
     problems: list[str] = []
     if (problem := procedure_field_problem(manifest.get("procedure"))) is not None:
+        problems.append(problem)
+    if (problem := redaction_problem(manifest)) is not None:
         problems.append(problem)
 
     def load(path: str) -> bytes | None:
@@ -4286,13 +4672,16 @@ def unit_pool(rows: list) -> dict:
     return {r["slug"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("slug"), str)}
 
 
-def compare_tip(coord: Coord, fid: str, then: dict) -> tuple[str, str]:
+def compare_tip(coord: Coord, fid: str, then: dict, rules: Rules | None = None) -> tuple[str, str]:
     """A sampled tip re-read by id against the snapshot's row, at the row's created_at instant and
     with the row's body digest, which status and verify have checked against the body the row stores
     (recount). The read itself compares the id: read_finding answers ok only for a row bearing the id
     it asked for, and an answer bearing another is wrong_row, UNREADABLE. Each field that differs is
     named. A tip superseded since, or no longer served, is a NOTE, and the next id in the sample
-    order takes its place; one coord did not answer, or answered with no findings list, is UNREADABLE."""
+    order takes its place; one coord did not answer, or answered with no findings list, is UNREADABLE.
+    `rules` are those a redacted snapshot was redacted by: coord's body is redacted by them before it is compared,
+    since the row's digest is of the redacted body. They redact one string by that string alone, so the answer is the
+    same as take's."""
     now = read_finding(coord, fid)
     if now["state"] == "ok" and now.get("followed"):
         return "NOTE", (f"tip {fid}: superseded since the snapshot (now {now['followed'][-1]}), so coord no longer "
@@ -4305,9 +4694,16 @@ def compare_tip(coord: Coord, fid: str, then: dict) -> tuple[str, str]:
     recorded = then.get("finding")
     if not isinstance(recorded, dict):
         recorded = {}
+    body_sha = now.get("body_sha256")
+    if rules is not None:
+        try:
+            (finding,), _ = rules.redact([{"body": now["finding"].get("body")}])
+        except RulesError as exc:
+            return "UNREADABLE", f"tip {fid}: coord's body could not be redacted to compare it ({exc})"
+        body_sha = body_digest(finding)
     differ = [name for name, same in (
         ("created_at", same_instant(now["finding"].get("created_at"), recorded.get("created_at"))),
-        ("body sha256", now.get("body_sha256") == then.get("body_sha256"))) if not same]
+        ("body sha256", body_sha == then.get("body_sha256"))) if not same]
     if differ:
         return "FAIL", f"tip {fid}: {', '.join(differ)} DIFFER from the snapshot's row"
     return "PASS", f"tip {fid}: served by its id; created_at and body sha256 match"
@@ -4439,6 +4835,12 @@ def git_said(proc: subprocess.CompletedProcess) -> str:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    with contextlib.ExitStack() as held:
+        return verify_published(args, held)
+
+
+def verify_published(args: argparse.Namespace, held: contextlib.ExitStack) -> int:
+    """verify; `held` closes the redaction rules it loads, if any."""
     base = f"ledgers/horizon/snapshots/{args.date}"
     if args.pinned_read is None:
         args.pinned_read = default_pinned_read(args.root)
@@ -4574,8 +4976,51 @@ def cmd_verify(args: argparse.Namespace) -> int:
             results.append(("UNREADABLE", problem))
             return report(results)
         schema = manifest["schema"]
-        entry_results, decoded = check_entries(files, lambda path: read(f"{base}/{path}"), schema)
+        rules, unredacted = None, True  # whether tips are compared with coord's bodies as they are
+        published_files = {"manifest.json": manifest_bytes}
+        if schema == SCHEMA or "redaction" in manifest:
+            unredacted = False
+            if (problem := redaction_problem(manifest)) is not None:
+                check(False, problem)
+            else:
+                redaction = manifest["redaction"]
+                rules, why = load_rules(args.pinned_read, args.root, redaction["commit"])
+                if rules is None:
+                    results.append(("UNREADABLE", f"the rules the snapshot was redacted by cannot be applied: {why}"))
+                else:
+                    held.callback(rules.close)
+                    check((rules.scanner_sha, rules.allowlist_sha)
+                          == (redaction["scanner"]["sha256"], redaction["allowlist"]["sha256"]),
+                          f"redaction rules {RULES_REPO} at {rules.commit[:12]}: {SCANNER_PATH} sha256 {rules.scanner_sha}, "
+                          f"{ALLOWLIST_PATH} {rules.allowlist_sha}; the manifest names "
+                          f"{redaction['scanner']['sha256']} and {redaction['allowlist']['sha256']}")
+                if "procedure" in redaction:
+                    by = redaction["procedure"]
+                    if not args.evals_root:
+                        results.append(("UNREADABLE", f"the snapshot was rewritten by {PROCEDURE_PATH} at {EVALS_REPO} "
+                                                      f"{by['commit']}: give --evals-root to read it"))
+                    elif (data := read(PROCEDURE_PATH, by["commit"], args.evals_root)) is not None:
+                        check(sha256(data) == by["sha256"],
+                              f"redaction procedure {EVALS_REPO} {PROCEDURE_PATH} at {by['commit'][:12]} sha256 "
+                              f"{sha256(data)}; the manifest names {by['sha256']}")
+
+        def load(path: str) -> bytes | None:
+            data = read(f"{base}/{path}")
+            if data is not None:
+                published_files[path] = data
+            return data
+
+        entry_results, decoded = check_entries(files, load, schema)
         results.extend(entry_results)
+        if rules is not None:
+            try:
+                refused = {path: n for path, data in published_files.items()
+                           if (n := rules.refused(data, f"{base}/{path}"))}
+                check(not refused, f"the personal data scan at {rules.commit[:12]} refuses "
+                      + (", ".join(f"{n} address(es) in {path}" for path, n in sorted(refused.items())) if refused
+                         else f"no address in the {len(published_files)} published files"))
+            except RulesError as exc:
+                results.append(("UNREADABLE", f"the published files could not be scanned for addresses: {exc}"))
         recomputed, state_why = snapshot_state(files, manifest.get("limit_units"), decoded,
                                                manifest.get("coord_build"), schema)
         check(recomputed == manifest.get("state") == "complete",
@@ -4635,14 +5080,190 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return report(results)
     coord = Coord(cred, COORD)
     tips = sampled.get("tips")
-    if tips is not None:
+    if tips is not None and rules is None and not unredacted:
+        results.append(("UNREADABLE", "tips: coord's bodies cannot be compared with redacted ones without the rules "
+                                      "that redacted them"))
+    elif tips is not None:
         results.extend(compare_sample(stable_sample(sorted(tips), len(tips), manifest_sha),
-                                      lambda fid: compare_tip(coord, fid, tips[fid]), "tips"))
+                                      lambda fid: compare_tip(coord, fid, tips[fid], rules), "tips"))
     units = sampled.get("work-units")
     if units is not None:
         results.extend(compare_sample(stable_sample(sorted(units), len(units), manifest_sha),
                                       lambda slug: compare_unit(coord, slug, units[slug]), "work-units"))
     return report(results)
+
+
+# ── redact and scan ─────────────────────────────────────────────────────────
+
+
+def redact_target_problem(args: argparse.Namespace, sha: str, status: bytes) -> tuple[re.Match[str] | None, str]:
+    """(the STATUS line of the snapshot to rewrite, ""), or (None, why it may not be): --status-in must be the
+    STATUS.md at --ref, its chain must verify there, and --date must be its newest snapshot, since a later one's prev
+    names the hash the rewrite replaces."""
+    state, at_ref = pinned_cat(args.pinned_read, args.root, sha, STATUS_PATH, os.path.join(args.scratch, "STATUS.md"))
+    if at_ref is None:
+        return None, f"{STATUS_PATH} is {state} at {args.ref} ({sha})"
+    if at_ref != status:
+        return None, f"{args.status_in} is not {STATUS_PATH} as {args.ref} ({sha}) holds it"
+    lines = [m for m in (SNAPSHOT_LINE_RE.match(line) for line in status_lines(status.decode("utf-8"))) if m]
+    if not lines or lines[-1].group(1) != args.date:
+        return None, (f"--date {args.date} is not the newest snapshot STATUS.md names "
+                      f"({lines[-1].group(1) if lines else 'none'}): a later snapshot's prev names the hash a rewrite "
+                      "would replace")
+    broken = [what for holds, what in chain_links(lines) if not holds] or published_chain_problems(args, lines)
+    if broken:
+        return None, f"the chain STATUS.md holds does not verify: {broken[0]}"
+    return lines[-1], ""
+
+
+def redacted_snapshot(manifest: dict, manifest_sha: str, raw: dict[str, bytes], rules: Rules,
+                      procedure: dict) -> dict[str, bytes]:
+    """The published snapshot's files as redacted, its manifest among them. A file no string of which changed keeps its
+    bytes. ValueError when the snapshot does not match its own manifest, or the redacted one would not."""
+    schema = manifest["schema"]
+    results, decoded = check_entries(manifest["files"], raw.get, schema)
+    bad = [line for verdict, line in results if verdict != "PASS"] + [
+        f"{e['path']} cannot be read" for e in manifest["files"].values()
+        if isinstance(e, dict) and e.get("path") and e["path"] not in raw]
+    if bad:
+        raise ValueError(f"the published snapshot does not match its manifest: {bad[0]}")
+    out: dict[str, bytes] = {}
+    files, counts = dict(manifest["files"]), {}
+    for name, rows in decoded.items():
+        path = files[name]["path"]
+        new_rows, counts[path] = redacted_rows(rules, name, rows)
+        if new_rows is rows:
+            out[path] = raw[path]
+            continue
+        plain = source_bytes(name, new_rows)
+        out[path] = gzip_n(plain)
+        files[name] = {**files[name], **{f"detail_{k}": v for k, v in recounted(name, new_rows).items()},
+                       "sha256": sha256(plain), "sha256_gz": sha256(out[path]), "bytes": len(plain),
+                       "bytes_gz": len(out[path])}
+        decoded[name] = new_rows
+    (new,), counts["manifest.json"] = rules.redact([{**manifest, "files": files}])
+    new["redaction"] = {**rules.record(counts), "procedure": procedure, "seed_manifest_sha256": manifest_sha}
+    results, decoded = check_entries(new["files"], out.get, schema)
+    state, reasons = snapshot_state(new["files"], new.get("limit_units"), decoded, new.get("coord_build"), schema)
+    bad = [line for verdict, line in results if verdict != "PASS"]
+    if state != new.get("state"):
+        bad.append(f"its state is recomputed as {state}")
+    if (why := state_reasons_problem(reasons, new.get("state_reasons"))) is not None:
+        bad.append(why)
+    if bad:
+        raise ValueError(f"the redacted snapshot does not match its manifest: {bad[0]}")
+    if (problem := redaction_problem(new)) is not None:
+        raise ValueError(problem)
+    out["manifest.json"] = manifest_text(new)
+    base = f"ledgers/horizon/snapshots/{manifest['date']}"
+    for path, data in out.items():
+        if refused := rules.refused(data, f"{base}/{path}"):
+            raise ValueError(f"the personal data scan refuses {refused} address(es) in the redacted {path}")
+    return out
+
+
+def cmd_redact(args: argparse.Namespace) -> int:
+    """Rewrite the newest published snapshot with its addresses replaced: its files and manifest under --out, and its
+    STATUS.md line. It reads --root at --ref and nothing from coord; publishing is the caller's."""
+    if not DATE_RE.match(args.date) or os.path.basename(os.path.normpath(args.out)) != args.date:
+        log(f"refused: --date {args.date!r} is not YYYY-MM-DD, or --out {args.out} is not named by it")
+        return 2
+    if not re.fullmatch(r"[0-9a-f]{40}", args.procedure_commit):
+        log(f"refused: --procedure-commit {args.procedure_commit[:60]!r} is not a 40-hex commit")
+        return 2
+    args.pinned_read = args.pinned_read or default_pinned_read(args.root)
+    with open(os.path.abspath(__file__), "rb") as fh:
+        running = fh.read()
+    if (problem := procedure_problem(args, running)) is not None:
+        log(f"refused: {problem}")
+        return 2
+    sha, why = resolve_ref(args.pinned_read, args.root, args.ref)
+    if sha is None:
+        log(f"refused: {why}")
+        return 2
+    rules, why = load_rules(args.pinned_read, args.root, args.rules_ref or sha)
+    if rules is None:
+        log(f"refused: the personal data scan's rules cannot be applied ({why})")
+        return 2
+    base = f"ledgers/horizon/snapshots/{args.date}"
+    with contextlib.closing(rules), tempfile.TemporaryDirectory() as args.scratch:
+        try:
+            with open(args.status_in, "rb") as fh:
+                status = fh.read()
+            line, why = redact_target_problem(args, sha, status)
+            if line is None:
+                raise ValueError(why)
+
+            def read(name: str) -> bytes:
+                state, data = pinned_cat(args.pinned_read, args.root, sha, f"{base}/{name}",
+                                         os.path.join(args.scratch, "file"))
+                if data is None:
+                    raise ValueError(f"{base}/{name} is {state} at {args.ref} ({sha})")
+                return data
+
+            manifest_bytes = read("manifest.json")
+            manifest = parse_manifest(manifest_bytes)
+            if manifest is None:
+                raise ValueError(f"{base}/manifest.json is not a snapshot manifest")
+            # A LEGACY_SCHEMA snapshot's procedure is found by the commit that last wrote its manifest, which a
+            # rewrite would change.
+            if (problem := schema_problem(manifest, EVALS_SCHEMAS)) is not None:
+                raise ValueError(problem)
+            if "redaction" in manifest:
+                raise ValueError(f"the {args.date} snapshot already records a redaction: its bodies are numbered by "
+                                 "the rules it names, and verify could not reproduce a second pass over them")
+            raw = {name: read(name) for name in sorted({e["path"] for n, e in manifest["files"].items()
+                                                        if isinstance(e, dict) and e.get("path") == source_file(n)})}
+            out = redacted_snapshot(manifest, sha256(manifest_bytes), raw, rules, {
+                "repo": EVALS_REPO, "commit": args.procedure_commit, "path": PROCEDURE_PATH, "sha256": sha256(running)})
+            counts = parse_manifest(out["manifest.json"])["redaction"]["files"]  # type: ignore[index]
+            if not any(c["changed"] for c in counts.values()):
+                raise ValueError(f"the {args.date} snapshot holds no address the scan at {rules.commit} refuses")
+            new_sha = sha256(out["manifest.json"])
+            text = [each.replace(f"manifest={line.group(2)}", f"manifest={new_sha}") if each == line.string else each
+                    for each in status_lines(status.decode("utf-8"))]
+            n = sum(1 for each in text if SNAPSHOT_LINE_RE.match(each))
+            text = [f"chain: {n} snapshots, verified {now_iso()}" if each.startswith("chain: ") else each
+                    for each in text]
+            os.makedirs(args.out, exist_ok=True)
+            if os.listdir(args.out):
+                raise ValueError(f"--out {args.out} is not empty")
+            for name, data in out.items():
+                with open(os.path.join(args.out, name), "wb") as fh:
+                    fh.write(data)
+            with open(args.status_out, "w", encoding="utf-8", newline="\n") as fh_out:
+                fh_out.write("\n".join(text) + "\n")
+        except (OSError, ValueError, RulesError) as exc:
+            log(f"refused: {exc}")
+            return 2
+    print(json.dumps({"date": args.date, "replaces": line.group(2), "manifest_sha256": new_sha,
+                      "rules_commit": rules.commit, "redacted": counts}, sort_keys=True))
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Whether the personal data scan at --ref passes each file about to be published. 0 when it passes them all, 1
+    when it refuses one, 2 when the rules or a file cannot be read. It names paths and counts, never an address."""
+    rules, why = load_rules(args.pinned_read or default_pinned_read(args.root), args.root, args.ref)
+    if rules is None:
+        print(f"UNREADABLE the personal data scan's rules cannot be applied: {why}")
+        return 2
+    worst = 0
+    with contextlib.closing(rules):
+        for item in args.file:
+            path, _, source = item.partition("=")
+            try:
+                with open(source, "rb") as fh:
+                    refused = rules.refused(fh.read(), path)
+            except (OSError, RulesError) as exc:
+                print(f"UNREADABLE {path}: {type(exc).__name__}")
+                return 2
+            if refused:
+                print(f"REFUSED {path}: {refused} address(es)")
+                worst = 1
+    if not worst:
+        print(f"PASS {len(args.file)} file(s) under the rules at {rules.commit}")
+    return worst
 
 
 def main() -> int:
@@ -4658,6 +5279,10 @@ def main() -> int:
                        "snapshot STATUS.md names on --prev-ref")
     group.add_argument("--prev-dir", help="the previous snapshot's directory (its manifest.json and tips)")
     take.add_argument("--prev-ref", default="refs/remotes/origin/main")
+    take.add_argument("--rules-root", default=None,
+                      help=f"the qontinui-dev-notes checkout whose {SCANNER_PATH} and {ALLOWLIST_PATH} say which "
+                           "addresses to redact (default: --prev-root); take stops before any read without them")
+    take.add_argument("--rules-ref", default=None, help="the ref they are read at (default: --prev-ref)")
     take.add_argument("--pinned-read", default=None,
                       help="default: qontinui-claude-config/scripts/lib/pinned-read.sh beside --prev-root")
     take.add_argument("--workers", type=int, default=8)
@@ -4704,7 +5329,29 @@ def main() -> int:
                         help=f"a {EVALS_REPO} checkout holding the commit a {SCHEMA} manifest's procedure names "
                              "(fetched; any branch): verify reads the procedure there. Without it such a snapshot's "
                              "procedure is UNREADABLE")
+    redact = sub.add_parser("redact", help="rewrite the newest published snapshot with its e-mail addresses replaced")
+    redact.add_argument("--root", required=True, help="a qontinui-dev-notes checkout, fetched")
+    redact.add_argument("--ref", default="refs/remotes/origin/main")
+    redact.add_argument("--date", required=True, help="the snapshot's date: the newest STATUS.md names")
+    redact.add_argument("--out", required=True, help="an empty or absent directory named by --date")
+    redact.add_argument("--status-in", required=True, help="the STATUS.md read at --ref")
+    redact.add_argument("--status-out", required=True)
+    redact.add_argument("--rules-ref", default=None, help="the --root ref the scan's rules are read at (default: --ref)")
+    redact.add_argument("--procedure-commit", required=True, help=f"the 40-hex {EVALS_REPO} commit this file is of")
+    redact.add_argument("--evals-root", required=True, help="a clean checkout at --procedure-commit, as for take")
+    redact.add_argument("--pinned-read", default=None)
+    redact.set_defaults(prev_root=None)
+    scan = sub.add_parser("scan", help="whether qontinui-dev-notes' personal data scan passes files to be published")
+    scan.add_argument("--root", required=True, help="a qontinui-dev-notes checkout, fetched")
+    scan.add_argument("--ref", default="refs/remotes/origin/main")
+    scan.add_argument("--pinned-read", default=None)
+    scan.add_argument("--file", action="append", required=True, metavar="PATH=SOURCE",
+                      help="the path a file will be published at, and where its bytes are now")
     args = parser.parse_args()
+    if args.cmd == "redact":
+        return cmd_redact(args)
+    if args.cmd == "scan":
+        return cmd_scan(args)
     if args.cmd == "take":
         return cmd_take(args)
     if args.cmd == "status":

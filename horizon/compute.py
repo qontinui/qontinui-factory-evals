@@ -244,12 +244,22 @@ def status_snapshot(snaps: list[Snapshot], authored: datetime) -> Snapshot:
     return snaps[-1]
 
 
-PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9", "horizon-snapshot/10")  # one edges row per ended unit
+# one edges row per ended unit
+PER_UNIT_EDGES_SCHEMAS = ("horizon-snapshot/9", "horizon-snapshot/10", "horizon-snapshot/11")
 PER_EDGE_SCHEMAS = (None, "horizon-snapshot/8")  # one row per edge (no manifest schema: a hand-built fixture)
 
 
 class UnknownSchema(ValueError):
     """A snapshot whose manifest names a schema this script does not know how to read."""
+
+
+def interval_seed(s: Snapshot) -> int:
+    """What the bootstrap intervals are drawn from: the snapshot's manifest sha256. A snapshot `weekly/snapshot.py
+    redact` rewrote after it was published has another one, and records the hash it replaced, so its table still
+    reproduces the intervals published from it."""
+    redaction = s.manifest.get("redaction")
+    seed = redaction.get("seed_manifest_sha256") if isinstance(redaction, dict) else None
+    return int(seed if seed is not None else s.manifest_sha256, 16)
 
 
 def per_unit_edges(s: Snapshot) -> bool:
@@ -951,7 +961,7 @@ def build(snapshots_dir: Path, date: str, script_commit: str, pins: dict | None)
     for u in j["judged"]:
         by_cohort[u["cohort"]].append(u)
 
-    rng = random.Random(int(cur.manifest_sha256, 16))
+    rng = random.Random(interval_seed(cur))
     cohorts = {}
     floor_share = thresholds["verification"]["coverage_floor_share"]
     floor_n = thresholds["verification"]["coverage_floor_min_verdicts"]

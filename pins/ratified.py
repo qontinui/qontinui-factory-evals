@@ -427,7 +427,7 @@ def live_reads(status_path: Path, coord: str, owner: dict, coord_revive: str | N
     """
     reads = {"owner_tenant": None, "documents": {}, "questions": []}
     blank = {"transport": "remote_mcp", "url": coord + "/mcp", "reads_sent": 0, "reads_answered": 0,
-             "fallback_reads": 0, "answered": False, "failures": []}
+             "fallback_reads": 0, "retries": 0, "answered": False, "failures": []}
     state, tenant = owner.get("state"), owner.get("tenant")
     if state != "proven" or not tenant or not UUID.match(tenant):
         note = f": {owner['note']}" if owner.get("note") else ""

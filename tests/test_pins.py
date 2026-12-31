@@ -317,6 +317,8 @@ def test_an_unproven_owner_sends_nothing(tmp_path, coord):
     assert "NO DOOR ANSWERED" in p.stdout
     assert pins["door"]["answered"] is False and "CTC_STATE=refuted: 404 for every binding" in pins["door"]["reason"]
     assert pins["state"] == ratified.UNKNOWN and pins["owner_tenant"] is None
+    # the same fields as a door that sent reads, so a reader of pins.json need not tell the two apart
+    assert set(pins["door"]) == set(ratified.McpDoor(c.url, BEARER, TENANT).report())
 
 
 def test_a_bearer_for_another_tenant_sends_nothing(tmp_path, coord):

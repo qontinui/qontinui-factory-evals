@@ -97,3 +97,39 @@ def test_a_redaction_field_names_its_rules_and_every_file():
     # A rewritten snapshot names both the procedure that rewrote it and the hash it replaced.
     assert "seed_manifest_sha256" in str(snap.redaction_problem(manifest(procedure=procedure)))
     assert "procedure" in str(snap.redaction_problem(manifest(seed_manifest_sha256="d" * 64)))
+
+
+RULES = (REPO / "tests" / "scanner_stub.py").read_bytes()
+
+
+@pytest.mark.parametrize("child, said", [
+    ("import time; time.sleep(60)", "gave none in"),
+    ("print('{\"refused\": 1', end='')", "ended without an answer"),
+    ("print('{\"refused\": 1')", "not one"),
+    ("print('[1]')", "not one"),
+    ("print('{\"values\": []}')", "not one"),
+    ("print('{\"error\": \"KeyError\"}')", "raised KeyError"),
+])
+def test_a_process_that_does_not_answer_is_a_rules_error(monkeypatch, tmp_path, child, said):
+    monkeypatch.setattr(snap, "RULES_CHILD", child)
+    monkeypatch.setattr(snap, "ANSWER_SECONDS", 0.5 if "sleep" in child else 30)
+    rules = snap.Rules("a" * 40, RULES, b"")
+    try:
+        with pytest.raises(snap.RulesError, match=said):
+            rules.answer("refused")
+    finally:
+        rules.close()
+
+
+def test_a_slug_that_changed_changes_the_digest_of_the_walks_that_served_it():
+    rows = [{"slug": f"ask-{A}"}, {"slug": "other"}]
+    was = snap.slug_digest(rows)
+    entry = {"detail_slugs_sha256": was, "detail_reconciliation": [
+        {"attempt": 1, "walks": [{"walked": 1, "slugs_sha256": "e" * 64}]},
+        {"attempt": 2, "walks": [{"walked": 2, "slugs_sha256": was}, {"walked": 2, "slugs_sha256": was}]}]}
+    after = redact(rows)[0]
+    fields = snap.restated("work-units", entry, after)
+    now = snap.slug_digest(after)
+    assert now != was and fields["detail_slugs_sha256"] == now
+    assert [[w["slugs_sha256"] for w in a["walks"]] for a in fields["detail_reconciliation"]] == [[None], [now, now]]
+    assert "detail_reconciliation" not in snap.restated("work-units", entry, rows)

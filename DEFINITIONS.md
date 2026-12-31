@@ -357,7 +357,9 @@ published as of its reading.
     "> <max> phases".
   - The interval is a percentile bootstrap over units:
     `intervals.bootstrap_resamples` draws from
-    `random.Random(int(<snapshot manifest sha256>, 16))`. Its bounds are the
+    `random.Random(int(<snapshot manifest sha256>, 16))`. A snapshot rewritten
+    to remove personal data keeps the draws of the one it replaced: the hash
+    is then the `seed_manifest_sha256` of its manifest's `redaction`. Its bounds are the
     draws ranked `ceil(B * (1 - intervals.confidence) / 2)` and
     `ceil(B * (1 + intervals.confidence) / 2)` in ascending order, where `B`
     is the number of draws. A draw that reads "no crossing" sorts above every

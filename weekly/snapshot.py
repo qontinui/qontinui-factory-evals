@@ -66,9 +66,10 @@ and replaces each string the script refuses, object names too, before a row is
 serialised: each address by [EMAIL-<n>], numbered within the string; when the string is
 still refused, every address in it, allowed ones too; when it still is, the whole string by
 [REDACTED-STRING]. Every hash and count describes the redacted bytes, a tip's body_sha256
-and the work-units walks' slug digests among them, so no digest of an address is published. Each file written is then scanned: one
-still refused is not kept and its source is UNKNOWN, and a manifest still refused is not
-written. The manifest's `redaction` records the commit, the two files' sha256 and how many
+and the work-units walks' slug digests among them, so no digest of an address is published.
+Each file written is then scanned: one still refused, or not read whole by the scanner, is
+not kept and its source is UNKNOWN (as work-units is when two slugs redact to one), and a
+manifest still refused is not written. The manifest's `redaction` records the commit, the two files' sha256 and how many
 strings of each file changed and were withheld. verify requires the field from
 horizon-snapshot/11 and that commit in --ref's history (rules no published ref ever held are not
 qontinui-dev-notes' rules), reads the same rules there off --root, scans every file, and redacts coord's body of each sampled tip by them before comparing it.
@@ -3030,8 +3031,10 @@ def redact_value(scan: Any, allow: set[str], value: Any, counts: dict[str, int])
 
 def refused_in(scan: Any, allow: set[str], data: bytes, path: str) -> int:
     """How many addresses the scanner refuses in a file's bytes, read as it reads the blob published at `path`."""
-    tally = scan.Tally(allow, 0)
-    scan.read_blob(tally, scan.Coverage(), data, path, None, scan.decompress_cap())
+    tally, coverage = scan.Tally(allow, 0), scan.Coverage()
+    scan.read_blob(tally, coverage, data, path, None, scan.decompress_cap())
+    if coverage.binary or coverage.members_not_read:
+        raise ValueError("the scanner did not read the whole file, so it refused nothing it did not see")
     return len(tally.third_party)
 
 
@@ -4596,6 +4599,15 @@ def own_git(root: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, check=False, env=git_read_env())
 
 
+def rules_history(root: str, commit: str, sha: str) -> tuple[bool | None, str]:
+    """(whether the rules' commit is in the history of `sha`, why not), or (None, why git did not say)."""
+    known = own_git(root, "merge-base", "--is-ancestor", commit, sha)
+    if known.returncode in (0, 1):
+        return known.returncode == 0, (f"{commit[:12]} is not in the history of {sha[:12]}: {RULES_REPO} never "
+                                       "published those rules there")
+    return None, f"git merge-base, asked whether {sha[:12]} holds the commit, failed: {git_said(known)}"
+
+
 def pinned_cat(pinned_read: str, root: str, ref: str, path: str, dest: str) -> tuple[str, bytes | None]:
     """(state, bytes): FOUND with the bytes, else MISSING_AT_REF (a measured absence) or UNKNOWN."""
     rc = subprocess.run(["bash", pinned_read, "--root", root, "cat", ref, path, "--save", dest],
@@ -4980,14 +4992,11 @@ def verify_published(args: argparse.Namespace, held: contextlib.ExitStack) -> in
                 check(False, problem)
             else:
                 redaction = manifest["redaction"]
-                known = own_git(args.root, "merge-base", "--is-ancestor", redaction["commit"], pinned)
-                if known.returncode == 1:
-                    check(False, f"redaction rules {RULES_REPO} at {redaction['commit'][:12]}, which is not in the "
-                                 f"history of {pinned[:12]}: that repository never published them, so they are not run")
+                known, why = rules_history(args.root, redaction["commit"], pinned)
+                if known is False:
+                    check(False, f"redaction rules {why}, so they are not run")
                 else:
-                    if known.returncode != 0:
-                        why = f"git merge-base, asked whether {pinned[:12]} holds the commit, failed: {git_said(known)}"
-                    else:
+                    if known:
                         rules, why = load_rules(args.pinned_read, args.root, redaction["commit"])
                     if rules is None:
                         results.append(("UNREADABLE", f"the rules the snapshot was redacted by cannot be applied: {why}"))
@@ -5007,7 +5016,18 @@ def verify_published(args: argparse.Namespace, held: contextlib.ExitStack) -> in
                         check(sha256(data) == by["sha256"],
                               f"redaction procedure {EVALS_REPO} {PROCEDURE_PATH} at {by['commit'][:12]} sha256 "
                               f"{sha256(data)}; the manifest names {by['sha256']}")
-
+                    # The seed is the hash of the manifest that was replaced, so the history holds that manifest.
+                    seed, path = redaction["seed_manifest_sha256"], f"{base}/manifest.json"
+                    wrote = own_git(args.root, "log", "--no-follow", "--root", "--no-show-signature", "--format=%H",
+                                    "--diff-filter=AM", pinned, "--", path)
+                    if wrote.returncode != 0:
+                        results.append(("UNREADABLE", f"git log, asked for the commits that wrote {path}, failed: "
+                                                      f"{git_said(wrote)}"))
+                    else:
+                        held_then = (read(path, commit) for commit in wrote.stdout.split())
+                        check(any(data is not None and sha256(data) == seed for data in held_then),
+                              f"redaction seed_manifest_sha256 {seed}; it must be the sha256 of a manifest.json that "
+                              f"{pinned[:12]}'s history published for {args.date}")
         else:
             results.append(("NOTE", f"a {schema} snapshot without a redaction field: it predates redaction, and its "
                                     "files were not scanned for addresses"))
@@ -5193,6 +5213,11 @@ def cmd_redact(args: argparse.Namespace) -> int:
     rules, why = load_rules(args.pinned_read, args.root, args.rules_ref or sha)
     if rules is None:
         log(f"refused: the personal data scan's rules cannot be applied ({why})")
+        return 2
+    known, why = rules_history(args.root, rules.commit, sha)
+    if not known:
+        rules.close()
+        log(f"refused: verify could not accept the rewritten snapshot ({why})")
         return 2
     base = f"ledgers/horizon/snapshots/{args.date}"
     with contextlib.closing(rules), tempfile.TemporaryDirectory() as args.scratch:

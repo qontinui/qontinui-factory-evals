@@ -133,3 +133,35 @@ def test_a_slug_that_changed_changes_the_digest_of_the_walks_that_served_it():
     assert now != was and fields["detail_slugs_sha256"] == now
     assert [[w["slugs_sha256"] for w in a["walks"]] for a in fields["detail_reconciliation"]] == [[None], [now, now]]
     assert "detail_reconciliation" not in snap.restated("work-units", entry, rows)
+
+
+def test_a_write_the_process_never_reads_ends_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(snap, "RULES_CHILD", "import time; time.sleep(60)")
+    monkeypatch.setattr(snap, "ANSWER_SECONDS", 0.5)
+    rules = snap.Rules("a" * 40, RULES, b"")
+    try:
+        with pytest.raises(snap.RulesError, match="process is gone"):
+            rules.ask({"values": ["x" * 4_000_000]}, "values")
+    finally:
+        rules.close()
+
+
+def test_the_process_is_given_no_variable_that_could_hold_a_credential(monkeypatch):
+    monkeypatch.setenv("COORD_DEVICE_JWT", "a-made-up-token")
+    monkeypatch.setattr(snap, "RULES_CHILD", "import json, os; print(json.dumps({'env': sorted(os.environ)}))")
+    rules = snap.Rules("a" * 40, RULES, b"")
+    try:
+        held = set(rules.answer("env")["env"])
+    finally:
+        rules.close()
+    assert held <= {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SYSTEMROOT"}
+
+
+def test_a_file_the_scanner_did_not_read_is_not_one_it_passed():
+    unread = SimpleNamespace(**{**vars(scan), "Coverage": lambda: SimpleNamespace(binary=1, members_not_read=0)})
+    with pytest.raises(ValueError, match="did not read the whole file"):
+        snap.refused_in(unread, ALLOW, b"text", "f.bin")
+
+
+def test_a_unit_whose_slug_was_redacted_is_not_asked_for():
+    assert snap.compare_redacted_unit(None, "u3 [EMAIL-1]", {})[0] == "NOTE"

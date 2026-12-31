@@ -28,7 +28,7 @@ FIXES = REPO / "tests" / "snapshot_fixes.py"
 LEDGER = REPO / "tests" / "snapshot_ledger.py"
 # The checks each suite holds today. A run printing fewer PASS lines stopped early or lost checks; raise these when
 # checks are added.
-FIXES_MIN_PASS = 524
+FIXES_MIN_PASS = 529
 LEDGER_MIN_PASS = 25
 SUITE_TIMEOUT_S = 900
 

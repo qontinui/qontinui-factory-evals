@@ -54,7 +54,7 @@ def decompress_cap():
 
 
 class Coverage:
-    pass
+    binary = members_not_read = 0
 
 
 class Tally:

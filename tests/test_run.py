@@ -137,6 +137,9 @@ if cmd == "status":
               f"{os.environ['FAKE_CHAIN_STAMP']}"]
     Path(opt["--status-out"]).write_text("\n".join(lines) + "\n")
     sys.exit(int(os.environ.get("FAKE_STATUS_EXIT", "0")))
+if cmd == "scan":
+    print("scanned")
+    sys.exit(int(os.environ.get("FAKE_SCAN_EXIT", "0")))
 sys.exit(2)
 '''
 
@@ -776,6 +779,7 @@ def test_every_child_argv_parses_under_the_real_parser(world, monkeypatch):
     argvs = {
         "take": ("weekly.snapshot", json.loads((world["log"] / "argv-take.json").read_text())),
         "status": ("weekly.snapshot", json.loads((world["log"] / "argv-status.json").read_text())),
+        "scan": ("weekly.snapshot", json.loads((world["log"] / "argv-scan.json").read_text())),
         "pins": ("pins.ratified", json.loads((world["log"] / "argv-pins.json").read_text())),
         "compute": ("horizon.compute", json.loads((world["log"] / "argv-compute.json").read_text())),
         "owed": ("labels.owed", json.loads((world["log"] / "argv-owed.json").read_text())),
@@ -805,6 +809,27 @@ def test_every_child_argv_parses_under_the_real_parser(world, monkeypatch):
             pytest.fail(f"{current}: the real {module} parser refused {argv}: exit {exc.code}")
         assert current in parsed, f"{current}: {module}.main returned before parsing"
     assert parsed["take"].cmd == "take" and parsed["status"].cmd == "status"
+
+
+def test_every_file_the_plan_puts_and_its_message_are_scanned_for_addresses(world):
+    p = run(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    argv = json.loads((world["log"] / "argv-scan.json").read_text())
+    scanned = {argv[i + 1] for i, a in enumerate(argv) if a == "--file"}
+    command = json.loads((world["scratch"] / "run.json").read_text())["publish"]["command"]
+    puts = {command[i + 1] for i, a in enumerate(command) if a == "--put"}
+    message = command[command.index("--message-file") + 1]
+    assert len(puts) > 5 and scanned == puts | {f"commit-message.txt={message}"}
+    assert argv[argv.index("--ref") + 1] == json.loads((world["log"] / "took").read_text())["prev_ref"]
+
+
+@pytest.mark.parametrize("code, said", [("1", "refuses an e-mail address"), ("2", "did not run (exit 2)")])
+def test_no_plan_is_printed_when_the_scan_does_not_pass(world, code, said):
+    p = run(world, FAKE_SCAN_EXIT=code)
+    assert p.returncode == 13, p.stdout + p.stderr
+    assert last_line(p).startswith("RUN: STOPPED addresses") and said in last_line(p)
+    assert "plumbing-push.sh" not in p.stdout
+    assert json.loads((world["scratch"] / "run.json").read_text())["publish"] is None
 
 
 # --- the labels (plan Phase 7) ----------------------------------------------------------------------------------

@@ -109,7 +109,9 @@ are used where they are, never vendored). The run:
     reuses a whole pair (the series names operator-inputs.json's sha256)
     rather than reading coord again; a table-only resume whose pair is already
     at origin/main keeps the scratch pair when it is the published one.
- 5. prints, without running them, the plumbing-push.sh command that publishes
+ 5. runs `snapshot.py scan` at R over every file the plan would put and its
+    commit message (exit 13 when the personal data scan refuses one), then
+    prints, without running them, the plumbing-push.sh command that publishes
     STATUS.md (based on the blob read at R, with the `table:` line appended as
     `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`, and
     after it, when the owed check ran, `owed: <date> sha256=<owed file sha256>
@@ -136,7 +138,7 @@ DECISION (plan Phase 7): the owed file is bound to its week by the STATUS.md
 `owed:` line, which names the snapshot manifest's sha256 beside the file's own.
 It is deliberately NOT added to the snapshot manifest: the owed reads are made
 after the take, from a later coord, and putting them in the manifest would bump
-horizon-snapshot/10 and the recount rules of `status` and `verify`. A table-only
+the snapshot schema and the recount rules of `status` and `verify`. A table-only
 resume whose owed file is already at origin/main publishes neither it nor its
 line again.
 
@@ -228,6 +230,9 @@ EXIT CODES (every exit path ends with one `RUN: ...` line)
    11  RUN: ok until=<stage>   a probe run stopped where --until asked
    12  RUN: UNKNOWN resume verify   --resume found the snapshot at origin/main and `snapshot.py verify` did not pass
                            it; nothing is printed to publish
+   13  RUN: STOPPED addresses   qontinui-dev-notes' personal data scan refuses an e-mail address in a file the plan
+                           would publish (or could not be run); no publish plan. The snapshot itself is redacted by
+                           take, so the address is in a table, recall, owed or touch file, or the message
 
 EACH CALL WHOSE COORD DOOR WRITES WHEN READ
 ===========================================
@@ -388,7 +393,7 @@ CHECK_SECS = 9 * 86400
 EXIT_OK, EXIT_UNKNOWN, EXIT_REFUSED = 0, 1, 2
 EXIT_OWNER_POSTED, EXIT_OWNER_UNPOSTED, EXIT_DEV_NOTES = 3, 4, 5
 EXIT_SUITE, EXIT_TAKE, EXIT_STATUS, EXIT_NO_DOOR, EXIT_TABLE, EXIT_UNTIL = 6, 7, 8, 9, 10, 11
-EXIT_RESUME_VERIFY = 12
+EXIT_RESUME_VERIFY, EXIT_ADDRESSES = 12, 13
 
 # The owner resolution. ctc_owner_tenant is called directly (never inside $(...), whose subshell would lose
 # CTC_STATE). Fields are NUL-delimited: a note may hold any character but NUL. When the owner is not proven and
@@ -1175,6 +1180,22 @@ class Run:
 
     # --- the plan -----------------------------------------------------------------------------------------------
 
+    def scan_puts(self, files: list[tuple[str, Path]]) -> None:
+        """Stop unless qontinui-dev-notes' own personal data scan, at R, passes every file the plan would publish and
+        its commit message. take redacts the snapshot; the table, recall, owed and touch files are made elsewhere."""
+        argv = [self.py, "-I", str(self.evals / "weekly/snapshot.py"), "scan", "--root", str(self.dev_notes), "--ref",
+                self.ref, "--pinned-read", str(self.pinned_read)]
+        for rel, src in files:
+            argv += ["--file", f"{rel}={src}"]
+        p = self.run("scan-publish", argv, capture=True)
+        if p.returncode == 0:
+            return
+        said = str(p.stdout).strip().splitlines()
+        what = ("refuses an e-mail address in a file to publish" if p.returncode == 1
+                else f"did not run (exit {p.returncode})")
+        raise Stop(EXIT_ADDRESSES, f"RUN: STOPPED addresses the personal data scan at {self.ref} {what}; no publish "
+                                   f"plan ({'; '.join(said[:5]) or 'it printed nothing'})", self.tail(p))
+
     def publish_plan(self, table_dir: Path | None, pins: dict | None, *, snapshot: bool = True) -> None:
         """The plumbing-push.sh command. `snapshot=False` (a resume whose snapshot is already at origin/main) leaves
         the snapshot's files out: STATUS.md, then based on its blob at the fresh origin/main, and the table."""
@@ -1252,6 +1273,7 @@ class Run:
         for rel, src, base in puts:
             argv += ["--put", f"{rel}={src}", "--based-on", f"{rel}={base}"]
         files = [{"path": rel, "source": str(src), "based_on": base, "sha256": sha256_file(src)} for rel, src, base in puts]
+        self.scan_puts([*((rel, src) for rel, src, _ in puts), ("commit-message.txt", msg)])
         self.report["publish"] = {"command": argv, "files": files, "table_line": table_line, "owed_line": owed_line,
                                   "touch_line": touch_line, "table_withheld": table_dir is None}
         self.log("\nPUBLISH (not done; run it through gitr, trust only its PUSHED line):")

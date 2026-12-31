@@ -4922,7 +4922,12 @@ def stale_reasons(manifest):
     manifest["state_reasons"].append(f"by {ADDRESS}")
 
 
-for label_r, change_r, rc_want in (("two", two_reasons, 0), ("stale", stale_reasons, 2)):
+def odd_count(manifest):
+    manifest["files"]["intake"]["detail_intake_class_unknown_by_reason"] = {f"held by {ADDRESS}": 1}
+
+
+for label_r, change_r, needle_r in (("two", two_reasons, None), ("stale", stale_reasons, "its state and state_reasons are not"),
+                                    ("count", odd_count, "held by [EMAIL-1]")):
     src_r = os.path.join(TMP, f"reasons-{label_r}", "2026-12-07")
     path_r, repo_r = rewrite_manifest(old_dir, src_r, change_r), rules_repo(f"reasons-repo-{label_r}")
     status_r = write(os.path.join(TMP, f"STATUS.reasons-{label_r}.md"), status_text(path_r))
@@ -4930,9 +4935,9 @@ for label_r, change_r, rc_want in (("two", two_reasons, 0), ("stale", stale_reas
     out_r = os.path.join(TMP, f"reasons-{label_r}-fixed", "2026-12-07")
     os.makedirs(os.path.dirname(out_r))
     rc, _, err = redact(out_r, status_in=status_r, root=repo_r)
-    if rc_want:
-        check(rc == 2 and "its state and state_reasons are not" in err and ADDRESS not in err and not os.path.exists(out_r),
-              f"RD5 redact refuses a snapshot whose reasons are not its entries', naming no address (exit {rc}; "
+    if needle_r:
+        check(rc == 2 and needle_r in err and not names_address(err.encode()) and not os.path.exists(out_r),
+              f"RD5 redact refuses a snapshot that is not its manifest's ({label_r}), naming no address (exit {rc}; "
               f"{err.strip()[-200:]})")
         continue
     said = json.load(open(os.path.join(out_r, "manifest.json"), encoding="utf-8"))["state_reasons"] if rc == 0 else []

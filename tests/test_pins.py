@@ -488,3 +488,4 @@ else touch "$0.asked"; echo '{refused}'; fi
     door = ratified.McpDoor("http://127.0.0.1:9", BEARER, TENANT, coord_revive=str(revive))
     assert door.call("coord_get_answer", {}) == {"ok": 1}
     assert door.retries == 1 and door.failures == []
+    assert door.fallback == 1

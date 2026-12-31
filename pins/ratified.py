@@ -310,9 +310,11 @@ class McpDoor:
     def call(self, tool: str, args: dict):
         """The `structuredContent` of one read, or None (UNKNOWN, never empty)."""
         self.sent += 1
+        fallbacks = self.fallback
         for delay in (*self.RETRY_DELAYS, None):
             answer, retryable = self._call_once(tool, args)
             if not retryable or delay is None:
+                self.fallback = min(self.fallback, fallbacks + 1)  # reads, not attempts
                 return answer
             self.failures.pop()  # asked again: only the last answer is the read's outcome
             self.retries += 1

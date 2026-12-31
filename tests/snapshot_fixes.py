@@ -4750,6 +4750,20 @@ rc, lines = verify(redact_world, unmerged)
 check(rc == 1 and any(x.startswith("FAIL redaction rules") and "not in the history" in x for x in lines),
       f"RD3 rules at a commit the published ref's history does not hold are a FAIL, and are not run (exit {rc})")
 
+for label_r, method in (("the published files could not be scanned", "refused"), ("could not be redacted to compare", "redact")):
+    whole = getattr(snap.Rules, method)
+
+    def gone(self, *a):
+        raise snap.RulesError("the process ended")
+
+    setattr(snap.Rules, method, gone)
+    try:
+        rc, lines = verify(redact_world, red_repo)
+    finally:
+        setattr(snap.Rules, method, whole)
+    check(rc == 2 and any(x.startswith("UNREADABLE") and label_r in x for x in lines),
+          f"RD3 a scanner that ends during verify makes it UNREADABLE: {label_r} (exit {rc})")
+
 # RD4: rules that cannot be read or applied stop take before any read; ones that fail during it leave no manifest
 broken = rules_repo("rules-broken", scanner="import nothing_of_that_name\n")
 blind = rules_repo("rules-blind", scanner=open(SCANNER, encoding="utf-8").read()
@@ -4831,6 +4845,13 @@ moved_lines = [(a, b) for a, b in zip(old_status.splitlines(), fixed_status.spli
 check(len(old_status.splitlines()) == len(fixed_status.splitlines()) and len(moved_lines) == 2
       and moved_lines[0][1] == moved_lines[0][0].replace(old_sha, fixed_sha) and moved_lines[1][1].startswith("chain: 1 "),
       f"RD5 redact changes the snapshot's own STATUS line and the chain line, nothing else ({len(moved_lines)})")
+snap.Rules.refused = lambda self, data, path: 1
+try:
+    rc, _, err = redact(os.path.join(TMP, "unclean", "2026-12-07"))
+finally:
+    snap.Rules.refused = real_refused
+check(rc == 2 and "address(es) in the redacted" in err and not os.path.exists(os.path.join(TMP, "unclean")),
+      f"RD5 a rewrite the scan still refuses is not written (exit {rc})")
 if fixed:
     publish(old_repo, fixed_dir, "2026-12-07", fixed_dir + ".STATUS.md")
 rc, lines = verify(address_world(), old_repo)
@@ -4841,8 +4862,26 @@ every_tip = [snap.compare_tip(address_world().coord_class()(None), r["requested_
 fixed_rules.close()
 check(rc == 0 and any(x.startswith("PASS redaction procedure") for x in lines) and every_tip == ["PASS"] * 6,
       f"RD5 the rewritten snapshot verifies (exit {rc}; {every_tip}; {[x for x in lines if not x.startswith('PASS')][:3]})")
+seedless = os.path.join(TMP, "seedless", "2026-12-07")
+seedless_path = rewrite_manifest(fixed_dir, seedless, lambda m: m["redaction"].update(seed_manifest_sha256="0" * 63 + "7"))
+seed_repo = rules_repo("seed-repo")
+publish(seed_repo, old_dir, "2026-12-07", os.path.join(TMP, "STATUS.old.md"))
+git(seed_repo, "fetch", "-q", old_repo, "main")
+git(seed_repo, "reset", "-q", "--soft", "FETCH_HEAD")
+publish(seed_repo, seedless, "2026-12-07", write(os.path.join(TMP, "STATUS.seed.md"), status_text(seedless_path)))
+rc, lines = verify(address_world(), seed_repo)
+check(rc == 1 and [x.split(";")[0] for x in lines if x.startswith("FAIL")]
+      == ["FAIL redaction seed_manifest_sha256 " + "0" * 63 + "7"],
+      f"RD5 a seed that is no manifest the history published is a FAIL (exit {rc}; "
+      f"{[x for x in lines if x.startswith('FAIL')][:3]})")
 rc, lines = verify(address_world(), old_repo, evals_root=None)
 check(rc == 2 and any("was rewritten by" in x for x in lines), f"RD5 without --evals-root it is UNREADABLE (exit {rc})")
+unmerged_rules = rules_repo("rules-unmerged", scanner=open(SCANNER, encoding="utf-8").read() + "\n")
+git(old_repo, "fetch", "-q", unmerged_rules, "main")  # another repository's rules, as an unmerged branch's are
+elsewhere = git(unmerged_rules, "rev-parse", "HEAD")
+rc, _, err = redact(os.path.join(TMP, "elsewhere", "2026-12-07"), status_in=fixed_dir + ".STATUS.md",
+                    rules_ref=elsewhere)
+check(rc == 2 and "is not in the history of" in err, f"RD5 rules --ref never held are refused (exit {rc}; {err.strip()[-160:]})")
 rc, _, err = redact(os.path.join(TMP, "twice", "2026-12-07"), status_in=fixed_dir + ".STATUS.md")
 check(rc == 2 and "already records a redaction" in err, f"RD5 a second redact is refused (exit {rc}; {err.strip()[-160:]})")
 rc, _, err = redact(os.path.join(TMP, "stale", "2026-12-07"))

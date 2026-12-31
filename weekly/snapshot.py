@@ -61,15 +61,17 @@ Redaction. The rows are published in qontinui-dev-notes, whose personal data sca
 (scripts/personal-data-scan.py and its allowlist) refuses an e-mail address that is not on
 a reserved domain and not on the allowlist, and what coord serves can quote one. So take
 reads that script and its allowlist at one commit of --rules-root, before any other read,
-and stops without them. It runs the script in a child process that is given no credential,
+and stops without them, or when --prev-root is given and --prev-ref's history does not hold
+that commit, whose rules verify would refuse. It runs the script in a child process that is
+given no credential,
 and replaces each string the script refuses, object names too, before a row is
 serialised: each address by [EMAIL-<n>], numbered within the string; when the string is
 still refused, every address in it, allowed ones too; when it still is, the whole string by
 [REDACTED-STRING]. Every hash and count describes the redacted bytes, a tip's body_sha256
 and the work-units walks' slug digests among them, so no digest of an address is published.
 Each file written is then scanned: one still refused, or not read whole by the scanner, is
-not kept and its source is UNKNOWN (as work-units is when two slugs redact to one), and a
-manifest still refused is not written. The manifest's `redaction` records the commit, the two files' sha256 and how many
+not kept and its source is UNKNOWN, and a manifest still refused is not written. A snapshot
+in which two units' slugs redact to one is UNKNOWN, its work-units entry unchanged. The manifest's `redaction` records the commit, the two files' sha256 and how many
 strings of each file changed and were withheld. verify requires the field from
 horizon-snapshot/11 and that commit in --ref's history (rules no published ref ever held are not
 qontinui-dev-notes' rules), reads the same rules there off --root, scans every file, and redacts coord's body of each sampled tip by them before comparing it.
@@ -3752,6 +3754,14 @@ def cmd_take(args: argparse.Namespace) -> int:
         log(f"the personal data scan's rules cannot be applied ({why}), so no row could be redacted; nothing read")
         return 2
     with contextlib.closing(rules):
+        if args.prev_root:  # the repository the snapshot is published to, whose history verify looks for the rules in
+            sha, why = resolve_ref(args.pinned_read or default_pinned_read(args.prev_root), args.prev_root, args.prev_ref)
+            known = None
+            if sha is not None:
+                known, why = rules_history(args.prev_root, rules.commit, sha)
+            if not known:
+                log(f"verify could not accept a snapshot redacted by these rules ({why}); nothing read")
+                return 2
         return take_snapshot(args, running, rules)
 
 
@@ -5156,6 +5166,11 @@ def redacted_snapshot(manifest: dict, manifest_sha: str, raw: dict[str, bytes], 
         if isinstance(e, dict) and e.get("path") and e["path"] not in raw]
     if bad:
         raise ValueError(f"the published snapshot does not match its manifest: {bad[0]}")
+    # Checked before the rewrite, and without quoting a reason, which may hold an address.
+    if snapshot_state(manifest["files"], manifest.get("limit_units"), decoded, manifest.get("coord_build"),
+                      schema) != (manifest.get("state"), manifest.get("state_reasons")):
+        raise ValueError("the published snapshot does not match its manifest: its state and state_reasons are not the "
+                         "ones its entries, files and coord_build give (verify names the difference)")
     out: dict[str, bytes] = {}
     files, counts = dict(manifest["files"]), {}
     for name, rows in decoded.items():
@@ -5177,8 +5192,9 @@ def redacted_snapshot(manifest: dict, manifest_sha: str, raw: dict[str, bytes], 
     bad = [line for verdict, line in results if verdict != "PASS"]
     if state != new.get("state"):
         bad.append(f"its state is recomputed as {state}")
-    if (why := state_reasons_problem(reasons, new.get("state_reasons"))) is not None:
-        bad.append(why)
+    # Addresses are numbered within one string, and a state reason joins several of an entry's: the reasons are the ones
+    # the redacted entries give, as take's are, not the published ones redacted.
+    new["state_reasons"] = reasons
     if bad:
         raise ValueError(f"the redacted snapshot does not match its manifest: {bad[0]}")
     if (problem := redaction_problem(new)) is not None:

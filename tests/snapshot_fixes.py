@@ -4720,6 +4720,25 @@ for label_r, method in (("the published files could not be scanned", "refused"),
 broken = rules_repo("rules-broken", scanner="import nothing_of_that_name\n")
 blind = rules_repo("rules-blind", scanner=open(SCANNER, encoding="utf-8").read()
                    + "\ndef read_blob(tally, cov, data, path, commit, cap):\n    pass\n")
+unloaded = os.path.join(TMP, "unloaded", "2026-12-07")
+unloaded_path = rewrite_manifest(red_dir, unloaded, lambda m: m["redaction"].update(commit=git(broken, "rev-parse", "HEAD")))
+publish(broken, unloaded, "2026-12-07", write(os.path.join(TMP, "STATUS.unloaded.md"), status_text(unloaded_path)))
+rc, lines = verify(redact_world, broken)
+check(rc == 2 and any(x.startswith("UNREADABLE the rules the snapshot was redacted by cannot be applied") for x in lines)
+      and not any(x.startswith("FAIL") for x in lines),
+      f"RD3 rules in the published history that cannot be applied make verify UNREADABLE (exit {rc}; "
+      f"{[x for x in lines if not x.startswith('PASS')][:3]})")
+unheld = address_world()
+snap.Coord = unheld.coord_class()
+try:
+    rc, _, err = quiet(snap.cmd_take, take_args(out=os.path.join(TMP, "unheld", "2026-12-14"), date="2026-12-14",
+                                                first=False, prev_root=unmerged))
+finally:
+    snap.Coord = RealCoord
+check(rc == 2 and "is not in the history of" in err and "nothing read" in err and unheld.health_reads == 0
+      and not os.path.exists(os.path.join(TMP, "unheld")),
+      f"RD4 take stops before any read under rules --prev-ref never held, which verify would refuse (exit {rc}; "
+      f"{err.strip()[-160:]})")
 for label_r, root_r, ref_r in (("no such ref", RULES_ROOT, "refs/heads/none"), ("no scanner", NO_STATUS_ROOT, "HEAD"),
                                ("one that does not load", broken, "HEAD"), ("one that refuses nothing", blind, "HEAD")):
     unread = address_world()
@@ -4826,6 +4845,55 @@ check(rc == 1 and [x.split(";")[0] for x in lines if x.startswith("FAIL")]
       == ["FAIL redaction seed_manifest_sha256 " + "0" * 63 + "7"],
       f"RD5 a seed that is no manifest the history published is a FAIL (exit {rc}; "
       f"{[x for x in lines if x.startswith('FAIL')][:3]})")
+real_own_git = snap.own_git
+snap.own_git = lambda root, *a: (subprocess.CompletedProcess(a, 128, "", "fatal: no log") if "--no-follow" in a
+                                 and a[-1].endswith("/manifest.json") and "--diff-filter=AM" in a else real_own_git(root, *a))
+try:
+    rc, lines = verify(address_world(), old_repo)
+finally:
+    snap.own_git = real_own_git
+check(rc == 2 and any(x.startswith("UNREADABLE git log, asked for the commits that wrote") for x in lines)
+      and not any(x.startswith("FAIL") for x in lines),
+      f"RD5 a seed whose history git cannot list is UNREADABLE (exit {rc}; "
+      f"{[x for x in lines if not x.startswith('PASS')][:3]})")
+
+# Two reasons of one entry, each naming another address: [EMAIL-1] in both, and in the state reason that joins them
+OTHER = ADDRESS.replace("jo.", "al.")
+
+
+def two_reasons(manifest):
+    manifest["files"]["slot-hours"].update(state="partial", reasons=[f"seen {ADDRESS}", f"seen {OTHER}"])
+    _, held_rows = snap.check_entries(manifest["files"], lambda n: open(os.path.join(old_dir, n), "rb").read(),
+                                      manifest["schema"])
+    manifest["state"], manifest["state_reasons"] = snap.snapshot_state(
+        manifest["files"], manifest["limit_units"], held_rows, manifest["coord_build"], manifest["schema"])
+
+
+def stale_reasons(manifest):
+    two_reasons(manifest)
+    manifest["state_reasons"].append(f"by {ADDRESS}")
+
+
+for label_r, change_r, rc_want in (("two", two_reasons, 0), ("stale", stale_reasons, 2)):
+    src_r = os.path.join(TMP, f"reasons-{label_r}", "2026-12-07")
+    path_r, repo_r = rewrite_manifest(old_dir, src_r, change_r), rules_repo(f"reasons-repo-{label_r}")
+    status_r = write(os.path.join(TMP, f"STATUS.reasons-{label_r}.md"), status_text(path_r))
+    publish(repo_r, src_r, "2026-12-07", status_r)
+    out_r = os.path.join(TMP, f"reasons-{label_r}-fixed", "2026-12-07")
+    os.makedirs(os.path.dirname(out_r))
+    rc, _, err = redact(out_r, status_in=status_r, root=repo_r)
+    if rc_want:
+        check(rc == 2 and "its state and state_reasons are not" in err and ADDRESS not in err and not os.path.exists(out_r),
+              f"RD5 redact refuses a snapshot whose reasons are not its entries', naming no address (exit {rc}; "
+              f"{err.strip()[-200:]})")
+        continue
+    said = json.load(open(os.path.join(out_r, "manifest.json"), encoding="utf-8"))["state_reasons"] if rc == 0 else []
+    if rc == 0:
+        publish(repo_r, out_r, "2026-12-07", out_r + ".STATUS.md")
+    rc_v, lines = verify(address_world(), repo_r)
+    check(rc == 0 and rc_v == 0 and "slot-hours (partial): seen [EMAIL-1]; seen [EMAIL-1]" in said,
+          f"RD5 two reasons of one entry naming different addresses do not stop redact, and it verifies (exits {rc}, "
+          f"{rc_v}; {said}; {err.strip()[-200:]}; {[x for x in lines if not x.startswith('PASS')][:3]})")
 rc, lines = verify(address_world(), old_repo, evals_root=None)
 check(rc == 2 and any("was rewritten by" in x for x in lines), f"RD5 without --evals-root it is UNREADABLE (exit {rc})")
 unmerged_rules = rules_repo("rules-unmerged", scanner=open(SCANNER, encoding="utf-8").read() + "\n")

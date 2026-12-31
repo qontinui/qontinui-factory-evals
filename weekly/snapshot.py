@@ -621,6 +621,7 @@ PAGE_VET_ERROR = "page_vet_state_error"  # kept on a work-unit row whose page ca
 BREAKER_THRESHOLD = 12  # consecutive failed requests that open one door's breaker
 BREAKER_COOL_DOWN = 60.0  # seconds an open breaker refuses before it lets one probe request through
 REREAD_DELAY = 10.0  # seconds a re-read pass waits, so it does not retry under the load that failed it
+TOOL_RETRY_DELAYS = (2.0, 5.0)  # seconds before each further ask of a tool call coord refused as retryable
 CORE_SOURCES = ("work-units", "citations", "verdicts")  # the per-unit core: one row per walked unit each
 # The plan files verification-metrics under the verdicts bullet, so the S0 stop rule needs it read too.
 VERDICTS_DOCUMENT = "verification-metrics"
@@ -1183,28 +1184,40 @@ class Coord:
         return self.request("GET", path, params, door=door, final=final)
 
     def tool(self, name: str, arguments: dict) -> tuple[dict | None, str | None]:
-        """One coord MCP tools/call over coord's remote door (POST /mcp, device JWT)."""
+        """One coord MCP tools/call over coord's remote door (POST /mcp, device JWT). A refusal coord marks
+        `"retryable": true` (its database pool was full, say) is asked again after each of TOOL_RETRY_DELAYS."""
+        for delay in TOOL_RETRY_DELAYS:
+            structured, err, retryable = self._tool_once(name, arguments)
+            if not retryable:
+                return structured, err
+            with self.lock:
+                self.retries += 1
+            time.sleep(delay)
+        return self._tool_once(name, arguments)[:2]
+
+    def _tool_once(self, name: str, arguments: dict) -> tuple[dict | None, str | None, bool]:
+        """tool()'s one request: (result, error, whether coord refused it as retryable, read from the uncut text)."""
         status, doc = self.request("POST", "/mcp", body={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }, door=f"mcp:{name}")
         if status != 200 or not isinstance(doc, dict):
-            return None, f"http {status}: {str(doc)[:300]}"
+            return None, f"http {status}: {str(doc)[:300]}", False
         if "error" in doc:
-            return None, "jsonrpc error: " + json.dumps(doc["error"])[:300]
+            return None, "jsonrpc error: " + json.dumps(doc["error"])[:300], False
         result = doc.get("result") or {}
         text = "".join(c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict))
         if result.get("isError"):
-            return None, text[:600] or "isError"
+            return None, text[:600] or "isError", '"retryable":true' in "".join(text.split())
         structured = result.get("structuredContent")
         if structured is None:
             try:
                 structured = json.loads(text)
             except ValueError:
-                return None, "unparseable tool result"
+                return None, "unparseable tool result", False
         if not isinstance(structured, dict):
-            return None, "tool result is not an object"
-        return structured, None
+            return None, "tool result is not an object", False
+        return structured, None, False
 
 
 def fan_out(items: list, fn, workers: int, label: str, on_error) -> list:

@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -685,3 +686,41 @@ def test_an_unknown_schema_is_refused_not_read_as_edges():
     assert compute.per_unit_edges(Stub()) is True  # type: ignore[arg-type]
     Stub.manifest = {"schema": "horizon-snapshot/8"}
     assert compute.per_unit_edges(Stub()) is False  # type: ignore[arg-type]
+
+
+def tool_coord(answers):
+    """A snapshot.Coord whose request() serves one scripted tool result per call."""
+    coord = object.__new__(snap.Coord)
+    coord.sent, coord.retries, coord.lock = 0, 0, threading.Lock()
+
+    def request(method, path, body=None, door=None, **_):
+        is_error, text = answers[min(coord.sent, len(answers) - 1)]
+        coord.sent += 1
+        return 200, {"result": {"isError": is_error, "content": [{"type": "text", "text": text}]}}
+
+    coord.request = request
+    return coord
+
+
+RETRYABLE_REFUSAL = (True, '{"error": "pool exhausted", "retryable": true}')
+LONG_RETRYABLE_REFUSAL = (True, '{"error": "' + "x" * 700 + '", "retryable": true}')  # the flag past the cut
+
+
+@pytest.mark.parametrize("refusal", [RETRYABLE_REFUSAL, LONG_RETRYABLE_REFUSAL])
+def test_a_retryable_tool_refusal_is_asked_again(monkeypatch, refusal):
+    slept = []
+    monkeypatch.setattr(snap.time, "sleep", slept.append)
+    coord = tool_coord([refusal, (False, '{"total": 3}')])
+    assert coord.tool("coord_pr_status", {}) == ({"total": 3}, None)
+    assert coord.sent == 2 and coord.retries == 1 and slept == [snap.TOOL_RETRY_DELAYS[0]]
+
+
+@pytest.mark.parametrize("answer, asks", [
+    (RETRYABLE_REFUSAL, len(snap.TOOL_RETRY_DELAYS) + 1),
+    ((True, '{"error": "no such gate", "retryable": false}'), 1),
+])
+def test_a_tool_refusal_that_stands_is_returned_as_the_error(monkeypatch, answer, asks):
+    monkeypatch.setattr(snap.time, "sleep", lambda _: None)
+    coord = tool_coord([answer])
+    assert coord.tool("coord_pr_status", {}) == (None, answer[1])
+    assert coord.sent == asks

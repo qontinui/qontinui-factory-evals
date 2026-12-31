@@ -124,6 +124,23 @@ with open(os.path.join(HOSTILE_TEMPLATE, "hooks", "pre-commit"), "w") as fh:
 os.chmod(os.path.join(HOSTILE_TEMPLATE, "hooks", "pre-commit"), 0o755)
 os.environ.update(GIT_DEFAULT_HASH="sha256", GIT_TEMPLATE_DIR=HOSTILE_TEMPLATE)
 snap.JWT_FILE = os.path.join(TMP, "fake-jwt")
+
+# A stand-in for the qontinui-dev-notes checkout whose personal data scan take redacts by. ALLOWED is the one address
+# its allowlist holds; every address here is made up. new_repo gives each repository the rules' objects too, as the
+# snapshot's own repository holds them in life: verify reads the rules there.
+ALLOWED = "contact" + "@" + "allowed-host.com"
+SCANNER = os.environ.get("SNAPTEST_SCANNER") or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                             "scanner_stub.py")
+RULES_ROOT = os.path.join(TMP, "rules")
+os.makedirs(os.path.join(RULES_ROOT, "scripts"))
+shutil.copy(SCANNER, os.path.join(RULES_ROOT, snap.SCANNER_PATH))
+with open(os.path.join(RULES_ROOT, snap.ALLOWLIST_PATH), "w", encoding="utf-8") as fh:
+    fh.write(f"# a made-up address\n{snap.sha256(ALLOWED.encode())}  # allowed\n")
+subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1", "-b", "main", RULES_ROOT], check=True)
+subprocess.run(["git", "-C", RULES_ROOT, "add", "-A"], check=True)
+subprocess.run(["git", "-C", RULES_ROOT, "commit", "-q", "--no-verify", "-m", "the rules"], check=True)
+RULES_COMMIT = subprocess.run(["git", "-C", RULES_ROOT, "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
 RealCoord = snap.Coord
 FAILS: list = []
 
@@ -243,7 +260,8 @@ rc, _, err = quiet(snap.cmd_take, argparse.Namespace(out=os.path.join(TMP, "neve
                                                      prev_dir=None, prev_ref="HEAD", pinned_read=PINNED,
                                                      date="2026-12-07", workers=1, mcp_workers=1,
                                                      min_credential_minutes=60, tenant=T2, limit_units=0,
-                                                     phase=1, procedure_commit=EVALS_COMMIT, evals_root=EVALS))
+                                                     phase=1, procedure_commit=EVALS_COMMIT, evals_root=EVALS,
+                                  rules_root=RULES_ROOT, rules_ref="HEAD"))
 check(rc == 2 and "not --tenant" in err, "take --tenant refuses a credential naming another tenant (exit 2)")
 
 # ── transport: A3, A4 ───────────────────────────────────────────────────────
@@ -914,7 +932,8 @@ def take(universe, out, first=True, prev_dir=None, prev_root=None, date="2026-12
                                   pinned_read=PINNED, date=date, workers=2, mcp_workers=2, min_credential_minutes=60,
                                   tenant=T1, limit_units=limit_units,
                                   phase=phase if phase is not None else (1 if first else 4),
-                                  procedure_commit=EVALS_COMMIT, evals_root=EVALS)
+                                  procedure_commit=EVALS_COMMIT, evals_root=EVALS,
+                                  rules_root=RULES_ROOT, rules_ref="HEAD")
         rc, _, err = quiet(snap.cmd_take, args)
     finally:
         snap.Coord = RealCoord
@@ -953,6 +972,8 @@ def new_repo(name):
     repo = os.path.join(TMP, name)
     os.makedirs(os.path.join(repo, "ledgers/horizon/snapshots"))
     subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1", "-b", "main", repo], check=True)
+    with open(os.path.join(repo, ".git", "objects", "info", "alternates"), "w", encoding="utf-8") as fh:
+        fh.write(os.path.join(RULES_ROOT, ".git", "objects") + "\n")
     return repo
 
 
@@ -1150,6 +1171,7 @@ def legacy(src_dir, dest_dir, prev=None):
         if entry.get("path"):
             os.remove(os.path.join(dest_dir, entry["path"]))
     manifest["schema"] = snap.LEGACY_SCHEMA
+    del manifest["redaction"]  # no snapshot of that schema was redacted
     manifest["procedure"] = {"path": snap.LEGACY_PROCEDURE_PATH, "sha256": snap.sha256(open(SCRIPT, "rb").read())}
     manifest.pop("plan_library_api", None)
     manifest["requests"].pop("plan_library_api", None)
@@ -2161,10 +2183,10 @@ check(rc == 0 and m7["state"] == "complete" and m7["files"]["citations"].get("de
 real_write = snap.write_source
 
 
-def flaky_write(out_dir, src):
+def flaky_write(out_dir, src, rows):
     if src.name == "red-main":
         raise OSError("disk full")
-    return real_write(out_dir, src)
+    return real_write(out_dir, src, rows)
 
 
 snap.write_source = flaky_write
@@ -2181,7 +2203,7 @@ os.makedirs(os.path.join(blocked, "red-main.jsonl.gz"))
 src = snap.Source("red-main", "door")
 src.rows = [{"id": 1}]
 try:
-    snap.write_source(blocked, src)
+    snap.write_source(blocked, src, src.rows)
     check(False, "A14 write_source raises when its file cannot be put in place")
 except OSError:
     check(not os.path.exists(os.path.join(blocked, "red-main.jsonl.gz.part")),
@@ -2203,7 +2225,7 @@ def take_args(**over):
     args = dict(out=os.path.join(TMP, "unused", "2026-12-07"), first=True, prev_root=None, prev_dir=None,
                 prev_ref="HEAD", pinned_read=PINNED, date="2026-12-07", workers=1, mcp_workers=1,
                 min_credential_minutes=60, tenant=T1, limit_units=0, phase=1, procedure_commit=EVALS_COMMIT,
-                evals_root=EVALS)
+                evals_root=EVALS, rules_root=RULES_ROOT, rules_ref="HEAD")
     args.update(over)
     TODAY[0] = args["date"]
     return argparse.Namespace(**args)
@@ -3584,9 +3606,10 @@ check(snap.recount("tips", whole_tip, tip_rows[:1]) == []
       "R6-1/A1 a tips entry reading ok beside a chain gap, a union gap, or no union record fails")
 
 # R6-2: the contract change is a schema bump, and take chains onto this schema only
-check(snap.SCHEMA == "horizon-snapshot/10" and snap.EVALS_PREV_SCHEMA == "horizon-snapshot/9"
+check(snap.SCHEMA == "horizon-snapshot/11" and snap.UNREDACTED_SCHEMA == "horizon-snapshot/10"
+      and snap.EVALS_PREV_SCHEMA == "horizon-snapshot/9"
       and snap.LEGACY_SCHEMA == "horizon-snapshot/8"
-      and snap.PREV_SCHEMAS == (snap.SCHEMA, snap.EVALS_PREV_SCHEMA, snap.LEGACY_SCHEMA)
+      and snap.PREV_SCHEMAS == (snap.SCHEMA, snap.UNREDACTED_SCHEMA, snap.EVALS_PREV_SCHEMA, snap.LEGACY_SCHEMA)
       and snap.JUDGED_SCHEMAS == snap.PREV_SCHEMAS
       and snap.TAKE_PHASES == (1, 4),
       "R6-2/R7/R9/R11/R12/R13 the manifest contract is horizon-snapshot/8. /7 made a card whose pr_state coord does "
@@ -4598,6 +4621,220 @@ check(res_short[-1][0] == "UNREADABLE" and "4 of the 5 sample re-reads" in res_s
       "T8-3 a pool of six with two items no longer served makes four comparisons: the sample is UNREADABLE")
 
 # T4: the docstring's word checks are gone: the reviewer reads its claims against coord's source.
+
+# ── redaction ───────────────────────────────────────────────────────────────
+
+# take replaces each address the personal data scan refuses before a row is serialised; verify compares coord's bodies
+# as redacted by the same rules; redact rewrites a snapshot published before take did so; scan reads files about to be
+# published. ADDRESS is made up, and is on no reserved domain, so the scanner refuses it.
+ADDRESS = "jo.doe" + "@" + "made-up-host.com"
+ENCODED = ADDRESS.replace("@", "%40")
+
+
+def address_world():
+    world_r = Universe()
+    tip = world_r.tips[str(uuid.UUID(int=2))]
+    tip["body"] = f"by\n{ADDRESS}, then {ADDRESS.upper()}; {ALLOWED}; n@example.com"
+    tip["title"] = f"see ?to={ENCODED}"
+    world_r.tips[str(uuid.UUID(int=3))]["artifact_refs"] = {f"seen by {ADDRESS}": [ADDRESS]}
+    world_r.unknown_kinds = [ADDRESS]
+    return world_r
+
+
+def snapshot_bytes(directory):
+    """Every file of a snapshot directory, decompressed, by name."""
+    out = {}
+    for name in sorted(os.listdir(directory)):
+        with open(os.path.join(directory, name), "rb") as fh:
+            data = fh.read()
+        out[name] = gzip.decompress(data) if name.endswith(".gz") else data
+    return out
+
+
+def names_address(data):
+    """Whether the bytes hold the address, plain or encoded, or a digest of it."""
+    low = data.lower()
+    return any(needle.encode() in low for needle in (ADDRESS, ENCODED, snap.sha256(ADDRESS.encode())))
+
+
+def rules_repo(name, scanner=None):
+    """Another qontinui-dev-notes stand-in: with another scanner text when one is given."""
+    root = new_repo(name)
+    os.makedirs(os.path.join(root, "scripts"))
+    text = open(SCANNER, encoding="utf-8").read() if scanner is None else scanner
+    write(os.path.join(root, snap.SCANNER_PATH), text)
+    write(os.path.join(root, snap.ALLOWLIST_PATH), f"{snap.sha256(ALLOWED.encode())}  # allowed\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "--no-verify", "-m", "the rules")
+    return root
+
+
+def take_under(rules_root, world_r, out, ref="HEAD"):
+    snap.Coord = world_r.coord_class()
+    try:
+        return quiet(snap.cmd_take, take_args(out=out, workers=2, mcp_workers=2, rules_root=rules_root, rules_ref=ref))
+    finally:
+        snap.Coord = RealCoord
+
+
+redact_world = address_world()
+red_dir = os.path.join(TMP, "redacted", "2026-12-07")
+rc, red_m, err = take(redact_world, red_dir)
+red_bytes = snapshot_bytes(red_dir)
+red_tips = {r["finding"]["finding_id"]: r for r in map(json.loads, red_bytes["tips.jsonl.gz"].decode().splitlines())}
+red_tip = red_tips[str(uuid.UUID(int=2))]
+check(rc == 0 and red_m["state"] == "complete" and not any(names_address(d) for d in red_bytes.values()),
+      f"RD1 no file of a snapshot holds an address coord's rows quote, plain, encoded or as a digest (exit {rc}; "
+      f"{[n for n, d in red_bytes.items() if names_address(d)]}; {err.strip()[-200:]})")
+check(red_tip["finding"]["body"] == f"by\n[EMAIL-1], then [EMAIL-1]; {ALLOWED}; n@example.com"
+      and red_tip["finding"]["title"] == "see ?to=[EMAIL-1]"
+      and red_tips[str(uuid.UUID(int=3))]["finding"]["artifact_refs"] == {"seen by [EMAIL-1]": ["[EMAIL-1]"]},
+      f"RD1 one address keeps one number, an allowed and a reserved one stay, and names are redacted too "
+      f"({red_tip['finding']})")
+check(red_tip["body_sha256"] == snap.body_digest(red_tip["finding"]),
+      "RD1 a tip's body_sha256 is of the body its row holds, never of the body the address was in")
+red_field = red_m["redaction"]
+check(red_field["commit"] == RULES_COMMIT and red_field["files"]["tips.jsonl.gz"] == {"changed": 4, "withheld": 0}
+      and red_field["files"]["manifest.json"]["changed"] >= 1
+      and red_field["files"]["citations.jsonl.gz"] == {"changed": 0, "withheld": 0}
+      and snap.redaction_problem(red_m) is None,
+      f"RD1 the manifest records the rules' commit and each file's counts ({red_field})")
+red_repo = new_repo("redacted-repo")
+rc_s, _, err_s = status("new", os.path.join(TMP, "STATUS.red.md"), red_dir)
+publish(red_repo, red_dir, "2026-12-07", os.path.join(TMP, "STATUS.red.md"))
+rc, lines = verify(redact_world, red_repo)
+check(rc_s == 0 and rc == 0 and any("refuses no address" in x for x in lines)
+      and any(x.startswith("PASS redaction rules") for x in lines),
+      f"RD2 status adds it, and verify compares coord's bodies as redacted by the recorded rules (exits {rc_s}, {rc}; "
+      f"{err_s.strip()[:200]}; {[x for x in lines if not x.startswith('PASS')][:3]})")
+moved_world = address_world()
+for moved_tip in moved_world.tips.values():
+    moved_tip["body"] += f" and {ADDRESS} more"
+rc, lines = verify(moved_world, red_repo)
+check(rc == 1 and any(x.startswith("FAIL tip") and "body sha256" in x for x in lines) and not any(map(
+    lambda x: ADDRESS in x.lower(), lines)), f"RD2 a body that changed in coord still FAILs, and no line names an address "
+    f"(exit {rc})")
+
+for label_r, change_r, rc_want, needle_r in (
+        ("no redaction", lambda m: m.pop("redaction"), 1, "redaction is not an object"),
+        ("no files", lambda m: m["redaction"].pop("files"), 1, "does not record its files"),
+        ("a file it does not name", lambda m: m["redaction"]["files"].pop("tips.jsonl.gz"), 1, "does not record its files"),
+        ("half a repair", lambda m: m["redaction"].update(seed_manifest_sha256="a" * 64), 1, "its procedure"),
+        ("another scanner", lambda m: m["redaction"]["scanner"].update(sha256="b" * 64), 1, "FAIL redaction rules"),
+        ("a commit the repository lacks", lambda m: m["redaction"].update(commit="c" * 40), 2,
+         "UNREADABLE tips: coord's bodies cannot be compared")):
+    bad_dir = os.path.join(TMP, "badred-" + label_r.replace(" ", "-"), "2026-12-07")
+    bad_path = rewrite_manifest(red_dir, bad_dir, change_r)
+    bad_repo = new_repo("badred-repo-" + label_r.replace(" ", "-"))
+    publish(bad_repo, bad_dir, "2026-12-07", write(os.path.join(TMP, "STATUS.badred.md"), status_text(bad_path)))
+    rc, lines = verify(redact_world, bad_repo)
+    rc_s, _, err_s = status("new", os.path.join(TMP, "STATUS.badred.out.md"), bad_dir)
+    check(rc == rc_want and any(needle_r in x for x in lines)
+          and (rc_s == 2) == (needle_r.startswith(("redaction is", "does not", "its proc"))),
+          f"RD3 a redaction field with {label_r} is no PASS (verify {rc}, status {rc_s}; "
+          f"{[x for x in lines if not x.startswith('PASS')][:2]})")
+
+# RD4: rules that cannot be read or applied stop take before any read; ones that fail during it leave no manifest
+broken = rules_repo("rules-broken", scanner="import nothing_of_that_name\n")
+blind = rules_repo("rules-blind", scanner=open(SCANNER, encoding="utf-8").read()
+                   + "\ndef read_blob(tally, cov, data, path, commit, cap):\n    pass\n")
+for label_r, root_r, ref_r in (("no such ref", RULES_ROOT, "refs/heads/none"), ("no scanner", NO_STATUS_ROOT, "HEAD"),
+                               ("one that does not load", broken, "HEAD"), ("one that refuses nothing", blind, "HEAD")):
+    unread = address_world()
+    out_r = os.path.join(TMP, "norules-" + label_r.replace(" ", "-"), "2026-12-07")
+    rc, _, err = take_under(root_r, unread, out_r, ref_r)
+    check(rc == 2 and "nothing read" in err and unread.health_reads == 0 and not os.path.exists(out_r),
+          f"RD4 take under {label_r} stops before any read (exit {rc}; {err.strip()[-160:]})")
+real_refused = snap.Rules.refused
+snap.Rules.refused = lambda self, data, path: 1
+try:
+    out_r = os.path.join(TMP, "refused", "2026-12-07")
+    rc, _, err = take_under(RULES_ROOT, address_world(), out_r)
+finally:
+    snap.Rules.refused = real_refused
+check(rc == 2 and os.listdir(out_r) == [] and "no manifest written" in err,
+      f"RD4 a file the scan still refuses is not kept, and no manifest is written (exit {rc}; {os.listdir(out_r)})")
+
+# RD5: redact. A snapshot taken before take redacted: the same world, with the redaction and the scan answering nothing
+raw_dir = os.path.join(TMP, "raw", "2026-12-07")
+real_redact = snap.Rules.redact
+snap.Rules.redact = lambda self, values: (values, {"changed": 0, "withheld": 0})
+snap.Rules.refused = lambda self, data, path: 0
+try:
+    rc_raw, _, err_raw = take_under(RULES_ROOT, address_world(), raw_dir)
+finally:
+    snap.Rules.redact, snap.Rules.refused = real_redact, real_refused
+old_dir = os.path.join(TMP, "old", "2026-12-07")
+old_path = rewrite_manifest(raw_dir, old_dir, lambda m: (m.pop("redaction"), m.update(schema=snap.UNREDACTED_SCHEMA)))
+old_sha = snap.sha256(open(old_path, "rb").read())
+old_repo = rules_repo("old-repo")
+old_status = status_text(old_path) + f"table: 2026-12-07 manifest={old_sha}\n"
+publish(old_repo, old_dir, "2026-12-07", write(os.path.join(TMP, "STATUS.old.md"), old_status))
+
+
+def redact(out, status_in=None, root=None, **over):
+    args = dict(root=root or old_repo, ref="HEAD", date="2026-12-07", out=out, rules_ref=None, prev_root=None,
+                status_in=status_in or os.path.join(TMP, "STATUS.old.md"), status_out=out + ".STATUS.md",
+                procedure_commit=EVALS_COMMIT, evals_root=EVALS, pinned_read=PINNED)
+    return quiet(snap.cmd_redact, argparse.Namespace(**{**args, **over}))
+
+
+fixed_dir = os.path.join(TMP, "fixed", "2026-12-07")
+os.makedirs(os.path.dirname(fixed_dir))
+rc, out, err = redact(fixed_dir)
+fixed = snapshot_bytes(fixed_dir) if rc == 0 else {}
+fixed_m = json.loads(fixed.get("manifest.json", b"{}"))
+old_m = json.load(open(old_path, encoding="utf-8"))
+check(rc_raw == 0 and any(names_address(d) for d in snapshot_bytes(old_dir).values()) and rc == 0 and fixed
+      and not any(names_address(d) for d in (*fixed.values(), out.encode(), err.encode())),
+      f"RD5 redact rewrites a published snapshot with no address left, and prints none (exits {rc_raw}, {rc}; "
+      f"{err.strip()[-300:]})")
+same_keys = ("schema", "date", "taken", "prev", "coord_build", "credential", "procedure", "state", "total_rows")
+check(bool(fixed) and all(fixed_m.get(k) == old_m.get(k) for k in same_keys)
+      and fixed_m["redaction"]["seed_manifest_sha256"] == old_sha
+      and fixed_m["redaction"]["procedure"]["commit"] == EVALS_COMMIT
+      and all(open(os.path.join(fixed_dir, n), "rb").read() == open(os.path.join(old_dir, n), "rb").read()
+              for n in fixed if n not in ("manifest.json", "tips.jsonl.gz", "red-main.jsonl.gz")),
+      "RD5 redact keeps what the snapshot says of its take, its schema among it, and the bytes of each file it did not "
+      f"change ({[k for k in same_keys if fixed_m.get(k) != old_m.get(k)]})")
+fixed_status = open(fixed_dir + ".STATUS.md", encoding="utf-8").read() if fixed else ""
+fixed_sha = snap.sha256(fixed.get("manifest.json", b""))
+moved_lines = [(a, b) for a, b in zip(old_status.splitlines(), fixed_status.splitlines()) if a != b]
+check(len(old_status.splitlines()) == len(fixed_status.splitlines()) and len(moved_lines) == 2
+      and moved_lines[0][1] == moved_lines[0][0].replace(old_sha, fixed_sha) and moved_lines[1][1].startswith("chain: 1 "),
+      f"RD5 redact changes the snapshot's own STATUS line and the chain line, nothing else ({len(moved_lines)})")
+if fixed:
+    publish(old_repo, fixed_dir, "2026-12-07", fixed_dir + ".STATUS.md")
+rc, lines = verify(address_world(), old_repo)
+fixed_rules, _ = snap.load_rules(PINNED, old_repo, fixed_m["redaction"]["commit"])
+fixed_tips = [json.loads(x) for x in fixed.get("tips.jsonl.gz", b"").decode().splitlines()]
+every_tip = [snap.compare_tip(address_world().coord_class()(None), r["requested_id"], r, fixed_rules)[0]
+             for r in fixed_tips]  # verify samples five of the six
+fixed_rules.close()
+check(rc == 0 and any(x.startswith("PASS redaction procedure") for x in lines) and every_tip == ["PASS"] * 6,
+      f"RD5 the rewritten snapshot verifies (exit {rc}; {every_tip}; {[x for x in lines if not x.startswith('PASS')][:3]})")
+rc, lines = verify(address_world(), old_repo, evals_root=None)
+check(rc == 2 and any("was rewritten by" in x for x in lines), f"RD5 without --evals-root it is UNREADABLE (exit {rc})")
+rc, _, err = redact(os.path.join(TMP, "twice", "2026-12-07"), status_in=fixed_dir + ".STATUS.md")
+check(rc == 2 and "already records a redaction" in err, f"RD5 a second redact is refused (exit {rc}; {err.strip()[-160:]})")
+rc, _, err = redact(os.path.join(TMP, "stale", "2026-12-07"))
+check(rc == 2 and "is not ledgers/horizon/STATUS.md as" in err, f"RD5 a stale --status-in is refused (exit {rc})")
+rc, _, err = redact(os.path.join(TMP, "wrong", "2026-12-06"), date="2026-12-06",
+                    status_in=fixed_dir + ".STATUS.md")
+check(rc == 2 and "is not the newest snapshot" in err, f"RD5 a date that is not the newest is refused (exit {rc})")
+rc, _, err = redact(os.path.join(TMP, "clean", "2026-12-07"), root=red_repo, rules_ref=RULES_COMMIT,
+                    status_in=os.path.join(TMP, "STATUS.red.md"))
+check(rc == 2 and "already records a redaction" in err and not os.path.exists(os.path.join(TMP, "clean")),
+      f"RD5 a snapshot take redacted is refused, and nothing is written (exit {rc})")
+
+# RD6: scan, which the weekly run asks before it prints a publish plan
+clean_file, dirty_file = write(os.path.join(TMP, "clean.txt"), ALLOWED), write(os.path.join(TMP, "dirty.txt"), ADDRESS)
+for files_c, ref_c, rc_want in (([clean_file], "HEAD", 0), ([clean_file, dirty_file], "HEAD", 1),
+                                ([clean_file], "refs/heads/none", 2), ([dirty_file + ".none"], "HEAD", 2)):
+    rc, out, _ = quiet(snap.cmd_scan, argparse.Namespace(root=RULES_ROOT, ref=ref_c, pinned_read=PINNED, file=[
+        f"a/{os.path.basename(f)}={f}" for f in files_c]))
+    check(rc == rc_want and ADDRESS not in out and (rc != 1 or "REFUSED a/dirty.txt: 1" in out),
+          f"RD6 scan exits {rc_want}, naming paths alone (exit {rc}; {out.strip()[:120]})")
 
 if os.environ.get("SNAPTEST_KEEP"):  # keep the e2e snapshot, for snapshot_ledger.py to run against
     shutil.copytree(s1, os.path.join(os.environ["SNAPTEST_KEEP"], "2026-12-07"), dirs_exist_ok=True)

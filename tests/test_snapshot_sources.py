@@ -322,8 +322,8 @@ def test_a_schema_9_unpaged_entry_is_judged_by_its_own_rule():
     assert "did not page" in snap.queue_problem({**whole, "detail_truncated": True, "detail_selected_total": 150})
 
 
-def test_compute_reads_a_schema_10_snapshot():
-    assert "horizon-snapshot/10" in compute.PER_UNIT_EDGES_SCHEMAS
+def test_compute_reads_a_schema_10_and_an_11_snapshot():
+    assert {"horizon-snapshot/10", "horizon-snapshot/11"} < set(compute.PER_UNIT_EDGES_SCHEMAS)
 
 
 # --- the edges source ------------------------------------------------------------------
@@ -454,7 +454,7 @@ def test_a_reader_that_raises_leaves_an_unknown_entry_with_its_reason():
 def test_schema_sources_and_legacy_schema_differ_only_by_queue_and_edges():
     assert snap.SOURCES_BY_SCHEMA[snap.SCHEMA] == (*snap.SOURCES_BY_SCHEMA[snap.LEGACY_SCHEMA], "queue", "edges")
     assert snap.SOURCES_BY_SCHEMA[snap.EVALS_PREV_SCHEMA] == snap.SOURCES_BY_SCHEMA[snap.SCHEMA]
-    assert snap.PREV_SCHEMAS == ("horizon-snapshot/10", "horizon-snapshot/9", "horizon-snapshot/8")
+    assert snap.PREV_SCHEMAS == ("horizon-snapshot/11", "horizon-snapshot/10", "horizon-snapshot/9", "horizon-snapshot/8")
 
 
 # --- procedure provenance --------------------------------------------------------------
@@ -528,7 +528,7 @@ def test_take_refuses_running_bytes_the_commit_does_not_hold(evals):
 def test_take_usage_refuses_a_missing_or_short_commit():
     today = snap.utc_today()
     base = dict(out=f"x/{today}", date=today, workers=1, mcp_workers=1, min_credential_minutes=60,
-                tenant=None, first=False, limit_units=0, phase=4, prev_root="r", prev_dir=None)
+                tenant=None, first=False, limit_units=0, phase=4, prev_root="r", prev_dir=None, rules_root=None)
     for commit, root, needle in ((None, "e", "not a 40-hex commit"), ("abc", "e", "not a 40-hex commit"),
                                  ("a" * 40, None, "--evals-root is required")):
         why = snap.take_usage_problem(argparse.Namespace(**base, procedure_commit=commit, evals_root=root))
@@ -623,6 +623,24 @@ def test_a_schema_10_snapshot_reads_completion_as_a_number(tmp_path):
     c = t["cohorts"]["2026-09"]["cells"]["2"]
     assert c["d"] == "applied"
     assert c["completion"] == {"verified": 30, "drawn_not_verified": 5, "share": pytest.approx(30 / 35)}
+
+
+def test_a_rewritten_snapshot_reproduces_the_intervals_of_the_one_it_replaced(tmp_path):
+    # The bootstrap is seeded by the manifest sha256; redact changes that hash and records the one it replaced.
+    # Success falls with size here, so the intervals are numbers the draws move.
+    us = [th.unit(i, "2026-09-01T00:00:00Z", phases=2 ** (i % 4),
+                  shipped="2026-09-10T00:00:00Z" if i // 4 % 10 < (9, 7, 4, 2)[i % 4] else None) for i in range(80)]
+    taken = build_with_queue(tmp_path, us, [th.verdict_row(u) for u in us], queue_rows([]),
+                             schema="horizon-snapshot/10")
+    path = tmp_path / "2026-12-20" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    seed = hashlib.sha256(path.read_bytes()).hexdigest()
+    drawn = {}
+    for name, redaction in (("rewritten", {"seed_manifest_sha256": seed}), ("other", {})):
+        path.write_text(json.dumps({**manifest, "redaction": redaction}, sort_keys=True))
+        drawn[name] = compute.build(tmp_path, "2026-12-20", "f" * 40, th.PINS)["cohorts"]
+    assert drawn["rewritten"] == taken["cohorts"]
+    assert drawn["other"] != taken["cohorts"], "the seed changes no interval here, so the equality above shows nothing"
 
 
 def test_truncated_queue_makes_completion_unknown(tmp_path):

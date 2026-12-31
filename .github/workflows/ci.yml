@@ -75,7 +75,7 @@ jobs:
         # test (tests/test_replay_task.py) needs REPLAY_TEST_IMAGE and is skipped
         # here; every other test runs.
         env:
-          MIN_TESTS: "1061"
+          MIN_TESTS: "1081"
           SNAPTEST_PINNED_READ: ${{ github.workspace }}/ci/pinned-read.sh
         run: |
           "$RUNNER_TEMP/poetry/bin/poetry" run python -m pytest -q --junitxml=pytest.xml
@@ -84,6 +84,7 @@ jobs:
           import xml.etree.ElementTree as ET
           REQUIRED = ("tests.test_definitions", "tests.test_thresholds", "tests.test_seal",
                       "tests.test_snapshot_sources", "tests.test_snapshot_suites",
+                      "tests.test_snapshot_redaction",
                       "tests.test_recall", "tests.test_owed", "tests.test_touch", "tests.test_replay_census",
                       "tests.test_seal_client", "tests.test_registrations", "tests.test_settle",
                       "tests.test_replay_task", "tests.test_replay_analysis", "tests.test_replay_run")

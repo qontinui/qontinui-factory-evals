@@ -62,9 +62,9 @@ Redaction. The rows are published in qontinui-dev-notes, whose personal data sca
 a reserved domain and not on the allowlist, and what coord serves can quote one. So take
 reads that script and its allowlist at one commit of --rules-root, before any other read,
 and stops without them, or when --prev-root is given and --prev-ref's history does not hold
-that commit, whose rules verify would refuse. It runs the script in a child process that is
-given no credential,
-and replaces each string the script refuses, object names too, before a row is
+that commit: verify refuses rules the published history never held. Without --prev-root take
+has no such history to look in, and verify alone checks it. It runs the script in a child
+process that is given no credential, and replaces each string the script refuses, object names too, before a row is
 serialised: each address by [EMAIL-<n>], numbered within the string; when the string is
 still refused, every address in it, allowed ones too; when it still is, the whole string by
 [REDACTED-STRING]. Every hash and count describes the redacted bytes, a tip's body_sha256
@@ -3760,7 +3760,7 @@ def cmd_take(args: argparse.Namespace) -> int:
             if sha is not None:
                 known, why = rules_history(args.prev_root, rules.commit, sha)
             if not known:
-                log(f"verify could not accept a snapshot redacted by these rules ({why}); nothing read")
+                log(f"verify at {args.prev_ref} could not accept a snapshot redacted by these rules ({why}); nothing read")
                 return 2
         return take_snapshot(args, running, rules)
 
@@ -5166,11 +5166,11 @@ def redacted_snapshot(manifest: dict, manifest_sha: str, raw: dict[str, bytes], 
         if isinstance(e, dict) and e.get("path") and e["path"] not in raw]
     if bad:
         raise ValueError(f"the published snapshot does not match its manifest: {bad[0]}")
-    # Checked before the rewrite, and without quoting a reason, which may hold an address.
+    # Checked before the rewrite, which replaces the reasons by the ones the redacted entries give.
     if snapshot_state(manifest["files"], manifest.get("limit_units"), decoded, manifest.get("coord_build"),
                       schema) != (manifest.get("state"), manifest.get("state_reasons")):
         raise ValueError("the published snapshot does not match its manifest: its state and state_reasons are not the "
-                         "ones its entries, files and coord_build give (verify names the difference)")
+                         "ones its entries, files and coord_build give (verify names the difference, and can quote an address)")
     out: dict[str, bytes] = {}
     files, counts = dict(manifest["files"]), {}
     for name, rows in decoded.items():
@@ -5284,7 +5284,11 @@ def cmd_redact(args: argparse.Namespace) -> int:
             with open(args.status_out, "w", encoding="utf-8", newline="\n") as fh_out:
                 fh_out.write("\n".join(text) + "\n")
         except (OSError, ValueError, RulesError) as exc:
-            log(f"refused: {exc}")
+            try:  # a refusal can quote the unredacted manifest or rows
+                (said,), _ = rules.redact([str(exc)])
+            except RulesError as gone:
+                said = f"{type(exc).__name__}, not quoted: it could not be redacted ({gone})"
+            log(f"refused: {said}")
             return 2
     print(json.dumps({"date": args.date, "replaces": line.group(2), "manifest_sha256": new_sha,
                       "rules_commit": rules.commit, "redacted": counts}, sort_keys=True))

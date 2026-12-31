@@ -66,17 +66,20 @@ and replaces each string the script refuses, object names too, before a row is
 serialised: each address by [EMAIL-<n>], numbered within the string; when the string is
 still refused, every address in it, allowed ones too; when it still is, the whole string by
 [REDACTED-STRING]. Every hash and count describes the redacted bytes, a tip's body_sha256
-among them, so no digest of an address is published. Each file written is then scanned: one
+and the work-units walks' slug digests among them, so no digest of an address is published. Each file written is then scanned: one
 still refused is not kept and its source is UNKNOWN, and a manifest still refused is not
 written. The manifest's `redaction` records the commit, the two files' sha256 and how many
 strings of each file changed and were withheld. verify requires the field from
-horizon-snapshot/11, reads the same rules at that commit off --root, scans every file, and
-redacts coord's body of each sampled tip by them before comparing it.
+horizon-snapshot/11 and that commit in --ref's history (rules no published ref ever held are not
+qontinui-dev-notes' rules), reads the same rules there off --root, scans every file, and redacts coord's body of each sampled tip by them before comparing it.
 redact applies the same procedure to a snapshot published before take did (it must be the
 newest, so no later prev names its hash). It keeps what the manifest says of the take, its
 schema included, and adds redaction.procedure (the procedure that rewrote it) and
 redaction.seed_manifest_sha256 (the manifest's hash before), which horizon/compute.py seeds
-its intervals from, so the published table still reproduces.
+its intervals from, so the published table still reproduces but for its provenance, which names
+the manifest and the chain by hash. redact rewrites the snapshot's own STATUS line and no other:
+the table:, owed: and touch: lines still name the old hash, and updating them, with the files
+they describe, is the caller's.
 
 The snapshot directory is named by its date, and take refuses an --out whose last
 component is not --date: status writes the STATUS line from the manifest's date
@@ -529,7 +532,8 @@ them, a directory not named by the manifest's date, a
 STATUS.md whose chain does not verify (a broken prev link, lines out of date
 order, or an earlier manifest at --ref that is not the one its line names), or a
 line that is not dated later than the last.
-`redact` 0, or 2 when it refuses, having written nothing. `scan` 0 when every file
+`redact` 0, or 2 when it refuses, having written nothing unless a write itself failed (then
+delete --out before running it again). `scan` 0 when every file
 passes, 1 when one is refused, 2 when the rules or a file cannot be read.
 `verify` 0 when every check passes, 1 when
 any check fails (a file absent from the ref is a failure), 2 when a check could
@@ -594,7 +598,7 @@ import threading
 import time
 import urllib.parse
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple, TypeGuard
 
 PLAN = "2026-12-07-nothing-measures-whether-the-factory-improves-its-own-ability-to-improve"
@@ -1491,6 +1495,20 @@ def settle_units(src: Source, rows: list, attempts: list) -> None:
         src.partial(f"{counts['vet_state_unknown_rows']} of {len(src.rows)} rows came on a page that carried "
                     f"vet_state_error (kept on each as {PAGE_VET_ERROR}): their vet_state is UNKNOWN, not "
                     "never-checked")
+
+
+def restated(name: str, entry: dict, rows: list) -> dict:
+    """The detail_ fields a `name` entry states of the rows redaction left it: every count they determine, and the slug
+    digest of each work-units walk. A walk that served the entry's own slugs takes their new digest; one that served
+    others gets null, since its slugs are not kept and their digest could be of an address."""
+    fields = {f"detail_{k}": v for k, v in recounted(name, rows).items()}
+    was, now = entry.get("detail_slugs_sha256"), fields.get("detail_slugs_sha256")
+    if name == "work-units" and was != now:
+        fields["detail_reconciliation"] = [
+            {**attempt, "walks": [{**walk, "slugs_sha256": now if walk["slugs_sha256"] == was else None}
+                                  for walk in attempt["walks"]]}
+            for attempt in entry["detail_reconciliation"]]
+    return fields
 
 
 def reconciliation_problem(entry: dict) -> str | None:
@@ -2944,6 +2962,7 @@ RULES_REPO = "qontinui/qontinui-dev-notes"
 SCANNER_PATH = "scripts/personal-data-scan.py"
 ALLOWLIST_PATH = "scripts/personal-data-allowlist.txt"
 WITHHELD = "[REDACTED-STRING]"
+ANSWER_SECONDS = 600  # how long the scanner's process may take over one request: a take's whole tips file is one
 # The scanner runs in a child process (python -I, an environment holding no credential), never in the one that holds
 # the device JWT: argv is this file, the scanner and the allowlist, and the child answers serve_rules' requests.
 RULES_CHILD = """
@@ -3106,30 +3125,49 @@ class Rules:
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       text=True, encoding="ascii", env=env)
 
-    def answer(self) -> dict:
+    @contextlib.contextmanager
+    def deadline(self) -> Iterator[None]:
+        """Kill the process when the block outlasts ANSWER_SECONDS, which ends a read or a write waiting on it."""
+        timer = threading.Timer(ANSWER_SECONDS, self.child.kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+
+    def answer(self, *fields: str) -> dict:
+        """The process's next answer, which must hold `fields`."""
         assert self.child.stdout is not None
-        line = self.child.stdout.readline()
-        if not line:
-            raise RulesError(f"the {SCANNER_PATH} process ended without an answer")
-        answer = json.loads(line)
-        if "error" in answer:
+        with self.deadline():
+            line = self.child.stdout.readline()
+        if not line.endswith("\n"):
+            raise RulesError(f"the {SCANNER_PATH} process ended without an answer, or gave none in {ANSWER_SECONDS} s")
+        try:
+            answer = json.loads(line)
+        except ValueError:
+            answer = None
+        if isinstance(answer, dict) and "error" in answer:
             raise RulesError(f"{SCANNER_PATH} raised {answer['error']}")
+        if not isinstance(answer, dict) or any(field not in answer for field in fields):
+            raise RulesError(f"the {SCANNER_PATH} process gave an answer that is not one")
         return answer
 
-    def ask(self, request: dict) -> dict:
+    def ask(self, request: dict, *fields: str) -> dict:
         assert self.child.stdin is not None
         try:
-            self.child.stdin.write(json.dumps(request) + "\n")
-            self.child.stdin.flush()
+            with self.deadline():
+                self.child.stdin.write(json.dumps(request) + "\n")
+                self.child.stdin.flush()
         except OSError as exc:
             raise RulesError(f"the {SCANNER_PATH} process is gone ({type(exc).__name__})") from exc
-        return self.answer()
+        return self.answer(*fields)
 
     def redact(self, values: list) -> tuple[list, dict[str, int]]:
         """The values redacted, and how many of their strings changed and how many of those were withheld whole."""
         if not may_hold_address(json.dumps(values)):
             return values, {"changed": 0, "withheld": 0}
-        answer = self.ask({"values": values})
+        answer = self.ask({"values": values}, "values", "changed", "withheld")
         return answer["values"], {"changed": answer["changed"], "withheld": answer["withheld"]}
 
     def refused(self, data: bytes, path: str) -> int:
@@ -3137,7 +3175,7 @@ class Rules:
         held = os.path.join(self.dir.name, "scanned")
         with open(held, "wb") as fh:
             fh.write(data)
-        return self.ask({"file": held, "path": path})["refused"]
+        return self.ask({"file": held, "path": path}, "refused")["refused"]
 
     def record(self, files: dict[str, dict[str, int]]) -> dict:
         """The manifest's redaction field. It holds counts, never an address or a digest of one: a digest would let a
@@ -3171,8 +3209,8 @@ def load_rules(pinned_read: str, root: str, ref: str) -> tuple[Rules | None, str
             held.append(data)
     rules = Rules(commit, held[0], held[1])
     try:
-        rules.answer()
-    except (RulesError, ValueError) as exc:
+        rules.answer("ready")
+    except RulesError as exc:
         rules.close()
         return None, (f"{SCANNER_PATH} at {commit} in {root} does not load and refuse an address as this procedure "
                       f"uses it ({exc})")
@@ -3244,7 +3282,7 @@ def write_source(out_dir: str, src: Source, rows: list) -> dict:
                    "unknown_rows": src.unknown_rows}
     entry.update({f"detail_{k}": v for k, v in src.extra.items()})
     if rows is not src.rows:  # a count keyed by a text the redaction changed is keyed by the text the file holds
-        entry.update({f"detail_{k}": v for k, v in recounted(src.name, rows).items()})
+        entry.update(restated(src.name, entry, rows))
     if not src.rows and src.state != "ok":
         entry.update({"path": None, "sha256": None, "sha256_gz": None, "rows": None, "unknown_rows": None})
         return entry
@@ -4790,6 +4828,14 @@ def compare_unit(coord: Coord, slug: str, then: dict) -> tuple[str, str]:
     return "PASS", f"unit {slug}: id, slug and created_at match{said or '; authored_at unchanged'}"
 
 
+def compare_redacted_unit(coord: Coord, slug: str, then: dict) -> tuple[str, str]:
+    """compare_unit for a redacted snapshot, whose slug may be one coord does not know: it cannot be asked for that."""
+    if "[EMAIL-" in slug or WITHHELD in slug:
+        return "NOTE", (f"unit {slug}: its slug was redacted, so coord cannot be asked for it; the next slug in the "
+                        "sample order is compared in its place")
+    return compare_unit(coord, slug, then)
+
+
 def compare_sample(order: list, compare: Callable[[str], tuple[str, str]], label: str) -> list[tuple[str, str]]:
     """Compare items in `order` until SAMPLE_SIZE comparisons are made. One coord no longer serves
     is a NOTE, and the next item takes its place, at most SAMPLE_SIZE times: past that, the pool is
@@ -4984,16 +5030,24 @@ def verify_published(args: argparse.Namespace, held: contextlib.ExitStack) -> in
                 check(False, problem)
             else:
                 redaction = manifest["redaction"]
-                rules, why = load_rules(args.pinned_read, args.root, redaction["commit"])
-                if rules is None:
-                    results.append(("UNREADABLE", f"the rules the snapshot was redacted by cannot be applied: {why}"))
+                known = own_git(args.root, "merge-base", "--is-ancestor", redaction["commit"], pinned)
+                if known.returncode == 1:
+                    check(False, f"redaction rules {RULES_REPO} at {redaction['commit'][:12]}, which is not in the "
+                                 f"history of {pinned[:12]}: that repository never published them, so they are not run")
                 else:
-                    held.callback(rules.close)
-                    check((rules.scanner_sha, rules.allowlist_sha)
-                          == (redaction["scanner"]["sha256"], redaction["allowlist"]["sha256"]),
-                          f"redaction rules {RULES_REPO} at {rules.commit[:12]}: {SCANNER_PATH} sha256 {rules.scanner_sha}, "
-                          f"{ALLOWLIST_PATH} {rules.allowlist_sha}; the manifest names "
-                          f"{redaction['scanner']['sha256']} and {redaction['allowlist']['sha256']}")
+                    if known.returncode != 0:
+                        why = f"git merge-base, asked whether {pinned[:12]} holds the commit, failed: {git_said(known)}"
+                    else:
+                        rules, why = load_rules(args.pinned_read, args.root, redaction["commit"])
+                    if rules is None:
+                        results.append(("UNREADABLE", f"the rules the snapshot was redacted by cannot be applied: {why}"))
+                    else:
+                        held.callback(rules.close)
+                        check((rules.scanner_sha, rules.allowlist_sha)
+                              == (redaction["scanner"]["sha256"], redaction["allowlist"]["sha256"]),
+                              f"redaction rules {RULES_REPO} at {rules.commit[:12]}: {SCANNER_PATH} sha256 {rules.scanner_sha}, "
+                              f"{ALLOWLIST_PATH} {rules.allowlist_sha}; the manifest names "
+                              f"{redaction['scanner']['sha256']} and {redaction['allowlist']['sha256']}")
                 if "procedure" in redaction:
                     by = redaction["procedure"]
                     if not args.evals_root:
@@ -5003,6 +5057,10 @@ def verify_published(args: argparse.Namespace, held: contextlib.ExitStack) -> in
                         check(sha256(data) == by["sha256"],
                               f"redaction procedure {EVALS_REPO} {PROCEDURE_PATH} at {by['commit'][:12]} sha256 "
                               f"{sha256(data)}; the manifest names {by['sha256']}")
+
+        else:
+            results.append(("NOTE", f"a {schema} snapshot without a redaction field: it predates redaction, and its "
+                                    "files were not scanned for addresses"))
 
         def load(path: str) -> bytes | None:
             data = read(f"{base}/{path}")
@@ -5089,7 +5147,8 @@ def verify_published(args: argparse.Namespace, held: contextlib.ExitStack) -> in
     units = sampled.get("work-units")
     if units is not None:
         results.extend(compare_sample(stable_sample(sorted(units), len(units), manifest_sha),
-                                      lambda slug: compare_unit(coord, slug, units[slug]), "work-units"))
+                                      lambda slug: (compare_unit if unredacted else compare_redacted_unit)(
+                                          coord, slug, units[slug]), "work-units"))
     return report(results)
 
 
@@ -5137,7 +5196,7 @@ def redacted_snapshot(manifest: dict, manifest_sha: str, raw: dict[str, bytes], 
             continue
         plain = source_bytes(name, new_rows)
         out[path] = gzip_n(plain)
-        files[name] = {**files[name], **{f"detail_{k}": v for k, v in recounted(name, new_rows).items()},
+        files[name] = {**files[name], **restated(name, files[name], new_rows),
                        "sha256": sha256(plain), "sha256_gz": sha256(out[path]), "bytes": len(plain),
                        "bytes_gz": len(out[path])}
         decoded[name] = new_rows

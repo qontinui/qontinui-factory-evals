@@ -8,7 +8,8 @@ Reads the snapshot `<snapshots dir>/<date>/` of qontinui-dev-notes
 checks each link and each file against its manifest's sha256, and writes
 `table.json` and `table.md` into `--out`. It reads no network, no clock and no environment: the reading time is
 the end of the snapshot's own take (`manifest.json` `taken.ended`), and every
-random draw comes from `random.Random(int(<manifest sha256>, 16))`. So the
+random draw comes from `random.Random(int(<manifest sha256>, 16))`, or from the
+hash `redaction.seed_manifest_sha256` when a rewritten snapshot names one. So the
 same snapshot and the same commit give the same bytes (plan Phase 3's gate).
 
 DEFINITIONS.md governs every rule here; the section numbers below are its

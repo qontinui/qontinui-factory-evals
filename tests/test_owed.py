@@ -224,6 +224,61 @@ def test_a_bare_pr_number_needs_exactly_one_plausible_repo(tmp_path):
     assert verdicts(by_id[uid(2)]) == ["UNKNOWN"] and verdicts(by_id[uid(3)]) == ["UNKNOWN"]
 
 
+def test_a_fleet_shorthand_reads_as_the_repo_it_abbreviates(tmp_path):
+    rows = [row(1, [item("coord#1 land")]),                              # shorthand: the full repo's card is read
+            row(2, [item("CCFG#7, qontinui-coord#1 and coord#1")]),      # any case; one reference for both spellings
+            row(3, [item("other/runner#4")]),                            # an owner is given: read as written
+            row(4, [item("nosuch#1")]),                                  # no shorthand: read as written
+            row(5, [item("follow-up #1")], prs=["coord#2", "qontinui/qontinui-coord#3"])]  # one plausible repo
+    _, by_id, _ = check(tmp_path, rows)
+
+    def repos(n):
+        return [(r["repo"], r["number"]) for r in by_id[uid(n)]["items"][0]["refs"]]
+    assert repos(1) == [("qontinui/qontinui-coord", 1)] and verdicts(by_id[uid(1)]) == ["landed"]
+    assert repos(2) == [("qontinui/qontinui-claude-config", 7), ("qontinui/qontinui-coord", 1)]
+    assert repos(3) == [("other/runner", 4)]
+    assert repos(4) == [("qontinui/nosuch", 1)] and verdicts(by_id[uid(4)]) == ["UNKNOWN"]
+    assert repos(5) == [("qontinui/qontinui-coord", 1)] and verdicts(by_id[uid(5)]) == ["landed"]
+
+
+@pytest.mark.parametrize("text, prs, refs", [
+    # the 2026-12-29 row this rule comes from: the evidence names the repo `evals` means there
+    ("re-run evals#3", ["qontinui/qontinui-insurance-evals#3", "qontinui/qontinui-runner#2286"],
+     [("qontinui/qontinui-insurance-evals", 3)]),
+    # the evidence outranks the table, whose reading is another repo's unrelated PR 61
+    ("runner#61", ["qontinui/qontinui-automation-runner#61"], [("qontinui/qontinui-automation-runner", 61)]),
+    # so does the item's own text
+    ("runner#61 (qontinui-automation-runner#61)", None, [("qontinui/qontinui-automation-runner", 61)]),
+    # another repo the shorthand fits, with another number: two readings, so none
+    ("runner#61", ["qontinui/qontinui-automation-runner#7"], None),
+    # both repos carry the number: none
+    ("runner#61", ["qontinui/qontinui-automation-runner#61", "qontinui/qontinui-runner#61"], None),
+    # the table's own repo is named with another number: one reading
+    ("runner#61", ["qontinui/qontinui-runner#7"], [("qontinui/qontinui-runner", 61)]),
+    # another repo the shorthand fits, named with no number, in either spelling: two readings, so none
+    ("fix in qontinui-automation-runner: land runner#61", None, None),
+    ("land runner#61, gh pr view -R qontinui/qontinui-automation-runner", None, None),
+    # the table's own repo, named with no number: one reading
+    ("in qontinui-runner: land runner#61", None, [("qontinui/qontinui-runner", 61)]),
+    # one shorthand is no full name that settles another
+    ("insurance-evals#3, i.e. evals#3", ["qontinui/qontinui-insurance-evals#3"],
+     [("qontinui/qontinui-insurance-evals", 3)]),
+    # except a longer shorthand, which can mean one repo only
+    ("automation-runner#61 (runner#61)", None, [("qontinui/qontinui-automation-runner", 61)]),
+    ("factory-evals#3", None, [("qontinui/qontinui-factory-evals", 3)]),
+    # a shorthand in the evidence that several repos fit leaves a bare number unresolved
+    ("follow-up #61", ["qontinui/qontinui-automation-runner#7", "runner#61"], None),
+    # no table entry, and the repo it fits carries another number: as written
+    ("evals#5", ["qontinui/qontinui-insurance-evals#3"], [("qontinui/evals", 5)]),
+    # no table entry and nothing named: as written, which coord refuses
+    ("evals#3", None, [("qontinui/evals", 3)]),
+])
+def test_what_the_row_names_in_full_settles_a_shorthand_before_the_table(text, prs, refs):
+    got, unresolved = owed.refs_of(item(text), row(1, [], prs=prs))
+    assert sorted((r["repo"], r["number"]) for r in got) == (refs or [])
+    assert len(unresolved) == (refs is None)
+
+
 def test_the_rows_own_ids_are_not_gate_references():
     r = row(1, [])
     refs, unresolved = owed.refs_of(item(f"session {uid(1, '3')} chain {uid(1)}"), r)
@@ -343,6 +398,50 @@ def test_a_credential_for_another_tenant_is_refused_and_nothing_written(tmp_path
 
 
 # --- an isError answer is an answer; uuids are gates only in a gate context (review A5) -------------------------
+
+class BusyCoord(FakeCoord):
+    """The first `busy` answers are coord's own retryable refusal, as it words one when its database pool is full."""
+
+    def __init__(self, busy: int):
+        super().__init__()
+        self.busy = busy
+
+    def request(self, method, path, params=None, body=None, door=None):
+        with self.lock:
+            self.busy -= 1
+            busy = self.busy >= 0
+        if busy:
+            text = 'owner_unknown: pool: no database connection within 2s; UNKNOWN\n\n' + json.dumps(
+                {"error": "owner_unknown", "reason": "x" * 400, "retryable": True}, indent=2)
+            return 200, {"jsonrpc": "2.0", "id": 1, "result": {
+                "isError": True, "content": [{"type": "text", "text": text}]}}
+        return super().request(method, path, params=params, body=body, door=door)
+
+
+def test_a_retryable_refusal_is_asked_again_and_then_is_a_door_failure(tmp_path, monkeypatch):
+    waits: list[float] = []
+    monkeypatch.setattr(owed.time, "sleep", waits.append)
+    rows = [row(1, [item("qontinui/qontinui-coord#1 land")])]
+    code, by_id, meta = check(tmp_path / "a", rows, coord=BusyCoord(2))
+    assert code == 0 and verdicts(by_id[uid(1)]) == ["landed"] and waits == list(owed.RETRY_DELAYS)
+    assert meta["reads"]["answered"] == 1 and meta["reads"]["door_failures"] == {}
+    code, by_id, meta = check(tmp_path / "b", rows, coord=BusyCoord(3))
+    assert code == 3 and verdicts(by_id[uid(1)]) == ["UNKNOWN"]
+    assert meta["reads"]["answered"] == 0 and meta["reads"]["refused_by_coord"] == 0
+    assert meta["reads"]["door_failures"] == {"coord_pr_status": 1}
+
+
+@pytest.mark.parametrize("text", ["coord_pr_status: not found", '{"error": "x", "retryable": false}'])
+def test_a_refusal_not_marked_retryable_is_asked_once(monkeypatch, text):
+    monkeypatch.setattr(owed.time, "sleep", lambda s: pytest.fail("it waited to ask again"))
+    asked = []
+
+    class Refusing:
+        def request(self, *args, **kwargs):
+            asked.append(args)
+            return 200, {"result": {"isError": True, "content": [{"type": "text", "text": text}]}}
+    assert owed.call_tool(Refusing(), "coord_pr_status", {})[0] == "refused" and len(asked) == 1
+
 
 def test_coord_answering_with_an_error_is_answered_not_a_door_failure(tmp_path):
     code, by_id, meta = check(tmp_path, [row(1, [item(f"gate {GATE_NOT_HELD} land")]),

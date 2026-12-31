@@ -18,12 +18,14 @@ rows[].intervention_id are read) re-checks exactly the listed chains whatever th
 of scope is still read and marked `in_scope: false`.
 
 ITEMS RE-READ: the owed items whose state starts "owed" or "unproven". References are parsed from the item's JSON
-text: `owner/repo#N`; `repo#N` (owner qontinui); a bare `#N`, resolved against the row's evidence.prs only when
-exactly one repo is plausible there (else an unresolved reference, which makes the item UNKNOWN unless another
-reference settles it); full uuids in a gate context, read as gate ids: under a key naming a gate (gate_id,
-open_gate_ids, wait_gates, proof.gate ...) or preceded within 40 characters by the word "gate" (the row's own
-session and intervention ids excepted; any other uuid is no reference); and 8-hex prefixes, resolved against the
-gate-context uuids of the row's evidence when exactly one matches (else no reference).
+text: `owner/repo#N`; `repo#N` (owner qontinui; a shorthand such as `runner#N` reads as the repo it abbreviates that
+the item or evidence.prs names in full with that number, else as REPO_SHORTHANDS says, else as written; when several
+repos fit, counting one named in full with another number or none, it is an unresolved reference); a bare `#N`,
+resolved against the row's evidence.prs only when exactly one repo is plausible there (else an unresolved reference,
+which makes the item UNKNOWN unless another reference settles it); full uuids in a gate context, read as gate ids:
+under a key naming a gate (gate_id, open_gate_ids, wait_gates, proof.gate ...) or preceded within 40 characters by the
+word "gate" (the row's own session and intervention ids excepted; any other uuid is no reference); and 8-hex prefixes,
+resolved against the gate-context uuids of the row's evidence when exactly one matches (else no reference).
 
 ITEM VERDICT, from every reference read:
   landed       a referenced PR coord reports landed (land_stamp terminal, current_head or terminal_uncorroborated,
@@ -53,6 +55,8 @@ that variable is unset, or no token is usable).
 
 A coord answer that is an error about the reference (isError: a gate coord does not hold, a PR it cannot serve) is
 an ANSWER: the reference reads UNKNOWN, it is not counted as a door failure, and it counts as answered for exit 3.
+An error coord marks `"retryable": true` (its own database pool was full, say) is about coord, not the reference: it is
+asked again after each of RETRY_DELAYS, and the last one is a door failure.
 Each reference is read once; a row naming a reference whose read is in flight waits for that read.
 """
 
@@ -70,6 +74,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -89,6 +94,18 @@ PREFIX_RE = re.compile(r"(?<![0-9a-zA-Z-])[0-9a-f]{8}(?![0-9a-zA-Z-])")
 OWNER_REPO_PR_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9][\w.-]*)/([A-Za-z0-9][\w.-]*)#(\d+)\b")
 REPO_PR_RE = re.compile(r"(?<![\w./-])([A-Za-z][\w.-]*)#(\d+)\b")
 NOT_REPOS = frozenset({"pr", "prs", "pull", "issue", "issues", "item", "phase", "step"})  # `PR#12` is a bare #12
+# What the overlord writes for a repo when it names no owner, used only when the row names no repo in full that the
+# shorthand abbreviates (`_expand`). `evals` is absent on purpose: several repos end in it. A name absent here is read
+# as written, and coord's refusal then leaves the item UNKNOWN.
+REPO_SHORTHANDS = {name: f"qontinui-{name}" for name in (
+    "automation-dev-notes", "automation-runner", "automation-schemas", "automation-web", "claude-config", "clone-factory", "cloud", "coord", "dev-notes", "factory-evals", "forge", "mobile",
+    "private-wrappers", "research", "runner", "schemas", "stack", "studio", "supervisor", "web")}
+REPO_SHORTHANDS["ccfg"] = "qontinui-claude-config"
+# `automation-runner`: it ends in another shorthand, so writing it out says which repo a `runner` beside it means.
+LONGER_SHORTHANDS = frozenset(k for k in REPO_SHORTHANDS if any(k.endswith("-" + s) for s in REPO_SHORTHANDS))
+FULL_NAME_RE = re.compile(r"(?<![\w.-])qontinui-[a-z0-9]+(?:-[a-z0-9]+)*")  # a repo named in full, number or not
+RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*true\b')
+RETRY_DELAYS = (2.0, 5.0)  # seconds before each further ask of a read coord refused as retryable
 GATE_WINDOW = 40  # characters before a uuid in which the word "gate" makes it a gate reference
 BARE_PR_RE = re.compile(r"(?<![\w/#.-])#(\d+)\b")
 
@@ -180,12 +197,49 @@ def in_scope(row: dict, as_of: dt.datetime) -> bool:
 
 # --- references -----------------------------------------------------------------------------------------------
 
-def _repos_in(value: object) -> list[tuple[str, int]]:
-    text = json.dumps(value) if not isinstance(value, str) else value
+Named = frozenset[tuple[str, int | None]]  # repos a row names in full, each with the number it carries there, or None
+
+
+def _full_names(text: str) -> Named:
+    """An abbreviation does not count as a name, except one of LONGER_SHORTHANDS, which can mean one repo only."""
+    refs = [(f"{o}/{r}", int(n)) for o, r, n in OWNER_REPO_PR_RE.findall(text)]
+    refs += [(f"qontinui/{r}", int(n)) for r, n in REPO_PR_RE.findall(OWNER_REPO_PR_RE.sub(" ", text))
+             if FULL_NAME_RE.fullmatch(r)]
+    refs += [(f"qontinui/{REPO_SHORTHANDS[r.lower()]}", int(n)) for r, n in REPO_PR_RE.findall(text)
+             if r.lower() in LONGER_SHORTHANDS]
+    return frozenset(refs) | {(f"qontinui/{name}", None) for name in FULL_NAME_RE.findall(text)}
+
+
+def _repos_in(text: str, named: Named) -> tuple[list[tuple[str, int]], list[str]]:
+    """(the repo#number references in a text, the shorthand ones several repos fit), given the repos `named` in full."""
     out = [(f"{o}/{r}", int(n)) for o, r, n in OWNER_REPO_PR_RE.findall(text)]
-    stripped = OWNER_REPO_PR_RE.sub(" ", text)
-    out += [(f"qontinui/{r}", int(n)) for r, n in REPO_PR_RE.findall(stripped) if r.lower() not in NOT_REPOS]
-    return out
+    unresolved = []
+    for name, number in REPO_PR_RE.findall(OWNER_REPO_PR_RE.sub(" ", text)):
+        if name.lower() in NOT_REPOS:
+            continue
+        repo = _expand(name, int(number), named)
+        if repo is None:
+            unresolved.append(f"{name}#{number}: several repos fit")
+        else:
+            out.append((repo, int(number)))
+    return out, unresolved
+
+
+def _expand(name: str, number: int, named: Named) -> str | None:
+    """The repo a name with no owner means; None when several fit. A repo named in full that ends in the shorthand
+    and carries this number comes first. One named with another number, or none, is only a second reading beside the
+    table's, so then none is taken; with no table entry the name is read as written."""
+    if FULL_NAME_RE.fullmatch(name):
+        return f"qontinui/{name}"
+    table = REPO_SHORTHANDS.get(name.lower())
+    fits = {(repo, n) for repo, n in named
+            if repo.endswith("-" + name.lower()) or (table and repo == f"qontinui/{table}")}
+    same = {repo for repo, n in fits if n == number}
+    if len(same) == 1:
+        return next(iter(same))
+    if len(same) > 1 or (table and {repo for repo, _ in fits} - {f"qontinui/{table}"}):
+        return None
+    return f"qontinui/{table or name}"
 
 
 def gate_uuids(value: object, in_gate_field: bool = False) -> set[str]:
@@ -209,18 +263,20 @@ def refs_of(item: dict, row: dict) -> tuple[list[dict], list[str]]:
     text = json.dumps(item, sort_keys=True)
     ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
     refs: dict[tuple, dict] = {}
-    unresolved: list[str] = []
-    prs = _repos_in(text)
+    ev_text = json.dumps(ev.get("prs"))
+    in_evidence, evidence_unclear = _repos_in(ev_text, _full_names(ev_text))
+    prs, unresolved = _repos_in(text, _full_names(text) | _full_names(ev_text))
     for repo, number in prs:
         refs[("pr", repo, number)] = {"kind": "pr", "repo": repo, "number": number}
     rest = REPO_PR_RE.sub(lambda m: "#" + m.group(2) if m.group(1).lower() in NOT_REPOS else " ",
                           OWNER_REPO_PR_RE.sub(" ", text))
-    plausible = sorted({repo for repo, _ in _repos_in(ev.get("prs"))})
+    plausible = sorted({repo for repo, _ in in_evidence})
     for n in sorted({int(x) for x in BARE_PR_RE.findall(rest)}):
-        if len(plausible) == 1:
+        if len(plausible) == 1 and not evidence_unclear:
             refs[("pr", plausible[0], n)] = {"kind": "pr", "repo": plausible[0], "number": n}
         else:
-            unresolved.append(f"#{n}: {len(plausible)} repos plausible in evidence.prs")
+            unresolved.append(f"#{n}: {len(plausible)} repos plausible in evidence.prs"
+                              + (", and a shorthand there that several fit" if evidence_unclear else ""))
     own = {str(row.get(k)) for k in ("claude_code_session_id", "session_id", "intervention_id", "id")}
     for gid in sorted(gate_uuids(item) - own):
         refs[("gate", gid)] = {"kind": "gate", "gate_id": gid}
@@ -303,7 +359,19 @@ def call_tool(coord, name: str, arguments: dict) -> tuple[str, object]:
 
     `ok` with the structured answer; `refused` with coord's text when coord ANSWERED with isError (a gate it does not
     hold, a PR it cannot serve): an answer, about that reference, and no fault of the door; `failed` with the reason
-    when no answer was had (no HTTP answer, a non-200, a JSON-RPC error, an unparseable result)."""
+    when no answer was had (no HTTP answer, a non-200, a JSON-RPC error, an unparseable result, or an isError coord
+    still marks retryable after RETRY_DELAYS)."""
+    for delay in RETRY_DELAYS:
+        outcome, value = _call_once(coord, name, arguments)
+        if outcome != "retryable":
+            return outcome, value
+        time.sleep(delay)
+    outcome, value = _call_once(coord, name, arguments)
+    return ("failed", f"coord could not answer: {value}") if outcome == "retryable" else (outcome, value)
+
+
+def _call_once(coord, name: str, arguments: dict) -> tuple[str, object]:
+    """call_tool's one request; its outcome may also be `retryable`."""
     status, doc = coord.request("POST", "/mcp", body={
         "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
     }, door=f"mcp:{name}")
@@ -318,7 +386,7 @@ def call_tool(coord, name: str, arguments: dict) -> tuple[str, object]:
         return "failed", "the reply carries no result"
     text = "".join(c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict))
     if result.get("isError"):
-        return "refused", text[:300] or "isError"
+        return "retryable" if RETRYABLE_RE.search(text) else "refused", text[:300] or "isError"
     structured = result.get("structuredContent")
     if structured is None:
         try:

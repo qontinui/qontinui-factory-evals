@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import shutil
@@ -431,6 +432,59 @@ def test_a_fallback_reply_that_is_not_an_object_is_unknown(tmp_path):
     door = ratified.McpDoor("http://127.0.0.1:9", BEARER, TENANT, coord_revive=str(revive))
     for printed in ("[1, 2]", '"text"', "null", "3"):
         revive.write_text(f"printf '%s' '{printed}'\n")
-        assert door._fallback("coord_get_answer", {}) is None
+        assert door._fallback("coord_get_answer", {}) == (None, False)
     assert len(door.failures) == 4 and door.answered == 0
     assert all("not an object" in f for f in door.failures)
+
+
+@pytest.mark.parametrize("refusals, reads, retries", [(1, {"ok": 1}, 1), (3, None, 2)])
+def test_a_retryable_refusal_is_asked_again(monkeypatch, refusals, reads, retries):
+    # the refusal is longer than the 200 characters a failure line keeps: the flag is read from all of it
+    refused = {"isError": True, "content": [{"type": "text",
+               "text": json.dumps({"reason": "x" * 300, "retryable": True})}]}
+    replies = [refused] * refusals + [{"structuredContent": {"ok": 1}}]
+
+    class Opener:
+        def open(self, req, timeout):
+            return io.BytesIO(json.dumps({"result": replies.pop(0)}).encode())
+
+    monkeypatch.setattr(ratified, "_OPENER", Opener())
+    monkeypatch.setattr(ratified.McpDoor, "RETRY_DELAYS", (0, 0))
+    door = ratified.McpDoor("http://127.0.0.1:9", BEARER, TENANT)
+    assert door.call("coord_get_answer", {}) == reads
+    assert door.retries == retries and door.sent == 1
+    assert len(door.failures) == (0 if reads else 1)
+
+
+def test_a_refusal_that_stands_is_not_asked_again(monkeypatch):
+    asked = []
+
+    class Opener:
+        def open(self, req, timeout):
+            asked.append(1)
+            return io.BytesIO(json.dumps({"result": {"isError": True, "content": [
+                {"type": "text", "text": "no such question"}]}}).encode())
+
+    monkeypatch.setattr(ratified, "_OPENER", Opener())
+    door = ratified.McpDoor("http://127.0.0.1:9", BEARER, TENANT)
+    assert door.call("coord_get_answer", {}) is None
+    assert len(asked) == 1 and door.retries == 0
+
+
+def test_a_retryable_refusal_through_the_fallback_is_asked_again(monkeypatch, tmp_path):
+    unserved = {"isError": True, "content": [{"type": "text", "text": "unknown tool: coord_get_answer"}]}
+
+    class Opener:
+        def open(self, req, timeout):
+            return io.BytesIO(json.dumps({"result": unserved}).encode())
+
+    refused = json.dumps({"isError": True, "content": [{"type": "text", "text": '{"retryable": true}'}]})
+    revive = tmp_path / "coord-revive.sh"
+    revive.write_text(f"""if [ -e "$0.asked" ]; then echo '{{"structuredContent": {{"ok": 1}}}}'
+else touch "$0.asked"; echo '{refused}'; fi
+""")
+    monkeypatch.setattr(ratified, "_OPENER", Opener())
+    monkeypatch.setattr(ratified.McpDoor, "RETRY_DELAYS", (0, 0))
+    door = ratified.McpDoor("http://127.0.0.1:9", BEARER, TENANT, coord_revive=str(revive))
+    assert door.call("coord_get_answer", {}) == {"ok": 1}
+    assert door.retries == 1 and door.failures == []

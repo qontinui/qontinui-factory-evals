@@ -57,6 +57,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -288,15 +289,18 @@ class McpDoor:
     over HTTP 200; a protocol fault is a JSON-RPC `error`. The bearer goes in a
     header only. A read /mcp does not serve to this principal falls back to
     `coord-revive.sh call` when one was given; its exit 8 (TENANT_MISMATCH,
-    TENANT_UNKNOWN, TENANT_INVALID) makes that read UNKNOWN.
+    TENANT_UNKNOWN, TENANT_INVALID) makes that read UNKNOWN. A tool refusal that
+    says `"retryable": true` is asked again, after each of RETRY_DELAYS.
     """
+
+    RETRY_DELAYS = (2.0, 5.0)
 
     def __init__(self, coord: str, bearer: str, tenant: str, coord_revive: str | None = None):
         self.url = coord + "/mcp"
         self._bearer = bearer
         self.tenant = tenant
         self.coord_revive = coord_revive
-        self.sent = self.answered = self.fallback = 0
+        self.sent = self.answered = self.fallback = self.retries = 0
         self.failures: list[str] = []
 
     def _fail(self, tool: str, reason: str):
@@ -306,6 +310,16 @@ class McpDoor:
     def call(self, tool: str, args: dict):
         """The `structuredContent` of one read, or None (UNKNOWN, never empty)."""
         self.sent += 1
+        for delay in (*self.RETRY_DELAYS, None):
+            answer, retryable = self._call_once(tool, args)
+            if not retryable or delay is None:
+                return answer
+            self.failures.pop()  # asked again: only the last answer is the read's outcome
+            self.retries += 1
+            time.sleep(delay)
+
+    def _call_once(self, tool: str, args: dict):
+        """(the read or None, whether coord refused it as retryable)."""
         msg = {"jsonrpc": "2.0", "id": self.sent, "method": "tools/call",
                "params": {"name": tool, "arguments": args}}
         req = urllib.request.Request(self.url, data=json.dumps(msg).encode("utf-8"), method="POST", headers={
@@ -316,61 +330,64 @@ class McpDoor:
             with _OPENER.open(req, timeout=READ_TIMEOUT) as resp:
                 body = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
-            return self._fail(tool, f"{self.url} answered HTTP {exc.code}")
+            return self._fail(tool, f"{self.url} answered HTTP {exc.code}"), False
         except urllib.error.URLError as exc:
-            return self._fail(tool, f"{self.url} did not answer ({exc.reason})")
+            return self._fail(tool, f"{self.url} did not answer ({exc.reason})"), False
         except (OSError, ValueError) as exc:
-            return self._fail(tool, f"{self.url} gave no readable answer ({type(exc).__name__})")
+            return self._fail(tool, f"{self.url} gave no readable answer ({type(exc).__name__})"), False
         if not isinstance(body, dict):
-            return self._fail(tool, "the reply is not a JSON-RPC object")
+            return self._fail(tool, "the reply is not a JSON-RPC object"), False
         if body.get("error") is not None:
             err = body["error"] if isinstance(body["error"], dict) else {}
-            return self._fail(tool, f"JSON-RPC error {err.get('code')}: {err.get('message')}")
+            return self._fail(tool, f"JSON-RPC error {err.get('code')}: {err.get('message')}"), False
         result = body.get("result")
         if not isinstance(result, dict):
-            return self._fail(tool, "the reply carries no JSON-RPC result")
+            return self._fail(tool, "the reply carries no JSON-RPC result"), False
         structured = result.get("structuredContent")
         if result.get("isError"):
             text = " ".join(str(c.get("text", "")) for c in result.get("content") or [] if isinstance(c, dict))
             if (isinstance(structured, dict) and structured.get("error") == NOT_SERVED) \
                     or text.startswith("unknown tool:"):
                 return self._fallback(tool, args)
-            return self._fail(tool, f"the tool refused: {text[:200]}")
+            return (self._fail(tool, f"the tool refused: {text[:200]}"),
+                    '"retryable":true' in "".join(text.split()))
         if not isinstance(structured, dict):
-            return self._fail(tool, "the result carries no structuredContent")
+            return self._fail(tool, "the result carries no structuredContent"), False
         self.answered += 1
-        return structured
+        return structured, False
 
     def _fallback(self, tool: str, args: dict):
         if not self.coord_revive:
-            return self._fail(tool, "/mcp does not serve it to this principal, and no --coord-revive was given")
+            return self._fail(tool, "/mcp does not serve it to this principal, and no --coord-revive was given"), False
         self.fallback += 1
         env = dict(os.environ, QONTINUI_TENANT_ID=self.tenant)
         try:
             p = subprocess.run(["bash", self.coord_revive, "call", tool, json.dumps(args)], env=env,
                                capture_output=True, text=True, timeout=120, check=False)
         except (subprocess.TimeoutExpired, OSError) as exc:
-            return self._fail(tool, f"coord-revive call failed ({type(exc).__name__})")
+            return self._fail(tool, f"coord-revive call failed ({type(exc).__name__})"), False
         if p.returncode == 8:
             why = next((ln.strip() for ln in p.stderr.splitlines() if "TENANT_" in ln), "tenant refusal")
-            return self._fail(tool, f"coord-revive call exit 8 ({why[:200]})")
+            return self._fail(tool, f"coord-revive call exit 8 ({why[:200]})"), False
         if p.returncode != 0:
-            return self._fail(tool, f"coord-revive call exit {p.returncode}")
+            return self._fail(tool, f"coord-revive call exit {p.returncode}"), False
         try:
             body = json.loads(p.stdout)
         except json.JSONDecodeError:
-            return self._fail(tool, "coord-revive call printed no JSON")
+            return self._fail(tool, "coord-revive call printed no JSON"), False
         if not isinstance(body, dict):
-            return self._fail(tool, "coord-revive call printed JSON that is not an object")
+            return self._fail(tool, "coord-revive call printed JSON that is not an object"), False
         structured = body.get("structuredContent")
         if body.get("isError") or not isinstance(structured, dict):
-            return self._fail(tool, "coord-revive call returned no usable result")
+            text = "".join(str(c.get("text", "")) for c in body.get("content") or [] if isinstance(c, dict))
+            return (self._fail(tool, "coord-revive call returned no usable result"),
+                    bool(body.get("isError")) and '"retryable":true' in "".join(text.split()))
         self.answered += 1
-        return structured
+        return structured, False
 
     def report(self) -> dict:
         return {"transport": "remote_mcp", "url": self.url, "reads_sent": self.sent,
-                "reads_answered": self.answered, "fallback_reads": self.fallback,
+                "reads_answered": self.answered, "fallback_reads": self.fallback, "retries": self.retries,
                 "answered": self.answered > 0, "failures": self.failures[:20],
                 "reason": None if self.answered else
                 (self.failures[0] + (f" (and {len(self.failures) - 1} more failed reads)"

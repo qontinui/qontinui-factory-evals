@@ -54,9 +54,12 @@ human input; `not_covered` when the window ends before the store's first input o
 `not_seen` when devices emitted and no human input is there; `unread` when the read failed, coord could not look at
 its store (coverage.store could_not_look), or it served no human count or no emitting-device count. Fewer than
 touch_errors_min_seen `seen` rows: the series is labelled `floor`, unless the `unread` rows could still reach that
-count, which leaves it `unvalidated`. No list to check against: `unvalidated`. The check is TENANT-WIDE: the summary
-takes no session filter, so `seen` shows the store recorded a human input in the window, not that it recorded the
-input that caught that error; a series label is evidence the emitter ran then, and is published as no more.
+count, which leaves it `unvalidated`. No list to check against: `unvalidated`. The check is TENANT-WIDE: it sends the
+summary no session filter, so `seen` shows the store recorded a human input in the window, not that it recorded the
+input that caught that error; a series label is evidence the emitter ran then, and is published as no more. The
+summary's `session_ids` filter (qontinui-coord#5270) is not sent: for a window older than coord's session retention
+(7 days by default) it cannot claim an absence (`unverifiable`, or `session_unknown` once the session row is pruned),
+and every frozen row is older than that.
 
 NEVER A DENOMINATOR. The count of pending operator-audience questions (coord_pending_agent_questions audience
 operator, its `total`; an absent total is UNKNOWN) is published beside the series, with the previous week's headline
@@ -471,7 +474,7 @@ def validate(reads: Reads, rows: list[dict] | None, unavailable: str | None) -> 
             "reference_matches": len(checked) == reference, **counts, "rows": checked,
             "falsifier": f"fewer than {min_seen} of {reference} seen: the series is a floor",
             "scope": "tenant-wide: a row is seen when coord.operator_inputs holds any human input in its window; "
-                     "the summary takes no session filter, so this shows the emitter ran then, not that it "
+                     "this check sends no session filter, so it shows the emitter ran then, not that it "
                      "recorded the input that caught the error"}
 
 

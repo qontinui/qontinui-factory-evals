@@ -552,6 +552,7 @@ import os
 import random
 import re
 import ssl
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -4209,9 +4210,14 @@ def own_git(root: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, check=False, env=git_read_env())
 
 
+def bash() -> str:
+    """The bash on PATH. A bare "bash" on Windows is found in System32 first, which is WSL's."""
+    return shutil.which("bash") or "bash"
+
+
 def pinned_cat(pinned_read: str, root: str, ref: str, path: str, dest: str) -> tuple[str, bytes | None]:
     """(state, bytes): FOUND with the bytes, else MISSING_AT_REF (a measured absence) or UNKNOWN."""
-    rc = subprocess.run(["bash", pinned_read, "--root", root, "cat", ref, path, "--save", dest],
+    rc = subprocess.run([bash(), pinned_read, "--root", root, "cat", ref, path, "--save", dest.replace(os.sep, "/")],
                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False, env=git_read_env()).returncode
     if rc == 1:
         return "MISSING_AT_REF", None
@@ -4225,7 +4231,7 @@ def pinned_kind(pinned_read: str, root: str, ref: str, path: str) -> tuple[str, 
     """(state, type) of <path> at <ref>, as pinned-read.sh's pin line names them: FOUND with blob; MISSING_AT_REF with
     none (no such path) or tree (a directory there); else UNKNOWN, with the type the line named or UNKNOWN."""
     with tempfile.TemporaryDirectory() as tmp:
-        res = subprocess.run(["bash", pinned_read, "--root", root, "cat", ref, path, "--save", os.path.join(tmp, "f")],
+        res = subprocess.run([bash(), pinned_read, "--root", root, "cat", ref, path, "--save", os.path.join(tmp, "f").replace(os.sep, "/")],
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False,
                              env=git_read_env())
     pins = re.findall(r"(?m)^pin: .* state=(\S+) type=(\S+) ", res.stderr)
@@ -4239,7 +4245,7 @@ def pinned_kind(pinned_read: str, root: str, ref: str, path: str) -> tuple[str, 
 
 def resolve_ref(pinned_read: str, root: str, ref: str) -> tuple[str | None, str]:
     """The commit `ref` names in `root`, resolved once, so every later read is of one commit."""
-    res = subprocess.run(["bash", pinned_read, "--root", root, "sha", ref],
+    res = subprocess.run([bash(), pinned_read, "--root", root, "sha", ref],
                          capture_output=True, text=True, check=False, env=git_read_env())
     sha = res.stdout.strip()
     if res.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha):

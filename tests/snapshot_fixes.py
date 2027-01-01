@@ -2808,7 +2808,7 @@ RE_PLAIN_ATTRS = ("A", "ASCII", "I", "IGNORECASE", "L", "LOCALE", "M", "MULTILIN
 # The modules the source may import. Each holds re, within three modules of it, only under an attribute the reader
 # refuses (R20/A3 checks it, below); a module not named here is refused until it is read the same way and added.
 KNOWN_IMPORTS = ("__future__", "argparse", "base64", "collections.abc", "concurrent.futures", "contextlib", "datetime",
-                 "gzip", "hashlib", "http.client", "json", "math", "os", "random", "re", "ssl", "subprocess", "sys",
+                 "gzip", "hashlib", "http.client", "json", "math", "os", "random", "re", "shutil", "ssl", "subprocess", "sys",
                  "tempfile", "threading", "time", "typing", "urllib.parse", "zlib")
 # The names through which source reaches a module, or a module's attribute, by a value this reader cannot follow
 # (compile, with type(<a function>) or exec, runs source text).

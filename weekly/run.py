@@ -302,7 +302,8 @@ Per call (who makes it) -- handler -- write on read:
   * labels.touch (plan Phase 8; read against qontinui-coord origin/main 60b3d9e13016 on 2026-12-18, not part of the
     delegated audit):
     - POST /mcp coord_query_operator_input_summary -- operator_input_summary summary_core -- none found (its
-      INSERTs are in its test module).
+      INSERTs are in its test module). The 7-error check's calls also carry session_ids (qontinui-coord#5270), which
+      adds one SELECT on coord.sessions (read against qontinui-coord origin/main 3252b6c53bbb on 2027-01-01).
     - POST /mcp coord_pending_agent_questions audience operator -- agent_questions pending_agent_page -- none
       found.
     - GET /coord/agent-prompt-documents (+obs) -- prompt_documents get_agent_list -> record_agent_door_read ->

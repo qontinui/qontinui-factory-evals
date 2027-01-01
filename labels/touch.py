@@ -54,12 +54,17 @@ human input; `not_covered` when the window ends before the store's first input o
 `not_seen` when devices emitted and no human input is there; `unread` when the read failed, coord could not look at
 its store (coverage.store could_not_look), or it served no human count or no emitting-device count. Fewer than
 touch_errors_min_seen `seen` rows: the series is labelled `floor`, unless the `unread` rows could still reach that
-count, which leaves it `unvalidated`. No list to check against: `unvalidated`. The check is TENANT-WIDE: it sends the
-summary no session filter, so `seen` shows the store recorded a human input in the window, not that it recorded the
-input that caught that error; a series label is evidence the emitter ran then, and is published as no more. The
-summary's `session_ids` filter (qontinui-coord#5270) is not sent: for a window older than coord's session retention
-(7 days by default) it cannot claim an absence (`unverifiable`, or `session_unknown` once the session row is pruned),
-and every frozen row is older than that.
+count, which leaves it `unvalidated`. No list to check against: `unvalidated`. The check is TENANT-WIDE: `seen` shows
+the store recorded a human input in the window, not that it recorded the input that caught that error; a series label
+is evidence the emitter ran then, and is published as no more.
+
+Beside it, and never counted in `seen` or the label, each row's `session` is coord's answer about the row's own
+claude_code_session_id, sent with the same read as the summary's `session_ids` filter (qontinui-coord#5270). Only
+`recorded` is a recorded touch, and it shows that a human input named that session in the window, not that the input
+was the correction. `unknown_only`, `none_recorded`, `unverifiable` and `session_unknown` are undecided, never an
+absence: a window older than coord's session retention can read `unverifiable`, or `session_unknown` once the session
+row is pruned. Two states are this script's own: `not_sent` (the row has no session id, one that is not a UUID, or no
+readable window) and `unread` (the read failed, or its answer carries no readable state for the id sent).
 
 NEVER A DENOMINATOR. The count of pending operator-audience questions (coord_pending_agent_questions audience
 operator, its `total`; an absent total is UNKNOWN) is published beside the series, with the previous week's headline
@@ -83,6 +88,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -107,6 +113,11 @@ SYSTEM_PREFIXES = ("auto-publisher", "system:")
 AGENT_MARKERS = re.compile(r"co-authored-by:\s*claude|generated with \[claude code\]|claude\.com/claude-code", re.I)
 COVERAGE_KEYS = ("devices_with_live_sessions", "emitting_devices", "first_input_at", "unknown_actor_share",
                  "operator_identity_coverage", "session_unproven_share", "outbox_dropped")
+# The answers coord's session filter serves (qontinui-coord#5270). Only `recorded` is a recorded touch.
+SERVED_SESSION_STATES = ("recorded", "unknown_only", "none_recorded", "unverifiable", "session_unknown")
+SESSION_STATES = (*SERVED_SESSION_STATES, "not_sent", "unread")  # the last two are this script's own
+SESSION_KEYS = ("claude_code_session_id", "reason", "emitter", "coord_session_rows", "human_inputs_in_window",
+                "unknown_inputs_in_window", "other_inputs_in_window", "inputs_in_window")
 
 ts, iso, now_iso = owed.ts, owed.iso, owed.now_iso
 Runner = Callable[[list[str]], "tuple[int, str, str]"]
@@ -167,8 +178,12 @@ class Reads:
         return doc, None
 
 
-def summary(reads: Reads, since: dt.datetime, until: dt.datetime) -> tuple[dict | None, str | None]:
-    return reads.tool(SUMMARY_TOOL, {"since": iso(since), "until": iso(until)})
+def summary(reads: Reads, since: dt.datetime, until: dt.datetime,
+            session_id: str | None = None) -> tuple[dict | None, str | None]:
+    args = {"since": iso(since), "until": iso(until)}
+    if session_id is not None:
+        args["session_ids"] = session_id
+    return reads.tool(SUMMARY_TOOL, args)
 
 
 def _coverage(answer: dict) -> dict:
@@ -432,15 +447,60 @@ def validation_window(row: dict) -> tuple[dt.datetime, dt.datetime] | None:
     return min(a, b), max(a, b) + VALIDATION_SLACK
 
 
+def _uuid(value: object) -> str | None:
+    """The canonical (lower-case) form of a UUID string, or None."""
+    try:
+        return str(uuid.UUID(value)) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def session_to_send(row: dict) -> tuple[str | None, str | None]:
+    """(the row's harness session id, None), or (None, why it is not sent). coord refuses the whole call for an id
+    that is not a UUID, which would cost the row its tenant-wide answer too."""
+    raw = row.get("claude_code_session_id")
+    if not raw:
+        return None, "the row carries no claude_code_session_id"
+    sent = _uuid(raw)
+    return (sent, None) if sent is not None else (None, "the row's claude_code_session_id is not a UUID")
+
+
+def session_answer(sent: str, answer: dict | None, why: str | None) -> dict:
+    """coord's answer about one session, as served, or `unread` with the reason. No state is turned into another."""
+    if answer is None:
+        return {"state": "unread", "why": why}
+    block = answer.get("session_filter")
+    if not isinstance(block, dict):
+        return {"state": "unread", "why": "coord served no session_filter block"}
+    entries = block.get("sessions")
+    if not isinstance(entries, list):
+        looked = block.get("verdict") != "could_not_look"
+        return {"state": "unread", "why": "the session_filter block carries no sessions list" if looked else
+                f"coord could not look: {block.get('reason')}"}
+    entry = next((e for e in entries if isinstance(e, dict) and _uuid(e.get("claude_code_session_id")) == sent), None)
+    if entry is None:
+        return {"state": "unread", "why": "coord's answer does not name the session sent"}
+    if entry.get("state") not in SERVED_SESSION_STATES:
+        return {"state": "unread", "why": "coord served a state this script does not know",
+                "served_state": entry.get("state")}
+    return {"state": entry["state"], **{k: entry.get(k) for k in SESSION_KEYS}}
+
+
 def check_row(reads: Reads, row: dict) -> dict:
     out = {"intervention_id": row.get("intervention_id"), "observed_at": row.get("observed_at"),
            "tip_created_at": row.get("tip_created_at")}
     window = validation_window(row)
+    sent, not_sent = session_to_send(row)
+    held = {"claude_code_session_id": row.get("claude_code_session_id")}
+    if sent is None or window is None:
+        out["session"] = {**held, "state": "not_sent", "why": not_sent or "no window to read"}
     if window is None:
         return {**out, "state": "unread", "why": "the row carries no readable observed_at and tip_created_at"}
     since, until = window
     out["window"] = {"since": iso(since), "until": iso(until)}
-    answer, why = summary(reads, since, until)
+    answer, why = summary(reads, since, until, sent)
+    if sent is not None:
+        out["session"] = {**held, **session_answer(sent, answer, why)}
     if answer is None:
         return {**out, "state": "unread", "why": why}
     cov = answer.get("coverage") if isinstance(answer.get("coverage"), dict) else {}
@@ -467,15 +527,21 @@ def validate(reads: Reads, rows: list[dict] | None, unavailable: str | None) -> 
     reference, min_seen = thresholds()
     if rows is None:
         return {"state": "unvalidated", "why": unavailable, "reference": reference, "min_seen": min_seen,
-                "seen": None, "rows": []}
+                "seen": None, "session_states": None, "rows": []}
     checked = [check_row(reads, r) for r in rows]
     counts = {k: sum(1 for c in checked if c["state"] == k) for k in ("seen", "not_seen", "not_covered", "unread")}
+    sessions = {k: sum(1 for c in checked if c["session"]["state"] == k) for k in SESSION_STATES}
     return {"state": "checked", "reference": reference, "min_seen": min_seen, "rows_checked": len(checked),
-            "reference_matches": len(checked) == reference, **counts, "rows": checked,
+            "reference_matches": len(checked) == reference, **counts, "session_states": sessions,
+            "rows": checked,
             "falsifier": f"fewer than {min_seen} of {reference} seen: the series is a floor",
-            "scope": "tenant-wide: a row is seen when coord.operator_inputs holds any human input in its window; "
-                     "this check sends no session filter, so it shows the emitter ran then, not that it "
-                     "recorded the input that caught the error"}
+            "scope": "tenant-wide: a row is seen when coord.operator_inputs holds any human input in its window, "
+                     "which shows the emitter ran then, not that it recorded the input that caught the error. Beside "
+                     "it, and never counted in seen or the label, each row's session is coord's answer about the "
+                     "row's own claude_code_session_id: only recorded is a recorded touch, and it shows that a human "
+                     "input named that session in the window, not that the input was the correction. Every other "
+                     "state is undecided, never an absence; a window older than coord's session retention can read "
+                     "unverifiable or session_unknown"}
 
 
 def label_of(validation: dict) -> str:

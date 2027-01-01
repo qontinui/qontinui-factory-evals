@@ -503,6 +503,155 @@ def test_pending_questions_without_a_total_are_unknown(tmp_path):
     assert tr["change"] is None and tr["fall"] is None and tr["previous_why"] == "first week"
 
 
+# --- each error's own session, beside the check ---------------------------------------------------------------------
+
+def sid(i: int) -> str:
+    return f"abcdef0{i}-0000-4000-8000-00000000000{i}"
+
+
+def session_rows() -> list[dict]:
+    return [{**row, "claude_code_session_id": sid(i)} for i, row in enumerate(caught_rows(), start=1)]
+
+
+def entry(i: int, state: str, reason: str | None = None) -> dict:
+    """One `session_filter.sessions` entry in coord's shape (qontinui-coord#5270)."""
+    known = state != "session_unknown"
+    human, unknown = (2 if state == "recorded" else 0), (1 if state in ("recorded", "unknown_only") else 0)
+    return {"claude_code_session_id": sid(i), "state": state, "reason": reason,
+            "coord_session_rows": 1 if known else 0, "emitter": "emitting" if known else None,
+            "human_inputs_in_window": human if known else None, "unknown_inputs_in_window": unknown if known else None,
+            "other_inputs_in_window": 0 if known else None, "inputs_in_window": human + unknown if known else None}
+
+
+def with_sessions(base: dict, blocks: list) -> dict:
+    """windows() with a session_filter block on each answer; a dict with `state` is the one entry, None no block."""
+    out = {}
+    for i, block in enumerate(blocks, start=1):
+        since = f"2026-12-0{i}T10:00:00Z"
+        answer = None if base[since] is None else dict(base[since])
+        if answer is not None and block is not None:
+            answer["session_filter"] = {"requested": [sid(i)], "sessions": [block]} if "state" in block else block
+        out[since] = answer
+    return out
+
+
+def one_session(tmp_path: Path, block: dict | None, **row) -> dict:
+    """The published first row, its window `seen`, when coord serves `block` for it."""
+    rows = session_rows()
+    rows[0].update(row)
+    p = setup(tmp_path, rows=rows)
+    blocks = [block] + [entry(i, "recorded") for i in range(2, 8)]
+    _, doc = run(p, FakeCoord(windows=with_sessions(windows(["seen"] * 7), blocks)))
+    return doc["validation"]["rows"][0]
+
+
+def test_each_error_sends_its_own_session_and_the_week_read_sends_none(tmp_path):
+    rows = session_rows()
+    rows[1]["claude_code_session_id"] = "ABCDEF02-0000-4000-8000-000000000002"
+    rows[2].pop("claude_code_session_id")
+    coord = FakeCoord()
+    run(setup(tmp_path, rows=rows), coord)
+    asked = [a for n, a in coord.calls if n == touch.SUMMARY_TOOL]
+    assert len(asked) == 8
+    assert asked[0] == {"since": SINCE, "until": AS_OF}
+    assert asked[1] == {"since": "2026-12-01T10:00:00Z", "until": "2026-12-01T11:05:00Z",
+                        "session_ids": "abcdef01-0000-4000-8000-000000000001"}
+    assert asked[2]["session_ids"] == "abcdef02-0000-4000-8000-000000000002"
+    assert asked[3] == {"since": "2026-12-03T10:00:00Z", "until": "2026-12-03T11:05:00Z"}
+
+
+def test_coords_session_states_are_published_as_served_and_counted_apart(tmp_path):
+    blocks = [entry(1, "recorded"), entry(2, "unknown_only"), entry(3, "none_recorded"),
+              entry(4, "unverifiable", "window_predates_session_retention"),
+              entry(5, "session_unknown", "no_session_row_in_this_tenant_or_pruned"), None, entry(7, "recorded")]
+    rows = session_rows()
+    rows[6].pop("claude_code_session_id")
+    _, doc = run(setup(tmp_path, rows=rows), FakeCoord(windows=with_sessions(windows(["not_seen"] * 7), blocks)))
+    v = doc["validation"]
+    assert [r["session"] for r in v["rows"][:5]] == blocks[:5]
+    assert v["session_states"] == {"recorded": 1, "unknown_only": 1, "none_recorded": 1, "unverifiable": 1,
+                                   "session_unknown": 1, "not_sent": 1, "unread": 1}
+    assert sum(v["session_states"].values()) == v["rows_checked"] == 7
+    assert v["seen"] == 0 and v["not_seen"] == 7
+    assert "only recorded is a recorded touch" in v["scope"] and "never an absence" in v["scope"]
+
+
+@pytest.mark.parametrize("raw, why", [
+    (None, "the row carries no claude_code_session_id"),
+    ("", "the row carries no claude_code_session_id"),
+    ("not-a-uuid", "the row's claude_code_session_id is not a UUID"),
+    (17, "the row's claude_code_session_id is not a UUID"),
+])
+def test_a_row_without_a_usable_session_id_is_not_sent_and_still_checked_tenant_wide(tmp_path, raw, why):
+    row = one_session(tmp_path, entry(1, "recorded"), claude_code_session_id=raw)
+    assert row["session"] == {"claude_code_session_id": raw, "state": "not_sent", "why": why}
+    assert row["state"] == "seen"
+
+
+@pytest.mark.parametrize("raw, why", [
+    (sid(1), "no window to read"),
+    ("not-a-uuid", "the row's claude_code_session_id is not a UUID"),
+    (None, "the row carries no claude_code_session_id"),
+])
+def test_a_row_without_a_window_asks_about_no_session(tmp_path, raw, why):
+    row = one_session(tmp_path, entry(1, "recorded"), claude_code_session_id=raw, tip_created_at=None)
+    assert row["session"] == {"claude_code_session_id": raw, "state": "not_sent", "why": why}
+    assert row["state"] == "unread"
+
+
+@pytest.mark.parametrize("block, why", [
+    (None, "coord served no session_filter block"),
+    ({"requested": [sid(1)], "verdict": "could_not_look", "reason": "store_unreadable"},
+     "coord could not look: store_unreadable"),
+    ({"requested": [sid(1)]}, "the session_filter block carries no sessions list"),
+    ({"requested": [sid(1)], "sessions": []}, "coord's answer does not name the session sent"),
+    ({"requested": [sid(1)], "sessions": [entry(2, "recorded")]}, "coord's answer does not name the session sent"),
+])
+def test_an_answer_that_says_nothing_about_the_session_is_unread(tmp_path, block, why):
+    row = one_session(tmp_path, block)
+    assert row["session"] == {"claude_code_session_id": sid(1), "state": "unread", "why": why}
+    assert row["state"] == "seen"
+
+
+def test_a_state_this_script_does_not_know_is_unread_and_kept(tmp_path):
+    assert one_session(tmp_path, entry(1, "probably"))["session"] == {
+        "claude_code_session_id": sid(1), "state": "unread", "served_state": "probably",
+        "why": "coord served a state this script does not know"}
+
+
+def test_a_failed_read_leaves_the_session_unread_with_its_reason(tmp_path):
+    base = windows(["fails"] + ["seen"] * 6)
+    _, doc = run(setup(tmp_path, rows=session_rows()), FakeCoord(windows=with_sessions(base, [None] * 7)))
+    row = doc["validation"]["rows"][0]
+    assert row["session"] == {"claude_code_session_id": sid(1), "state": "unread",
+                              "why": "read failed: jsonrpc error: boom"}
+    assert row["state"] == "unread"
+
+
+def test_letter_case_does_not_hide_coords_answer(tmp_path):
+    upper = {**entry(1, "recorded"), "claude_code_session_id": sid(1).upper()}
+    assert one_session(tmp_path, upper)["session"]["state"] == "recorded"
+    assert one_session(tmp_path / "b", entry(1, "recorded"),
+                       claude_code_session_id=sid(1).upper())["session"]["state"] == "recorded"
+
+
+@pytest.mark.parametrize("state", ["recorded", "session_unknown"])
+def test_the_session_answer_never_moves_the_registered_check(tmp_path, state):
+    base = windows(["seen", "seen", "seen", "not_seen", "no_device", "before_store", "not_seen"])
+    _, doc = run(setup(tmp_path, rows=session_rows()),
+                 FakeCoord(windows=with_sessions(base, [entry(i, state) for i in range(1, 8)])))
+    v = doc["validation"]
+    assert v["session_states"][state] == 7
+    assert [r["state"] for r in v["rows"]] == ["seen", "seen", "seen", "not_seen", "not_covered", "not_covered",
+                                               "not_seen"]
+    assert v["seen"] == 3 and doc["label"] == "floor"
+
+
+def test_no_list_to_check_leaves_no_session_counts(tmp_path):
+    _, doc = run(setup(tmp_path))
+    assert doc["validation"]["session_states"] is None
+
+
 # --- the month's page ---------------------------------------------------------------------------------------------
 
 def page_tree(tmp_path: Path, doc: dict | bytes | None) -> Path:
@@ -527,7 +676,9 @@ def test_the_page_carries_the_series_with_its_coverage_per_source(tmp_path):
     assert "1 document heads operator-edited" in body
     assert "UNKNOWN operator tier writes since the touch file of UNKNOWN" in body
     assert "3 in the window (2 agent-marked), covering 1.0 of the week" in body
-    assert "1 of 7 operator-caught errors seen" in body and "**The series is a floor.**" in body
+    assert "1 of 7 operator-caught errors seen" in body
+    assert "- **7-error check: the series is a floor.** The count may be too low: too few of the errors the operator is " \
+           "known to have caught show up in it. 1 of 7 operator-caught errors seen as a touch in their window (need 4)" in body
     assert "73 pending operator questions" in body and "the previous touch file (UNKNOWN)" in body
     assert "Tenant-wide: a seen row" in body
     assert body.endswith('keeps its title "task horizon, touch UNKNOWN" until the level reads the series (DEFINITIONS.md '
@@ -542,6 +693,8 @@ def test_a_measured_validated_series_is_said_so_beside_the_unchanged_title(tmp_p
     assert "This week the series is measured and validated. It is the first kind of week that could lift the " \
            "title, but the level does not read the series yet, so the title still stands.\n" in body
     assert body.endswith("so the title still stands.\n") and "no longer" not in body
+    assert "- **7-error check: passed.** Enough of the known errors show up; this does not say the week was fully " \
+           "measured. 7 of 7 operator-caught errors seen" in body
 
 
 def test_an_unreadable_touch_file_is_unknown_on_the_page(tmp_path):
@@ -566,5 +719,66 @@ def test_the_page_says_unread_rows_could_still_lift_an_unvalidated_series(tmp_pa
     _, doc = run(p, FakeCoord(windows=windows(["seen", "seen", "seen", "fails", "not_seen", "not_seen", "not_seen"])))
     body = publish.page_body(page_tree(tmp_path, doc))
     assert doc["label"] == "unvalidated" and "## Operator touch 2026-12-18 (unvalidated)" in body
-    assert "The unread rows could still reach it, so the series is unvalidated." in body
-    assert "**The series is a floor.**" not in body and body.endswith("This week the series is unvalidated, so the title stands.\n")
+    assert "- **7-error check: the series is unvalidated.** Unread rows could still decide it. 3 of 7 operator-caught" in body
+    assert "the series is a floor" not in body and body.endswith("This week the series is unvalidated, so the title stands.\n")
+
+
+def session_page(tmp_path: Path, blocks: list) -> str:
+    base = windows(["not_seen"] * 7)
+    _, doc = run(setup(tmp_path, rows=session_rows()), FakeCoord(windows=with_sessions(base, blocks)))
+    return publish.page_body(page_tree(tmp_path, doc))
+
+
+def test_the_page_counts_recorded_sessions_and_says_the_rest_is_undecided(tmp_path):
+    body = session_page(tmp_path, [entry(1, "recorded"), entry(2, "none_recorded"), entry(3, "none_recorded")]
+                        + [entry(i, "session_unknown", "no_session_row_in_this_tenant_or_pruned") for i in range(4, 8)])
+    assert "not the input that caught the error. Session check, beside it and never counted in it: for 1 of 7 errors " \
+           "coord recorded a human input naming the error's own session around the time of the error. That does not " \
+           "show the input was the correction. For the other 6 it could not tell, which is not a \"no\": no input was " \
+           "recorded, which does not prove there was none (2); coord has no record of the session (never registered, " \
+           "or removed since) (4).\n" in body
+
+
+def test_the_page_with_no_recorded_session_prints_only_that_it_could_not_tell(tmp_path):
+    body = session_page(tmp_path, [entry(i, "none_recorded") for i in range(1, 8)])
+    assert "Session check: it could not tell for any of the 7 errors, which is not a \"no\": no input was recorded, " \
+           "which does not prove there was none (7).\n" in body
+    assert "coord recorded a human input naming" not in body
+
+
+def test_the_page_with_every_session_recorded_names_no_other(tmp_path):
+    body = session_page(tmp_path, [entry(i, "recorded") for i in range(1, 8)])
+    assert "for 7 of 7 errors coord recorded a human input" in body and "For the other" not in body
+
+
+def test_a_touch_file_from_before_the_session_check_is_unknown_on_the_page(tmp_path):
+    _, doc = run(setup(tmp_path, rows=session_rows()), FakeCoord())
+    del doc["validation"]["session_states"]
+    for row in doc["validation"]["rows"]:
+        del row["session"]
+    body = publish.page_body(page_tree(tmp_path, doc))
+    assert "Session check: UNKNOWN. This week was read before the check existed.\n" in body
+
+
+@pytest.mark.parametrize("block, cause", [
+    (entry(1, "unknown_only"), "an input was recorded but not proven to be a person's"),
+    (entry(1, "none_recorded"), "no input was recorded, which does not prove there was none"),
+    (entry(1, "unverifiable", "window_predates_session_retention"),
+     "the error is older than the period coord keeps all session records for"),
+    (entry(1, "unverifiable", "store_empty"), "coord's input store was empty"),
+    (entry(1, "unverifiable", "device_emitter_mixed"),
+     "not proven that every computer the session ran on could record input"),
+    (entry(1, "unverifiable", "something_new"), "coord could not verify it"),
+    (entry(1, "session_unknown", "no_session_row_in_this_tenant_or_pruned"),
+     "coord has no record of the session (never registered, or removed since)"),
+    (None, "the check itself failed to read an answer"),
+])
+def test_the_page_names_each_cause(tmp_path, block, cause):
+    body = session_page(tmp_path, [block] + [entry(i, "recorded") for i in range(2, 8)])
+    assert f'For the other 1 it could not tell, which is not a "no": {cause} (1).\n' in body
+
+
+def test_the_page_names_a_session_that_was_not_sent(tmp_path):
+    _, doc = run(setup(tmp_path, rows=caught_rows()), FakeCoord())
+    body = publish.page_body(page_tree(tmp_path, doc))
+    assert 'for any of the 7 errors, which is not a "no": the session could not be asked about (7).\n' in body

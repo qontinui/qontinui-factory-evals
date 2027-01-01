@@ -128,6 +128,55 @@ def _word(value: object) -> str:
     return "UNKNOWN" if value is None else str(value)
 
 
+# The 7-error check's verdict, printed first, by the series' label.
+CHECK_VERDICTS = {
+    "floor": "- **7-error check: the series is a floor.** The count may be too low: too few of the errors the operator "
+             "is known to have caught show up in it.",
+    "unvalidated": "- **7-error check: the series is unvalidated.** Unread rows could still decide it.",
+    "series": "- **7-error check: passed.** Enough of the known errors show up; this does not say the week was fully "
+              "measured.",
+}
+# Why coord's per-session answer could not tell, in the order printed.
+SESSION_CAUSES = (
+    "an input was recorded but not proven to be a person's",
+    "no input was recorded, which does not prove there was none",
+    "the error is older than the period coord keeps all session records for",
+    "coord's input store was empty",
+    "not proven that every computer the session ran on could record input",
+    "coord could not verify it",
+    "coord has no record of the session (never registered, or removed since)",
+    "the session could not be asked about",
+    "the check itself failed to read an answer",
+)
+
+
+def _session_cause(session: dict) -> str:
+    state, reason = session.get("state"), str(session.get("reason") or "")
+    if state == "unverifiable":
+        return SESSION_CAUSES[2 if reason == "window_predates_session_retention" else 3 if reason == "store_empty"
+                              else 4 if reason.startswith("device_") else 5]
+    return SESSION_CAUSES[{"unknown_only": 0, "none_recorded": 1, "session_unknown": 6, "not_sent": 7}.get(state, 8)]
+
+
+def session_check(val: dict) -> str:
+    """coord's answer about each error's own session, beside the registered counts. Anything but `recorded` is said
+    to be undecided, never an absence."""
+    if not isinstance(val.get("session_states"), dict):
+        return " Session check: UNKNOWN. This week was read before the check existed."
+    sessions = [r.get("session") or {} for r in val.get("rows") or []]
+    if not sessions:
+        return ""
+    causes = [_session_cause(s) for s in sessions if s.get("state") != "recorded"]
+    n, recorded = len(sessions), len(sessions) - len(causes)
+    why = "; ".join(f"{c} ({causes.count(c)})" for c in SESSION_CAUSES if c in causes)
+    if not recorded:
+        return f' Session check: it could not tell for any of the {n} errors, which is not a "no": {why}.'
+    return (f" Session check, beside it and never counted in it: for {recorded} of {n} errors coord recorded a human "
+            "input naming the error's own session around the time of the error. That does not show the input was the "
+            "correction." + (f' For the other {len(causes)} it could not tell, which is not a "no": {why}.'
+                             if causes else ""))
+
+
 def touch_summary(table_md: Path) -> str | None:
     """The week's operator-touch section, from `touch/<date>.json` beside `tables/` (plan Phase 8): the series with
     the coverage of each source, the 7-error check, the pending operator questions beside it, and how the series
@@ -181,14 +230,12 @@ def touch_summary(table_md: Path) -> str | None:
         if gh.get("state") == "read" else f"UNKNOWN, unread: {_word(gh.get('why'))}."))
     val = doc.get("validation") or {}
     if val.get("state") == "checked":
-        lines.append(f"- **7-error check:** {_word(val.get('seen'))} of {_word(val.get('rows_checked'))} operator-"
+        lines.append(CHECK_VERDICTS.get(label, f"- **7-error check: {_word(label)}.**")
+                     + f" {_word(val.get('seen'))} of {_word(val.get('rows_checked'))} operator-"
                      f"caught errors seen as a touch in their window (need {_word(val.get('min_seen'))}); not covered "
                      f"{_word(val.get('not_covered'))}, not seen {_word(val.get('not_seen'))}, unread "
-                     f"{_word(val.get('unread'))}." + (" **The series is a floor.**" if label == "floor" else
-                                                       " The unread rows could still reach it, so the series is "
-                                                       "unvalidated." if label == "unvalidated" else "")
-                     + " Tenant-wide: a seen row shows the store recorded a human input in that window, not the "
-                       "input that caught the error.")
+                     f"{_word(val.get('unread'))}. Tenant-wide: a seen row shows the store recorded a human input in "
+                     "that window, not the input that caught the error." + session_check(val))
     else:
         lines.append(f"- **7-error check:** not run ({_word(val.get('why'))}); the series is unvalidated.")
     tr = doc.get("trend") or {}

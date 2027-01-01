@@ -678,7 +678,7 @@ def test_the_page_carries_the_series_with_its_coverage_per_source(tmp_path):
     assert "3 in the window (2 agent-marked), covering 1.0 of the week" in body
     assert "1 of 7 operator-caught errors seen" in body
     assert "- **7-error check: the series is a floor.** The count may be too low: too few of the errors the operator is " \
-           "known to have caught show up in it. 1 of 7 operator-caught errors seen as a touch in their window (need 4)" in body
+           "known to have caught have any human input recorded in their window. 1 of 7 operator-caught errors seen as a touch in their window (need 4)" in body
     assert "73 pending operator questions" in body and "the previous touch file (UNKNOWN)" in body
     assert "Tenant-wide: a seen row" in body
     assert body.endswith('keeps its title "task horizon, touch UNKNOWN" until the level reads the series (DEFINITIONS.md '
@@ -693,8 +693,8 @@ def test_a_measured_validated_series_is_said_so_beside_the_unchanged_title(tmp_p
     assert "This week the series is measured and validated. It is the first kind of week that could lift the " \
            "title, but the level does not read the series yet, so the title still stands.\n" in body
     assert body.endswith("so the title still stands.\n") and "no longer" not in body
-    assert "- **7-error check: passed.** Enough of the known errors show up; this does not say the week was fully " \
-           "measured. 7 of 7 operator-caught errors seen" in body
+    assert "- **7-error check: passed.** Enough of the known errors have some human input recorded in their " \
+           "window; this does not say the week was fully measured. 7 of 7 operator-caught errors seen" in body
 
 
 def test_an_unreadable_touch_file_is_unknown_on_the_page(tmp_path):
@@ -733,8 +733,8 @@ def test_the_page_counts_recorded_sessions_and_says_the_rest_is_undecided(tmp_pa
     body = session_page(tmp_path, [entry(1, "recorded"), entry(2, "none_recorded"), entry(3, "none_recorded")]
                         + [entry(i, "session_unknown", "no_session_row_in_this_tenant_or_pruned") for i in range(4, 8)])
     assert "not the input that caught the error. Session check, beside it and never counted in it: for 1 of 7 errors " \
-           "coord recorded a human input naming the error's own session around the time of the error. That does not " \
-           "show the input was the correction. For the other 6 it could not tell, which is not a \"no\": no input was " \
+           "coord recorded a human input naming the error's own session between the error and the note that recorded " \
+           "it (plus five minutes). That does not show the input was the correction. For the other 6 it could not tell, which is not a \"no\": no input was " \
            "recorded, which does not prove there was none (2); coord has no record of the session (never registered, " \
            "or removed since) (4).\n" in body
 
@@ -768,6 +768,10 @@ def test_a_touch_file_from_before_the_session_check_is_unknown_on_the_page(tmp_p
     (entry(1, "unverifiable", "store_empty"), "coord's input store was empty"),
     (entry(1, "unverifiable", "device_emitter_mixed"),
      "not proven that every computer the session ran on could record input"),
+    (entry(1, "unverifiable", "device_not_emitting"),
+     "not proven that every computer the session ran on could record input"),
+    (entry(1, "unverifiable", "device_emitter_unknown"),
+     "not proven that every computer the session ran on could record input"),
     (entry(1, "unverifiable", "something_new"), "coord could not verify it"),
     (entry(1, "session_unknown", "no_session_row_in_this_tenant_or_pruned"),
      "coord has no record of the session (never registered, or removed since)"),
@@ -782,3 +786,21 @@ def test_the_page_names_a_session_that_was_not_sent(tmp_path):
     _, doc = run(setup(tmp_path, rows=caught_rows()), FakeCoord())
     body = publish.page_body(page_tree(tmp_path, doc))
     assert 'for any of the 7 errors, which is not a "no": the session could not be asked about (7).\n' in body
+
+
+def test_an_empty_list_of_errors_prints_no_session_text(tmp_path):
+    _, doc = run(setup(tmp_path, rows=[]), FakeCoord())
+    assert doc["validation"]["session_states"]["recorded"] == 0
+    assert "Session check" not in publish.page_body(page_tree(tmp_path, doc))
+
+
+@pytest.mark.parametrize("change, text", [
+    ({"session_states": 7}, "Session check: UNKNOWN. The week's file does not parse here."),
+    ({"rows": "x"}, "Session check: UNKNOWN. The week's file does not parse here."),
+    ({"rows": ["x", {"session": "x"}, {"session": {"state": ["recorded"]}}]},
+     'for any of the 3 errors, which is not a "no": the check itself failed to read an answer (3).'),
+])
+def test_a_malformed_session_part_is_unknown_and_keeps_the_page(tmp_path, change, text):
+    _, doc = run(setup(tmp_path, rows=session_rows()), FakeCoord())
+    doc["validation"].update(change)
+    assert text in publish.page_body(page_tree(tmp_path, doc))

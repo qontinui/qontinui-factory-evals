@@ -131,10 +131,10 @@ def _word(value: object) -> str:
 # The 7-error check's verdict, printed first, by the series' label.
 CHECK_VERDICTS = {
     "floor": "- **7-error check: the series is a floor.** The count may be too low: too few of the errors the operator "
-             "is known to have caught show up in it.",
+             "is known to have caught have any human input recorded in their window.",
     "unvalidated": "- **7-error check: the series is unvalidated.** Unread rows could still decide it.",
-    "series": "- **7-error check: passed.** Enough of the known errors show up; this does not say the week was fully "
-              "measured.",
+    "series": "- **7-error check: passed.** Enough of the known errors have some human input recorded in their "
+              "window; this does not say the week was fully measured.",
 }
 # Why coord's per-session answer could not tell, in the order printed.
 SESSION_CAUSES = (
@@ -151,7 +151,7 @@ SESSION_CAUSES = (
 
 
 def _session_cause(session: dict) -> str:
-    state, reason = session.get("state"), str(session.get("reason") or "")
+    state, reason = str(session.get("state")), str(session.get("reason") or "")
     if state == "unverifiable":
         return SESSION_CAUSES[2 if reason == "window_predates_session_retention" else 3 if reason == "store_empty"
                               else 4 if reason.startswith("device_") else 5]
@@ -161,9 +161,13 @@ def _session_cause(session: dict) -> str:
 def session_check(val: dict) -> str:
     """coord's answer about each error's own session, beside the registered counts. Anything but `recorded` is said
     to be undecided, never an absence."""
-    if not isinstance(val.get("session_states"), dict):
+    if "session_states" not in val:
         return " Session check: UNKNOWN. This week was read before the check existed."
-    sessions = [r.get("session") or {} for r in val.get("rows") or []]
+    rows = val.get("rows")
+    if not isinstance(val["session_states"], dict) or not isinstance(rows, list):
+        return " Session check: UNKNOWN. The week's file does not parse here."
+    sessions = [r.get("session") if isinstance(r, dict) else None for r in rows]
+    sessions = [s if isinstance(s, dict) else {} for s in sessions]
     if not sessions:
         return ""
     causes = [_session_cause(s) for s in sessions if s.get("state") != "recorded"]
@@ -172,9 +176,9 @@ def session_check(val: dict) -> str:
     if not recorded:
         return f' Session check: it could not tell for any of the {n} errors, which is not a "no": {why}.'
     return (f" Session check, beside it and never counted in it: for {recorded} of {n} errors coord recorded a human "
-            "input naming the error's own session around the time of the error. That does not show the input was the "
-            "correction." + (f' For the other {len(causes)} it could not tell, which is not a "no": {why}.'
-                             if causes else ""))
+            "input naming the error's own session between the error and the note that recorded it (plus five "
+            "minutes). That does not show the input was the correction."
+            + (f' For the other {len(causes)} it could not tell, which is not a "no": {why}.' if causes else ""))
 
 
 def touch_summary(table_md: Path) -> str | None:

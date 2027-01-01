@@ -2513,7 +2513,7 @@ for kinds, readable in (([], True), (["red_main"], False), (None, False)):
           f"R4/A6 red-main with unknown_kinds {kinds!r} reads {'ok' if readable else 'UNKNOWN'} ({src.state})")
 
 
-# R4/A7 and W1 to W14: a findings window is read whole or says why not, under the page cap coord echoes
+# R4/A7 and W1 to W19: a findings window is read whole or says why not, under the page cap coord echoes
 class WindowCoord:
     """`pages` is a list of (row numbers, extra fields); page n is served for cursor "c<n>", page 0 for none. A page
     given as an int is that http status. `later` replaces page 0 from its second read on."""
@@ -2585,6 +2585,30 @@ coord_w = WindowCoord(three)
 rows_w, meta_w = snap.window(coord_w, {"topic": "t"}, newest_page_only=True)
 check(numbers_of(rows_w) == [1, 2] and coord_w.asked == [None] and meta_w["incomplete"] is not None,
       "W9 newest_page_only reads page 1 alone and says so")
+rows_w, meta_w = snap.window(WindowCoord(three, later=([9], {**MORE, "next_cursor": "c1"})), {"topic": "t"})
+check("held no row already read" in str(meta_w["incomplete"]) and numbers_of(rows_w) == [1, 2, 3, 4, 5, 9],
+      "W15 a short re-read page 1 that is truncated and holds only new rows is not known whole")
+_, meta_w = snap.window(WindowCoord(three, later=([9], LAST)), {"topic": "t"})
+check(meta_w["incomplete"] is None, "W16 a re-read page 1 that says it is the last page is whole")
+
+
+class OddRowCoord(WindowCoord):
+    """WindowCoord whose every page also serves a row that is not an object."""
+    def get(self, path, params=None, door=None, final=None):
+        status, doc = super().get(path, params, door, final)
+        return status, {**doc, "findings": doc["findings"] + ["not a row"]}
+
+
+rows_w, meta_w = snap.window(OddRowCoord([([1], LAST)], limit=100), {"topic": "t"})
+check(numbers_of(rows_w) == [1] and "not an object" in str(meta_w["incomplete"]) and meta_w["rows_not_objects"] == 1,
+      "W17 a dropped row that is not an object leaves the window not whole")
+held_w = snap.read_held_rows(OddRowCoord([([], LAST)], limit=100), 1)
+check(held_w.state == "UNKNOWN" and any("not an object" in r for r in held_w.reasons),
+      f"W18 held-rows is UNKNOWN when its journal window drops a row ({held_w.state})")
+for value in (None, "false"):
+    _, meta_w = snap.window(WindowCoord([([1], {"truncated": value})], limit=100), {"topic": "t"})
+    check(f"answered truncated {value}" in str(meta_w["incomplete"]),
+          f"W19 a short page that says truncated {value!r} with no cursor is not whole")
 rows_w, meta_w = snap.window(WindowCoord([503]), {"topic": "t"})
 check(rows_w is None and "http 503" in str(meta_w.get("error")), "W10 a page 1 that cannot be read is no window")
 

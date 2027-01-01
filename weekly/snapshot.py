@@ -1999,11 +1999,13 @@ def window(coord: Coord, params: dict, newest_page_only: bool = False) -> tuple[
     """One findings window, newest first, walked page by page: coord's next_cursor is passed back verbatim with the
     same filters until a page says truncated false. None when page 1 could not be read, or coord said available:
     false. meta["incomplete"] is None when the window was read whole, else why it was not; the rows read before a
-    walk stopped are kept, each once.
+    walk stopped are kept, each once. A row that is not an object is dropped, counted in meta["rows_not_objects"], and
+    leaves the window not whole. A page is the last one when it serves no next_cursor and says truncated false, or does
+    not carry truncated at all and is short of the cap.
 
     A walk is not a snapshot: a row superseded mid-walk leaves the unread pages, and its correction, like any newer
     row, lands ahead of the cursor. So after a walk of more than one page, page 1 is read again and its new rows
-    are added.
+    are added; if that page is not the last and none of its rows had been read, more may lie between it and the walk.
 
     `newest_page_only` reads page 1 alone, for a caller that wants only the newest row; there meta["incomplete"]
     says how much was read, not that a read failed."""
@@ -2021,6 +2023,7 @@ def window(coord: Coord, params: dict, newest_page_only: bool = False) -> tuple[
             return None, "coord answered available: false (coord.findings is not provisioned)"
         for row in doc["findings"]:
             if not isinstance(row, dict):
+                meta["rows_not_objects"] = meta.get("rows_not_objects", 0) + 1
                 continue
             fid = row.get("finding_id")
             if isinstance(fid, str):
@@ -2029,6 +2032,15 @@ def window(coord: Coord, params: dict, newest_page_only: bool = False) -> tuple[
                 seen.add(fid)
             rows.append(row)
         return doc, None
+
+    def last(doc: dict) -> bool:
+        """An answer that does not say whether it was cut was not, when it is short of the cap. A truncated that is
+        there and is not false (null among them) does not say the page was the last."""
+        if doc.get("next_cursor") is not None:
+            return False
+        if "truncated" in doc:
+            return doc["truncated"] is False
+        return len(doc["findings"]) < meta["page_cap"]
 
     cursor: str | None = None
     used: set = set()
@@ -2046,15 +2058,19 @@ def window(coord: Coord, params: dict, newest_page_only: bool = False) -> tuple[
             echoed = doc.get("limit")
             meta["page_cap"] = echoed if is_count(echoed) and echoed > 0 else WINDOW_PAGE_CAP
             meta["limit_echoed"] = echoed
-        truncated, nxt = doc.get("truncated"), doc.get("next_cursor")
-        if nxt is None and (truncated is False
-                            or truncated is not True and len(doc["findings"]) < meta["page_cap"]):
-            break  # the last page; an answer that does not say was not cut when it is short of the cap
+        if last(doc):
+            break
+        nxt = doc.get("next_cursor")
         if newest_page_only:
             meta["incomplete"] = "only the newest page was asked for"
             break
-        if not isinstance(nxt, str) or not nxt:
-            meta["incomplete"] = f"it filled coord's {meta['page_cap']}-row page, and coord served no next_cursor"
+        if nxt is not None and (not isinstance(nxt, str) or not nxt):
+            meta["incomplete"] = f"page {meta['pages']} served a next_cursor that is not a cursor"
+            break
+        if nxt is None:
+            why = (f"page {meta['pages']} answered truncated {str(doc['truncated'])[:20]}" if "truncated" in doc
+                   else f"it filled coord's {meta['page_cap']}-row page")
+            meta["incomplete"] = f"{why}, and coord served no next_cursor"
             break
         if nxt in used:
             meta["incomplete"] = f"page {meta['pages']} served a next_cursor already followed"
@@ -2072,6 +2088,11 @@ def window(coord: Coord, params: dict, newest_page_only: bool = False) -> tuple[
             meta["incomplete"] = meta["incomplete"] or f"page 1 could not be read again after the walk ({error})"
         elif meta["rows_added_on_reread"] >= meta["page_cap"]:
             meta["incomplete"] = meta["incomplete"] or "every row of page 1 was new when it was read again after the walk"
+        elif not last(doc) and meta["rows_added_on_reread"] == len(doc["findings"]):
+            meta["incomplete"] = meta["incomplete"] or ("page 1, read again after the walk, was not the last page and "
+                                                        "held no row already read")
+    if meta.get("rows_not_objects"):
+        meta["incomplete"] = meta["incomplete"] or "coord served a row that is not an object"
     meta["rows"] = len(rows)
     return rows, meta
 
@@ -2432,6 +2453,9 @@ def read_held_rows(coord: Coord, workers: int) -> Source:
     if journals is None:
         src.unknown(f"the findings-steward journal window could not be read ({meta.get('error')})")
         return src.finish()
+    if meta.get("rows_not_objects"):
+        src.unknown("the findings-steward journal window served a row that is not an object, so which row is the newest "
+                    "is UNKNOWN")
     journal, sound = newest(journals)
     if journal is None:
         src.unknown("the findings-steward journal window holds no row")

@@ -551,8 +551,8 @@ import math
 import os
 import random
 import re
-import ssl
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -4211,8 +4211,15 @@ def own_git(root: str, *args: str) -> subprocess.CompletedProcess:
 
 
 def bash() -> str:
-    """The bash on PATH. A bare "bash" on Windows is found in System32 first, which is WSL's."""
-    return shutil.which("bash") or "bash"
+    """"bash", except on Windows, where System32's (WSL) is found first: there, the one installed with the git on PATH."""
+    git = shutil.which("git") if os.name == "nt" else None
+    if git:
+        # <root>\cmd\git.exe or <root>\mingw64\bin\git.exe
+        for root in (os.path.dirname(os.path.dirname(git)), os.path.dirname(os.path.dirname(os.path.dirname(git)))):
+            found = os.path.join(root, "bin", "bash.exe")
+            if os.path.isfile(found):
+                return found
+    return "bash"
 
 
 def pinned_cat(pinned_read: str, root: str, ref: str, path: str, dest: str) -> tuple[str, bytes | None]:

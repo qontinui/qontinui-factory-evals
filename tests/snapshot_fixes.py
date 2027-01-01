@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import time
 import urllib.parse
 import uuid
@@ -3075,6 +3076,23 @@ for name in KNOWN_IMPORTS:
 check(seen_modules == everywhere,
       f"R21/A3 that walk reads every module reachable from KNOWN_IMPORTS through module attributes, however deep "
       f"({len(seen_modules)} walked, {len(everywhere)} reachable)")
+
+# On Windows the bash is the one installed with git, never the System32 (WSL) one a bare name finds.
+with tempfile.TemporaryDirectory() as git_root:
+    for parts in (("cmd", "git.exe"), ("bin", "bash.exe")):
+        os.makedirs(os.path.join(git_root, parts[0]))
+        open(os.path.join(git_root, *parts), "w").close()
+    real_os, real_shutil = snap.os, snap.shutil
+    try:
+        snap.shutil = types.SimpleNamespace(which=lambda name: os.path.join(git_root, "cmd", "git.exe"))
+        picked = []
+        for os_name in ("nt", "posix"):
+            snap.os = types.SimpleNamespace(name=os_name, path=os.path)
+            picked.append(snap.bash())
+    finally:
+        snap.os, snap.shutil = real_os, real_shutil
+    check(picked == [os.path.join(git_root, "bin", "bash.exe"), "bash"],
+          f"bash() takes git's bash on Windows and the bare name elsewhere ({picked})")
 
 # R17/PA-3 and R18/A5: the rule the procedure's comment states, read from its source, so a pattern added later is held
 # to it: every pattern it gives re in a call this reader reads is a literal, none ends in $ or spells a digit \d, and

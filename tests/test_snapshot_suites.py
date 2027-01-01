@@ -69,6 +69,8 @@ def assert_suite_passed(result: subprocess.CompletedProcess, minimum: int, name:
 
 @pytest.fixture(scope="module")
 def pinned() -> Path:
+    if sys.platform == "win32":
+        pytest.skip("the weekly run refuses native Windows and these checks assume Linux or WSL; NOT RUN")
     found = pinned_read()
     if found is None:
         pytest.skip("pinned-read.sh not found: set SNAPTEST_PINNED_READ to qontinui-claude-config's "

@@ -342,6 +342,8 @@ class McpStub:
 
 @pytest.fixture
 def world(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("weekly/run.py refuses native Windows; NOT RUN")
     e = tmp_path / "evals"
     write(e / ".gitignore", "__pycache__/\n")
     (e / "weekly").mkdir(parents=True)

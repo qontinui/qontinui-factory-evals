@@ -41,6 +41,9 @@ import time
 import urllib.parse
 import uuid
 
+if sys.platform == "win32":
+    sys.exit("the weekly run refuses native Windows and these checks assume Linux or WSL; NOT RUN")
+
 
 def find_pinned_read(*starts: str) -> str:
     """pinned-read.sh, the helper snapshot.py reads git refs through: $SNAPTEST_PINNED_READ when it is set, else

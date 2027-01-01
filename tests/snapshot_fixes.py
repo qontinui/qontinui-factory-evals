@@ -2513,7 +2513,7 @@ for kinds, readable in (([], True), (["red_main"], False), (None, False)):
           f"R4/A6 red-main with unknown_kinds {kinds!r} reads {'ok' if readable else 'UNKNOWN'} ({src.state})")
 
 
-# R4/A7 and W1 to W19: a findings window is read whole or says why not, under the page cap coord echoes
+# R4/A7 and W1 to W20: a findings window is read whole or says why not, under the page cap coord echoes
 class WindowCoord:
     """`pages` is a list of (row numbers, extra fields); page n is served for cursor "c<n>", page 0 for none. A page
     given as an int is that http status. `later` replaces page 0 from its second read on."""
@@ -2609,6 +2609,9 @@ for value in (None, "false"):
     _, meta_w = snap.window(WindowCoord([([1], {"truncated": value})], limit=100), {"topic": "t"})
     check(f"answered truncated {value}" in str(meta_w["incomplete"]),
           f"W19 a short page that says truncated {value!r} with no cursor is not whole")
+_, meta_w = snap.window(WindowCoord([([1], {**MORE, "next_cursor": ""})]), {"topic": "t"})
+check("not a cursor" in str(meta_w["incomplete"]) and meta_w["pages"] == 1,
+      "W20 an unusable next_cursor stops the walk, which is not whole")
 rows_w, meta_w = snap.window(WindowCoord([503]), {"topic": "t"})
 check(rows_w is None and "http 503" in str(meta_w.get("error")), "W10 a page 1 that cannot be read is no window")
 

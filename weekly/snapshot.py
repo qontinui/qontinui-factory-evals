@@ -196,7 +196,7 @@ and status runs on the STATUS.md read at R, with its chain read at R (which keep
 line another phase wrote first).
 
     python3 -I E/weekly/snapshot.py take --out snapshots/<date> --date <date> --phase 1 --first --tenant <uuid> \
-        --procedure-commit "$P" --evals-root E
+        --rules-root D --rules-ref "$R" --procedure-commit "$P" --evals-root E
     python3 -I E/weekly/snapshot.py status --status-in STATUS.md --status-out STATUS.new.md \
         --snapshot-dir snapshots/<date> --root D --ref "$R" --replaces none
     gitr bash C/scripts/plumbing-push.sh --root D --branch main --message-file <msg> \

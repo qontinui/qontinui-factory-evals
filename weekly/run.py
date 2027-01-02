@@ -109,9 +109,10 @@ are used where they are, never vendored). The run:
     reuses a whole pair (the series names operator-inputs.json's sha256)
     rather than reading coord again; a table-only resume whose pair is already
     at origin/main keeps the scratch pair when it is the published one.
- 5. runs `snapshot.py scan` at R over every file the plan would put and its
-    commit message (exit 13 when the personal data scan refuses one), then
-    prints, without running them, the plumbing-push.sh command that publishes
+ 5. runs `snapshot.py scan` at R (on --resume, at the fresh origin/main) over
+    every file the plan would put and its commit message (exit 13 when the
+    personal data scan refuses one), then prints, without running them, the
+    plumbing-push.sh command that publishes
     STATUS.md (based on the blob read at R, with the `table:` line appended as
     `table: <date> script=<P> manifest=<sha256> pins="<state>" drift=<n>`, and
     after it, when the owed check ran, `owed: <date> sha256=<owed file sha256>
@@ -232,7 +233,9 @@ EXIT CODES (every exit path ends with one `RUN: ...` line)
                            it; nothing is printed to publish
    13  RUN: STOPPED addresses   qontinui-dev-notes' personal data scan refuses an e-mail address in a file the plan
                            would publish (or could not be run); no publish plan. The snapshot itself is redacted by
-                           take, so the address is in a table, recall, owed or touch file, or the message
+                           take, so the address is in a table, recall, owed or touch file, or the message.
+                           A label that failed is not fatal, but one that holds an address is: allowlist the address
+                           in qontinui-dev-notes if it may be published, then --resume
 
 EACH CALL WHOSE COORD DOOR WRITES WHEN READ
 ===========================================
@@ -1182,10 +1185,13 @@ class Run:
     # --- the plan -----------------------------------------------------------------------------------------------
 
     def scan_puts(self, files: list[tuple[str, Path]]) -> None:
-        """Stop unless qontinui-dev-notes' own personal data scan, at R, passes every file the plan would publish and
-        its commit message. take redacts the snapshot; the table, recall, owed and touch files are made elsewhere."""
+        """Stop unless qontinui-dev-notes' own personal data scan passes every file the plan would publish and its
+        commit message: the scan at R, or on a resume at the fresh origin/main the plan lands on, so an address that
+        was allowlisted after an exit 13 passes. take redacts the snapshot; the table, recall, owed and touch files
+        are made elsewhere."""
+        ref = (self.report.get("resume") or {}).get("fresh_ref") or self.ref
         argv = [self.py, "-I", str(self.evals / "weekly/snapshot.py"), "scan", "--root", str(self.dev_notes), "--ref",
-                self.ref, "--pinned-read", str(self.pinned_read)]
+                ref, "--pinned-read", str(self.pinned_read)]
         for rel, src in files:
             argv += ["--file", f"{rel}={src}"]
         p = self.run("scan-publish", argv, capture=True)
@@ -1194,7 +1200,7 @@ class Run:
         said = str(p.stdout).strip().splitlines()
         what = ("refuses an e-mail address in a file to publish" if p.returncode == 1
                 else f"did not run (exit {p.returncode})")
-        raise Stop(EXIT_ADDRESSES, f"RUN: STOPPED addresses the personal data scan at {self.ref} {what}; no publish "
+        raise Stop(EXIT_ADDRESSES, f"RUN: STOPPED addresses the personal data scan at {ref} {what}; no publish "
                                    f"plan ({'; '.join(said[:5]) or 'it printed nothing'})", self.tail(p))
 
     def publish_plan(self, table_dir: Path | None, pins: dict | None, *, snapshot: bool = True) -> None:

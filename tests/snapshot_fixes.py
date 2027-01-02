@@ -1759,6 +1759,9 @@ if len(all_takes) != 2 or len(all_statuses) != 2:
 else:
     if not re.search(r"--first(?!\S)", all_takes[1]) or "--prev-" in all_takes[1]:
         first_off.append(f"the first block's take: {all_takes[1]}")
+    # With no --prev-root, take needs the rules' checkout, and the week reads D only at R.
+    if not re.search(r'--rules-root D --rules-ref "\$R"(?!\S)', all_takes[1]):
+        first_off.append(f"the first block's take does not read the scan's rules in D at R: {all_takes[1]}")
     m = re.search(r"--status-in (\S+) --status-out (\S+)", all_statuses[1])
     if not (m and m.group(1) == reads.get(RECIPE_FILES[0]) and m.group(2) == status_out
             and re.search(r'--root D --ref "\$R"(?!\S)', all_statuses[1])):

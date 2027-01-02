@@ -57,6 +57,11 @@ def kill_mid_compute(w, where: str = "start"):
     return p
 
 
+def argv_scan_ref(w) -> str:
+    argv = json.loads((w["log"] / "argv-scan.json").read_text())
+    return argv[argv.index("--ref") + 1]
+
+
 def reset_markers(w) -> None:
     for name in ("takes", "argv-pins.json", "ctc_called", "argv-compute.json", "argv-verify.json"):
         (w["log"] / name).unlink(missing_ok=True)
@@ -127,6 +132,23 @@ def test_a_run_killed_mid_compute_resumes_to_the_uninterrupted_plan(world):
         "STATUS.md": "verified", "snapshot": "verified", "STATUS.new.md": "reused", "pins.json": "reused",
         "ledger": "rebuilt", "table": "rebuilt", "publish": "rebuilt"}
     assert rep["resume"]["path"] == "unpublished" and rep["gates"]["since_source"] == "manifest.taken.started"
+
+
+def test_an_address_allowlisted_after_exit_13_passes_on_resume(world):
+    """The scan's rules come from the fresh origin/main the plan lands on, not from the R the run began at."""
+    p = run(world, FAKE_SCAN_EXIT="1")
+    assert p.returncode == 13, p.stdout + p.stderr
+    began_at = argv_scan_ref(world)
+    clone = world["tmp"] / "allowlister"
+    git("clone", "-q", str(world["origin"]), str(clone), cwd=world["tmp"])
+    (clone / "allowlist-fixed").write_text("x\n")
+    git("add", "-A", cwd=clone)
+    git("commit", "-qm", "allowlist", cwd=clone)
+    git("push", "-q", "origin", "main", cwd=clone)
+    tip = git("rev-parse", "HEAD", cwd=clone)
+    p = resume(world)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert argv_scan_ref(world) == tip != began_at
 
 
 def test_resume_without_date_takes_the_scratch_snapshot_not_today(world):

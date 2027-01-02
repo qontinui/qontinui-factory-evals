@@ -23,6 +23,7 @@ merge:
     - tests/test_definitions.py
     - tests/test_thresholds.py
     - tests/test_seal.py
+    - tests/test_poetry_release_age.py
     - "design/**"
     - poetry.lock
     - poetry.toml

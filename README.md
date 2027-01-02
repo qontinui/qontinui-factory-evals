@@ -118,8 +118,9 @@ the seal protects seeds by time, not by secrecy.
     poetry install
     poetry run python -m pytest -q
 
-Python 3.12; the dependencies are pinned in `poetry.lock`. CI runs the same
-tests on every pull request and on `main`.
+Python 3.12 and Poetry 2.4 or later; the dependencies are pinned in
+`poetry.lock`, and `poetry.toml` keeps a relock off any release less than 14
+days old. CI runs the same tests on every pull request and on `main`.
 
 ## Changing this repository
 

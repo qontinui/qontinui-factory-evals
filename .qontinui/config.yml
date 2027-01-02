@@ -25,6 +25,7 @@ merge:
     - tests/test_seal.py
     - "design/**"
     - poetry.lock
+    - poetry.toml
     - "ci/**"
     - ".github/**"
     - ".qontinui/**"
